@@ -96,8 +96,9 @@ static lv_obj_t *page(lv_obj_t *parent, Web4ArtId art)
     lv_obj_t *p = plain(parent);
     lv_obj_set_size(p, 240, 240);
     lv_obj_set_style_bg_color(p, C_BG, 0);
-    lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
     const lv_image_dsc_t *img = web4Art(art);
+    // The art is opaque and covers all 240x240: no fill under it, so a slide draws each pixel once, not twice.
+    if (!img) lv_obj_set_style_bg_opa(p, LV_OPA_COVER, 0);
     if (img) {
         lv_obj_t *i = lv_image_create(p);
         lv_image_set_src(i, img);
@@ -845,6 +846,9 @@ void web4UiBegin()
     lv_obj_set_size(tv, 240, 240);
     lv_obj_set_style_bg_opa(tv, LV_OPA_TRANSP, 0);
     lv_obj_set_scrollbar_mode(tv, LV_SCROLLBAR_MODE_OFF);
+    // The page stops at the first and last screen instead of stretching past; a flick still picks the next page
+    // (LVGL reads the flick, not the momentum flag, for a snapping view), and the snap settles in 200 ms (platformio.ini).
+    lv_obj_remove_flag(tv, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
     static const Web4ArtId ART[TILES] = {WEB4_ART_HOME, WEB4_ART_NEEDS, WEB4_ART_NOW, WEB4_ART_PROMPTS, WEB4_ART_CARD};
     for (int i = 0; i < TILES; i++) {
         uint8_t dir = (i == 0 ? 0 : LV_DIR_LEFT) | (i == TILES - 1 ? 0 : LV_DIR_RIGHT);

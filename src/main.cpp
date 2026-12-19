@@ -41,8 +41,10 @@ static const uint32_t POWER_EVERY_MS = 60000;
 static const float LOW_MV = 3300;                 // three samples in a row below this on battery: soft power-off
 // LVGL draws in strips held in internal DMA memory: the maker's full-screen PSRAM buffers make the SPI driver borrow
 // a 38,400-byte internal copy per piece, which fails once Wi-Fi and Bluetooth are up, and the rest of the paint is dropped.
-// 10 rows: two strips take 9,600 bytes, leaving about 21 KB of the 31 KB internal_min v1c read with Wi-Fi and Bluetooth up.
-static const uint32_t STRIP_ROWS = 10, STRIP_ROWS_SMALL = 4;  // 4 rows (3,840 bytes) if 10 do not fit
+// 16 rows (v1d had 10): 15 sends a full frame instead of 24; two strips take 15,360 bytes, 5,760 more than 10 rows.
+// Update 5 read internal_min 33,468 at rest with 10 rows: about 27,700 stays, above the 20,000 Bluetooth and TLS need
+// (FAULTS 432; v1d's TLS buffers are in PSRAM besides).
+static const uint32_t STRIP_ROWS = 16, STRIP_ROWS_SMALL = 4;  // 4 rows (3,840 bytes) if 16 do not fit
 static uint32_t stripRows = STRIP_ROWS;
 
 // ---------- state ----------
@@ -56,6 +58,58 @@ static void *strip[2];          // LVGL's draw strips (STRIP_ROWS); both null: t
 static bool strips = false;
 static bool sysPairing = false;
 static String selftestSummary = "Self-test not run yet";
+
+// ---------- frame timing (serial "speed on" / "speed off") ----------
+// While on, the display's own refresh events time every frame and one PERF line a second says what a frame cost:
+// render_ms is LVGL drawing (the refresh minus its flushes), flush_ms the time inside the flush callbacks (the SPI
+// commands, and the wait for the strip before to leave). Off, the callbacks are removed: nothing is timed.
+static bool perfOn = false;
+static uint32_t perfFrames, perfFlushes, perfFrameFlushes, perfRefrUs, perfFlushUs, perfRefrAt, perfFlushAt, perfSinceMs;
+
+static void perfEvent(lv_event_t *e)
+{
+    uint32_t now = micros();
+    switch (lv_event_get_code(e)) {
+    case LV_EVENT_REFR_START: perfRefrAt = now; perfFrameFlushes = 0; break;
+    case LV_EVENT_FLUSH_START: perfFlushAt = now; break;
+    case LV_EVENT_FLUSH_FINISH: perfFlushUs += now - perfFlushAt; perfFlushes++; perfFrameFlushes++; break;
+    case LV_EVENT_REFR_READY:
+        if (perfFrameFlushes) {  // a refresh with nothing to paint is not a frame
+            perfFrames++;
+            perfRefrUs += now - perfRefrAt;
+        }
+        break;
+    default: break;
+    }
+}
+
+static void perfSet(bool on)
+{
+    lv_display_t *d = lv_display_get_default();
+    if (on && !perfOn) {
+        static const lv_event_code_t CODES[] = {LV_EVENT_REFR_START, LV_EVENT_FLUSH_START, LV_EVENT_FLUSH_FINISH, LV_EVENT_REFR_READY};
+        for (lv_event_code_t c : CODES) lv_display_add_event_cb(d, perfEvent, c, NULL);
+        perfFrames = perfFlushes = perfRefrUs = perfFlushUs = 0;
+        perfSinceMs = millis();
+    } else if (!on && perfOn) {
+        lv_display_remove_event_cb_with_user_data(d, perfEvent, NULL);
+    }
+    perfOn = on;
+    Serial.printf("PERF %s\n", on ? "on" : "off");
+}
+
+static void perfLoop()
+{
+    uint32_t ms = millis() - perfSinceMs;
+    if (!perfOn || ms < 1000) return;
+    uint32_t n = perfFrames;
+    Serial.printf("PERF fps=%u render_ms=%.1f flush_ms=%.1f strips=%u internal_free=%u cpu=%u\n", (unsigned)((n * 1000 + ms / 2) / ms),
+                  n ? (perfRefrUs - perfFlushUs) / 1000.0f / n : 0.0f, n ? perfFlushUs / 1000.0f / n : 0.0f,
+                  n ? (unsigned)((perfFlushes + n / 2) / n) : 0u, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)getCpuFrequencyMhz());
+    perfFrames = perfFlushes = perfRefrUs = perfFlushUs = 0;
+    perfSinceMs = millis();
+}
 
 enum WifiState { W_OFF, W_JOINING, W_JOINED, W_PORTAL };
 static WifiState wifiState = W_OFF;
@@ -837,7 +891,7 @@ void loop()
     static String line;
     instance.loop();
     // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds); lines ending in a
-    // newline: "ota ...", "demo on", "demo off". Nothing typed is ever echoed back.
+    // newline: "ota ...", "demo on", "demo off", "speed on", "speed off". Nothing typed is ever echoed back.
     while (Serial.available()) {
         char ch = Serial.read();
         if (line.isEmpty() && (ch == 't' || ch == 'p' || ch == 'f')) {
@@ -849,6 +903,8 @@ void loop()
             if (line.startsWith("ota")) otaCommand(line.substring(3));
             else if (line == "demo on") web4DemoSet(true);
             else if (line == "demo off") web4DemoSet(false);
+            else if (line == "speed on") perfSet(true);  // not "perf": a 'p' first is the battery log, at once
+            else if (line == "speed off") perfSet(false);
             line = "";
         } else if (line.length() < 4096) {
             line += ch;
@@ -882,8 +938,12 @@ void loop()
         powerSample();
     }
     web4BackendLoop(millis());
-    web4UiLoop();
+    // A page sliding or settling: only the two pages redraw (the store's news is put on the screens when it stops),
+    // and the loop waits 1 ms, not 5, so each 16 ms frame starts on time. At rest the loop is as before.
+    bool moving = !screenOff && (lv_anim_count_running() || (touchIn && lv_indev_get_scroll_obj(touchIn)));
+    if (!moving) web4UiLoop();
     lv_timer_handler();
     sleepCheck();
-    delay(screenOff ? 20 : 5);
+    perfLoop();
+    delay(screenOff ? 20 : moving ? 1 : 5);
 }
