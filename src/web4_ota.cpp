@@ -145,9 +145,10 @@ static Mem mem(const char *step)
 {
     Mem m = {(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
              (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)};
-    Serial.printf("OTA mem step=%s heap_internal=%u largest_internal=%u internal_min=%u psram_free=%u largest_psram=%u\n", step,
+    // stack_free_min: the least free stack the task doing the download (the loop task) has ever had, in bytes.
+    Serial.printf("OTA mem step=%s heap_internal=%u largest_internal=%u internal_min=%u psram_free=%u largest_psram=%u stack_free_min=%u\n", step,
                   (unsigned)m.freeInt, (unsigned)m.bigInt, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)m.freePs,
-                  (unsigned)m.bigPs);
+                  (unsigned)m.bigPs, (unsigned)uxTaskGetStackHighWaterMark(NULL));
     return m;
 }
 
@@ -190,7 +191,7 @@ void otaBlock(const char *why) { blockWhy = why; }
 static void check()
 {
     lastCheck = millis();
-    Serial.printf("OTA check tls_in_psram=%s\n", tlsInPsram ? "yes" : "no");
+    Serial.printf("OTA check tls_in_psram=%s loop_stack=%u\n", tlsInPsram ? "yes" : "no", (unsigned)getArduinoLoopTaskStackSize());
     Mem m0 = mem("check");
     char body[MANIFEST_MAX + 1];
     {
@@ -335,7 +336,8 @@ static void check()
     p.begin("web4ota", false);
     p.putUInt("try_seq", seq);
     p.end();
-    Serial.printf("OTA switch seq=%u sha256=ok slot=%s restarting\n", (unsigned)seq, slot->label);
+    Serial.printf("OTA switch seq=%u sha256=ok slot=%s stack_free_min=%u restarting\n", (unsigned)seq, slot->label,
+                  (unsigned)uxTaskGetStackHighWaterMark(NULL));
     web4OnUpdating("Update checked\nRestarting...");
     restartAfter(seq, nullptr);
 }

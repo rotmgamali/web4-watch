@@ -658,11 +658,13 @@ bool bleQuiet()
         return false;
     }
     quietStep(5, "deinit");
-    NimBLEDevice::deinit(true);
+    bool released = NimBLEDevice::deinit(true);  // false: nimble_port_stop failed (the room check then decides)
+    server = nullptr;  // deleted by deinit: a late caller faults at a fixed address, not in freed memory
+    upChr = nullptr;
     conn = BLE_HS_CONN_HANDLE_NONE;
     encrypted = false;
-    Serial.println("BLE quiet link=closed nimble=released");
-    return true;
+    Serial.println(released ? "BLE quiet link=closed nimble=released" : "BLE quiet link=closed nimble=deinit_failed");
+    return released;
 }
 void bleWake() { if (conn == BLE_HS_CONN_HANDLE_NONE) restartAdv = true; }
 
