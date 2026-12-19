@@ -620,7 +620,7 @@ static void buildOverlays(lv_obj_t *scr)
     }
     listenWords = wrapLabel(o, &lv_font_montserrat_16, C_TEXT, "", 208);
     lv_obj_set_pos(listenWords, 16, 104);
-    listenDemo = wrapLabel(o, &lv_font_montserrat_12, C_GOLDL, "DEMO: no sound is recorded, kept or sent", 208);
+    listenDemo = wrapLabel(o, &lv_font_montserrat_12, C_GOLDL, "DEMO: no sound is recorded", 208);
     lv_obj_set_style_text_align(listenDemo, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(listenDemo, 16, 172);
     lv_obj_t *stop = button(o, "Stop  " LV_SYMBOL_BULLET "  or press once", false, onStop, NULL);
@@ -857,7 +857,7 @@ static void rebuild()
         lv_obj_align(d, LV_ALIGN_LEFT_MID, 4, 0);
         lv_obj_t *ti = label(r, &lv_font_montserrat_16, C_TEXT, n.title);
         lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_width(ti, 120);
+        lv_obj_set_size(ti, 120, 20);  // one line: dots need a fixed size
         lv_obj_align(ti, LV_ALIGN_LEFT_MID, 20, 0);
         lv_obj_t *st = label(r, &lv_font_montserrat_12, n.tone == WEB4_TONE_YOU ? C_GOLDL : C_MUT, n.state);
         lv_obj_align(st, LV_ALIGN_RIGHT_MID, -4, 0);

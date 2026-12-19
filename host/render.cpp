@@ -92,8 +92,9 @@ int main(int argc, char **argv)
     snap("card-replies");
     web4UiShow(WEB4_SCR_CARD, 0);
     web4UiDemoUndo();
+    advance(600);  // the slide back to Needs you
     snap("answer-undo");
-    advance(4000);  // let it send, so later pictures are not under the bar
+    advance(6000);  // let it send and the "Sent" bar go, so later pictures are not under it
     web4UiShow(WEB4_SCR_CARD, 1);  // card 0 was answered and left the list: card 1 is now the payment
     snap("card-phone-only");
     web4UiShow(WEB4_SCR_PHONE);

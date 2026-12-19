@@ -12,8 +12,17 @@ ZIG="$W/venv/bin/python -m ziglang"
 FLAGS="-O2 -DLV_CONF_INCLUDE_SIMPLE -Ihost -I$LV"
 OBJ=$W/host-obj
 mkdir -p "$OBJ" "$OUT"
-export ZIG FLAGS OBJ
-find "$LV/src" -name '*.c' | xargs -P 16 -I{} sh -c 'o="$OBJ/$(echo "{}" | tr / _).o"; [ -f "$o" ] || $ZIG cc -std=gnu99 $FLAGS -w -c "{}" -o "$o"'
+find "$LV/src" -name '*.c' > "$W/lv-sources.txt"
+n=0
+while read -r f; do  # LVGL itself, 16 at a time, once (objects are kept between runs)
+    o="$OBJ/lv_$(echo "$f" | tr / _).o"
+    [ -f "$o" ] && continue
+    $ZIG cc -std=gnu99 $FLAGS -w -c "$f" -o "$o" &
+    n=$((n + 1))
+    [ $n -lt 16 ] || { wait; n=0; }
+done < "$W/lv-sources.txt"
+wait
+[ "$(ls "$OBJ"/lv_*.o | wc -l)" -eq "$(wc -l < "$W/lv-sources.txt")" ] || { echo "LVGL host compile incomplete"; exit 1; }
 for f in src/web4_art_data.c; do $ZIG cc -std=gnu99 $FLAGS -c "$f" -o "$OBJ/w_$(basename $f).o"; done
 for f in src/web4_ui.cpp src/web4_art.cpp src/web4_fake.cpp host/render.cpp; do
     $ZIG c++ -std=c++17 $FLAGS -Wall -Wno-unused-function -c "$f" -o "$OBJ/w_$(basename $f).o"
