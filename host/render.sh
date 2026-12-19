@@ -9,8 +9,10 @@ LV=.pio/libdeps/twatchs3_sx1262/lvgl
 [ -f "$LV/lvgl.h" ] || { echo "no LVGL at $LV: run the firmware build first"; exit 1; }
 "$W/venv/bin/python" -c "import ziglang, PIL" 2>/dev/null || python3 -m pip --python "$W/venv/bin/python" install -q ziglang pillow
 ZIG="$W/venv/bin/python -m ziglang"
-FLAGS="-O2 -DLV_CONF_INCLUDE_SIMPLE -Ihost -I$LV"
-OBJ=$W/host-obj
+# -O1: zig's clang 23 at -O2 mis-vectorised the art's dither loop (stripes that the watch's gcc build does not
+# make; checked against -O0 and -fno-vectorize). The pictures need the drawing to be right, not fast.
+FLAGS="-O1 -DLV_CONF_INCLUDE_SIMPLE -Ihost -I$LV"
+OBJ=$W/host-obj-o1
 mkdir -p "$OBJ" "$OUT"
 find "$LV/src" -name '*.c' > "$W/lv-sources.txt"
 n=0
