@@ -62,6 +62,12 @@ int main()
     assert(web4KeepBond(true, true, true));
     assert(!web4KeepBond(true, true, false));
     assert(!web4KeepBond(false, false, false) && !web4KeepBond(false, true, true));
+    // smooth read, must 1: the link dropped before bleLoop read the auth (paired and pressed were taken at auth time)
+    assert(web4DropBond(false, true, true, false));    // a new bond, no press, link gone: deleted
+    assert(!web4DropBond(false, true, true, true));    // a new bond he pressed for: kept
+    assert(!web4DropBond(false, true, false, false));  // his phone's old bond reconnecting, link gone: never deleted
+    assert(!web4DropBond(false, false, false, false)); // a failed reconnect of an old bond: never deleted
+    assert(web4DropBond(true, false, false, false));   // Just Works: deleted
 
     // pipe framing
     PipeFrame f;
