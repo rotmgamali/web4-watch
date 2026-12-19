@@ -48,7 +48,7 @@ Never on Andrew's Mac. On a build box (`paperclip-build-01` or `-02`), from a `g
 WEB4_GIT_SHA=<sha8> sh scripts/box_build.sh
 ```
 
-The script makes a Python venv, installs PlatformIO and esptool into it, keeps every toolchain inside `/tmp/web4-watch`, runs `pio run -e twatchs3_sx1262`, runs the small host test of `src/web4_logic.h`, and checks the merged image (size, the ESP image byte 0xE9 at 0x0 and at 0x10000, `esptool image-info`). `scripts/web4_build.py` stamps the git sha into the firmware and writes the one merged image (bootloader, partition table, boot_app0, app) for address 0x0: `.pio/build/twatchs3_sx1262/web4-watch-merged-0x0.bin`.
+The script makes a Python venv, installs PlatformIO and esptool into it, keeps every toolchain inside `/tmp/web4-watch`, runs `pio run -e twatchs3_sx1262`, runs the small host test of `src/web4_logic.h`, and checks the merged image (size, the ESP image byte 0xE9 at 0x0 and at 0x10000, `esptool image-info`). `scripts/web4_build.py` stamps the git sha into the firmware. The platform itself writes the one merged image (bootloader, partition table, boot_app0, app) for address 0x0 on every build: `.pio/build/twatchs3_sx1262/firmware.factory.bin`, handed over as `web4-watch-v0-merged-0x0.bin`.
 
 ## How the pen flashes it
 

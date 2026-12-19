@@ -20,7 +20,7 @@ else
     echo "logic_test: SKIPPED (no g++ on this box)"
 fi
 
-IMG=.pio/build/twatchs3_sx1262/web4-watch-merged-0x0.bin
+IMG=.pio/build/twatchs3_sx1262/firmware.factory.bin  # merged 0x0 image, written by the platform
 "$W/venv/bin/python" - "$IMG" <<'EOF'
 import sys
 d = open(sys.argv[1], "rb").read()

@@ -1,5 +1,6 @@
-"""Web4 build step: stamp the git sha into the firmware and write one merged
-image (bootloader + partitions + boot_app0 + app) to flash at 0x0."""
+"""Web4 build step: stamp the git sha into the firmware.
+The merged 0x0 image comes from the platform itself: pioarduino writes
+.pio/build/<env>/firmware.factory.bin (bootloader + partitions + boot_app0 + app) on every build."""
 Import("env")
 
 import os
@@ -18,19 +19,7 @@ if not sha:
         sha = "unknown"
 env.Append(CPPDEFINES=[("WEB4_GIT_SHA", '\\"%s\\"' % sha)])
 
-
-def merge_bin(source, target, env):
-    images = []
-    for offset, path in env.get("FLASH_EXTRA_IMAGES", []):
-        images += [env.subst(offset), env.subst(path)]
-    images += [env.subst("$ESP32_APP_OFFSET"), str(source[0])]
-    out = join(env.subst("$BUILD_DIR"), "web4-watch-merged-0x0.bin")
-    print("WEB4 merge images: " + " ".join(images))
-    cmd = [env.subst("$PYTHONEXE"), "-m", "esptool", "--chip", "esp32s3", "merge-bin",
-           "-o", out, "--flash-mode", "keep", "--flash-freq", "keep", "--flash-size", "keep"] + images
-    if subprocess.call(cmd) != 0:
-        raise SystemExit("WEB4 merge-bin failed")
-    print("WEB4 merged image: " + out)
-
-
-env.AddPostAction("$BUILD_DIR/${PROGNAME}.bin", merge_bin)
+# The library finder does not hand the core's Network library to WiFi, WebServer and friends
+# under chain+; add it everywhere, the way the maker's platformio_build.py adds SPI and Wire.
+framework_dir = env.PioPlatform().get_package_dir("framework-arduinoespressif32")
+env.Append(CPPPATH=[join(framework_dir, "libraries", "Network", "src")])
