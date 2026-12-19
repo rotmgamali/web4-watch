@@ -55,8 +55,9 @@ void otaBegin()
         badSeq = trySeq;
         p.putUInt("bad_seq", badSeq);
         lastResult = "update " + String(trySeq) + " failed, rolled back";
+        p.remove("try_seq");
     }
-    p.remove("try_seq");
+    // try_seq equal to our own number stays until otaHealthy(): if this image dies first, the old one finds it.
     p.end();
     Serial.printf("OTA boot seq=%u slot=%s pending_verify=%s bad_seq=%u%s\n", WEB4_FW_SEQ, run ? run->label : "?",
                   pendingVerify ? "yes" : "no", (unsigned)badSeq, trySeq && trySeq != WEB4_FW_SEQ ? " rolled_back=yes" : "");
@@ -76,6 +77,10 @@ void otaHealthy()
 {
     if (healthy) return;
     healthy = true;
+    Preferences p;
+    p.begin("web4ota", false);
+    p.remove("try_seq");  // only now: a new image that never gets here leaves it for the old one to mark bad
+    p.end();
     if (pendingVerify) {
         esp_ota_mark_app_valid_cancel_rollback();
         if (deadline) esp_timer_stop(deadline);

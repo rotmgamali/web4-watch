@@ -40,3 +40,14 @@ const lv_image_dsc_t *web4Art(Web4ArtId id)
     d.data = (const uint8_t *)px;
     return &d;
 }
+
+int web4ArtCheck()
+{
+    const lv_image_dsc_t *a = web4Art(WEB4_ART_CARD);
+    if (!a) return 16;
+    const uint16_t *px = (const uint16_t *)a->data;
+    int bad = 0;
+    for (int y = 228; y < 232; y++)
+        for (int x = 8; x < 12; x++) bad += px[y * 240 + x] != web4To565(x, y, 0x16, 0x16, 0x1F);
+    return bad;
+}

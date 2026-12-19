@@ -22,10 +22,13 @@ static const uint32_t ADV_FAST_MS = 30000;
 static const uint16_t IDLE_MIN = 240, IDLE_MAX = 252, IDLE_LAT = 4, IDLE_TO = 600;  // 300-315 ms, 6 s
 static const uint16_t BUSY_MIN = 12, BUSY_MAX = 24, BUSY_LAT = 0, BUSY_TO = 200;    // 15-30 ms, 2 s
 static const uint32_t BUSY_HOLD_MS = 10000;
-static const uint32_t PAIR_WAIT_MS = 30000;   // the pairing protocol's own timeout
+static const uint32_t PAIR_WAIT_MS = 30000;   // the Bluetooth pairing protocol's own 30 s limit (NimBLE enforces it): a longer wait cannot help
 static const uint32_t ANCS_REPLY_MS = 3000;
 static const uint16_t TITLE_MAX = 32, MSG_MAX = 100;
 static const bool PIPE_TEST_ECHO = true;      // v1a: DATA is echoed (no TLS relay yet; build piece 4 replaces this)
+static const uint32_t AUTH_WAIT_MS = 40000;   // a link not authenticated by then is dropped: one slot, never held by a stranger
+static const uint32_t PING_EVERY_MS = 15000;  // the watch asks the Web4 Relay app; a PONG says it answers
+static const uint32_t APP_GONE_MS = 40000;
 
 struct Chunk {
     uint16_t len;
@@ -37,12 +40,15 @@ static NimBLEServer *server;
 static NimBLECharacteristic *upChr;
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile uint16_t mtu = 23;
-static volatile bool encrypted, upSubscribed, restartAdv = true, authDone, authOk, authBonded, pairPending;
+static volatile bool encrypted, upWanted, restartAdv = true, authDone, authOk, authBonded, pairPending;
 static volatile uint32_t pairPin;
 static volatile uint16_t pairConn, authConn;
 static uint32_t rxDropped;  // counted from both tasks; a lost count is harmless
 static NimBLEAddress authAddr;
-static uint32_t pairAt, fastUntil, busyUntil;
+static volatile uint32_t connAt;
+static uint32_t pairAt, fastUntil, busyUntil, pingAt, pongAt, advHoldUntil;
+static uint8_t authFails;
+static uint16_t pingSeq;
 static bool fastAdv, busy, bleUp;
 
 static PipeCredits credits[PIPE_STREAMS];
@@ -55,7 +61,7 @@ static NimBLERemoteCharacteristic *ancsCp;
 static bool ancsWanted, ancsOn;
 static const char *ancsState = "waiting for a paired phone";
 static uint32_t ancsQueue[8];
-static bool ancsBuzzQ[8], ancsBuzz;
+static uint8_t ancsBuzzQ[8], ancsBuzz;
 static uint8_t ancsHead, ancsCount;
 static uint32_t ancsUid, ancsAt;
 static bool ancsBusy;
@@ -73,9 +79,10 @@ static void push(QueueHandle_t q, const uint8_t *b, size_t n)
 class ServerCb : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer *s, NimBLEConnInfo &ci) override
     {
-        conn = ci.getConnHandle();
+        connAt = millis();  // before conn: bleLoop must never see the new link with an old time
         encrypted = false;
-        upSubscribed = false;
+        upWanted = false;
+        conn = ci.getConnHandle();
         NimBLEDevice::startSecurity(conn);  // encryption first: the pipe and ANCS both need it
         s->setDataLen(conn, 251);
         s->updatePhy(conn, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK, 0);
@@ -84,7 +91,7 @@ class ServerCb : public NimBLEServerCallbacks {
     {
         conn = BLE_HS_CONN_HANDLE_NONE;
         encrypted = false;
-        upSubscribed = false;
+        upWanted = false;
         pairPending = false;
         restartAdv = true;
         Serial.printf("BLE disconnected reason=%d\n", reason);
@@ -101,7 +108,9 @@ class ServerCb : public NimBLEServerCallbacks {
         authConn = ci.getConnHandle();
         authAddr = ci.getIdAddress();
         authBonded = ci.isBonded();
-        authOk = ci.isEncrypted();
+        // Must 2 of the v1a read: encrypted is not enough (NimBLE does not enforce MITM, so a Just Works peer
+        // would pass): only a bond made with the six digits confirmed on both sides counts.
+        authOk = ci.isEncrypted() && ci.isAuthenticated() && ci.isBonded();
         authDone = true;
     }
 };
@@ -109,7 +118,7 @@ class ServerCb : public NimBLEServerCallbacks {
 class DownCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &ci) override
     {
-        if (!ci.isEncrypted()) {  // WRITE_ENC already refuses this; never trust one gate alone
+        if (!ci.isEncrypted() || !ci.isAuthenticated()) {  // WRITE_AUTHEN already refuses this; never trust one gate alone
             rxDropped++;
             return;
         }
@@ -121,8 +130,9 @@ class DownCb : public NimBLECharacteristicCallbacks {
 class UpCb : public NimBLECharacteristicCallbacks {
     void onSubscribe(NimBLECharacteristic *, NimBLEConnInfo &ci, uint16_t sub) override
     {
-        // The UP characteristic counts as subscribed only on an encrypted link.
-        upSubscribed = (sub & 1) && ci.isEncrypted();
+        // Remember what the phone asked; the watch sends on UP only once the link is held (bleLinkHeld), so a
+        // subscription written before the pairing finished (iOS does that) still counts afterwards.
+        upWanted = sub & 1;
         if ((sub & 1) && !ci.isEncrypted()) NimBLEDevice::startSecurity(ci.getConnHandle());
     }
 };
@@ -174,7 +184,7 @@ void bleForget()
 // ---------- the pipe ----------
 static bool sendFrame(uint8_t stream, uint8_t type, uint16_t seq, const uint8_t *data, size_t len)
 {
-    if (!bleLinkHeld() || !upSubscribed) return false;
+    if (!bleLinkHeld() || !upWanted) return false;
     uint8_t out[251];
     size_t n = web4PipeBuild(out, sizeof(out), stream, type, seq, data, len);
     if (!n || n > (size_t)mtu - 3) return false;
@@ -210,17 +220,20 @@ static void onFrame(const uint8_t *b, size_t n)
         Serial.printf("PIPE ping seq=%u len=%u pong=sent\n", f.seq, (unsigned)f.len);
         break;
     case PIPE_CREDIT:
+        k = 0;
         if (web4PipeCreditCount(f, k)) credits[f.stream].grant(k);
         Serial.printf("PIPE credit stream=%u add=%u now=%u\n", f.stream, k, (unsigned)credits[f.stream].n);
         break;
     case PIPE_CLOSE:
         credits[f.stream].reset();
+        txSeq[f.stream] = 0;  // a new stream starts at seq 0 (the app refuses an OPEN that does not)
         if (f.stream == 0) burstLeft = 0;
         Serial.printf("PIPE close stream=%u reason=%d\n", f.stream, f.len ? f.data[0] : 0);
         break;
     case PIPE_OPEN: {  // only the watch opens a stream (PIPE.md)
         uint8_t r = PIPE_CLOSE_PROTOCOL;
-        sendFrame(f.stream, PIPE_CLOSE, txSeq[f.stream]++, &r, 1);
+        sendFrame(f.stream, PIPE_CLOSE, txSeq[f.stream], &r, 1);
+        txSeq[f.stream] = 0;
         Serial.printf("PIPE open_from_phone stream=%u refused\n", f.stream);
         break;
     }
@@ -241,6 +254,27 @@ static void onFrame(const uint8_t *b, size_t n)
         }
         break;
     case PIPE_PONG:
+        if (f.seq == pingSeq && f.len == 2 && f.data[0] == 'w' && f.data[1] == '4') pongAt = millis() | 1;
+        break;
+    case PIPE_ACK: {
+        uint8_t r;
+        if (web4PipeAck(f, r)) web4OnAck(f.seq, r);
+        else Serial.printf("PIPE ack_bad len=%u\n", (unsigned)f.len);
+        break;
+    }
+    case PIPE_LINE: {
+        uint8_t b;
+        char from[48], text[480];
+        if (web4PipeLine(f, b, from, sizeof(from), text, sizeof(text))) {
+            Serial.printf("PIPE line buzz=%u from_len=%u text_len=%u\n", b, (unsigned)strlen(from), (unsigned)strlen(text));
+            web4OnLine(b, from, text);
+        } else {
+            Serial.printf("PIPE line_bad len=%u\n", (unsigned)f.len);
+        }
+        break;
+    }
+    case PIPE_ACT:  // only the watch sends ACT
+        Serial.println("PIPE act_from_phone ignored");
         break;
     }
 }
@@ -304,7 +338,8 @@ static void ancsLoop()
         if (ancsCount < 8) {
             uint8_t i = (ancsHead + ancsCount++) % 8;
             ancsQueue[i] = e.uid;
-            ancsBuzzQ[i] = web4AncsBuzz(e);  // silent notifications show without a buzz
+            // silent: no buzz; marked important: two short (it needs you); else one short (to know)
+            ancsBuzzQ[i] = !web4AncsBuzz(e) ? WEB4_BUZZ_NONE : (e.flags & ANCS_IMPORTANT) ? WEB4_BUZZ_YOU : WEB4_BUZZ_KNOW;
         }
     }
     while (xQueueReceive(dsQ, &c, 0) == pdTRUE) {
@@ -323,7 +358,7 @@ static void ancsLoop()
             // App id and lengths only on serial: the text itself is shown on the watch, never logged.
             Serial.printf("ANCS notif uid=%u app=%s title_len=%u line_len=%u\n", (unsigned)ancsUid, app, (unsigned)strlen(title),
                           (unsigned)strlen(msg));
-            web4OnNotification(app, title, msg, ancsBuzz);
+            web4OnNotification(app, title, msg, (Web4Buzz)ancsBuzz);
             ancsBusy = false;
         }
     }
@@ -359,7 +394,8 @@ void bleBegin()
     server->setCallbacks(&serverCb);
     server->advertiseOnDisconnect(false);  // bleLoop restarts it, fast first
     NimBLEService *svc = server->createService(PIPE_SVC);
-    svc->createCharacteristic(PIPE_DOWN, NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC)->setCallbacks(&downCb);
+    svc->createCharacteristic(PIPE_DOWN, NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN)
+        ->setCallbacks(&downCb);
     upChr = svc->createCharacteristic(PIPE_UP, NIMBLE_PROPERTY::NOTIFY);
     upChr->setCallbacks(&upCb);
     server->start();
@@ -382,7 +418,9 @@ void bleBegin()
 void bleLoop()
 {
     if (!bleUp) return;
-    if (restartAdv) {
+    // After a refused pairing the watch waits before it advertises again (2, 4, 8, 16, then 30 s): a phone that
+    // still holds an old bond otherwise reconnects and fails about once a second.
+    if (restartAdv && (int32_t)(millis() - advHoldUntil) >= 0) {
         restartAdv = false;
         for (auto &c : credits) c.reset();
         memset(txSeq, 0, sizeof(txSeq));
@@ -393,7 +431,14 @@ void bleLoop()
         ancsCp = nullptr;
         ancsState = "waiting for a paired phone";
         web4OnPairPrompt(0);
+        pongAt = 0;
         advertise(true);
+    }
+    // Should 6 of the v1a read: a link that is not authenticated in 40 s gives the one slot back.
+    if (conn != BLE_HS_CONN_HANDLE_NONE && !encrypted && millis() - connAt > AUTH_WAIT_MS) {
+        Serial.println("BLE drop not_authenticated_in_40s");
+        server->disconnect(conn);
+        connAt = millis();  // one try per 40 s while the radio closes it
     }
     if (conn == BLE_HS_CONN_HANDLE_NONE && fastAdv && (int32_t)(millis() - fastUntil) > 0) advertise(false);
 
@@ -414,13 +459,17 @@ void bleLoop()
         encrypted = authOk;
         Serial.printf("BLE auth encrypted=%s bonded=%s mtu=%u\n", authOk ? "yes" : "no", authBonded ? "yes" : "no", (unsigned)mtu);
         if (authOk) {
+            authFails = 0;
+            pingAt = millis() - PING_EVERY_MS;  // ask the app at once
             setBusy(false);
             server->updateConnParams(conn, IDLE_MIN, IDLE_MAX, IDLE_LAT, IDLE_TO);
             ancsWanted = true;
         } else {
-            // A phone that forgot us, or a pairing refused: forget its bond so a fresh pairing can start.
-            NimBLEDevice::deleteBond(authAddr);
+            // A phone that forgot us, or a pairing refused: forget its bond (if we hold one) so a fresh pairing can start.
+            if (NimBLEDevice::isBonded(authAddr)) NimBLEDevice::deleteBond(authAddr);
             server->disconnect(authConn);
+            if (authFails < 5) authFails++;
+            advHoldUntil = millis() + (authFails < 5 ? 1000u << authFails : 30000u);
         }
     }
     if (ancsWanted && bleLinkHeld()) ancsStart();
@@ -430,18 +479,49 @@ void bleLoop()
     burstPump();
     if (ancsOn) ancsLoop();
     if (busy && !burstLeft && (int32_t)(millis() - busyUntil) > 0) setBusy(false);
+    if (bleLinkHeld() && upWanted && millis() - pingAt >= PING_EVERY_MS) {
+        pingAt = millis();
+        const uint8_t p[2] = {'w', '4'};
+        sendFrame(PIPE_PING_STREAM, PIPE_PING, ++pingSeq, p, 2);
+    }
+}
+
+int bleBonds() { return bleUp ? NimBLEDevice::getNumBonds() : 0; }
+void bleWake() { if (conn == BLE_HS_CONN_HANDLE_NONE) restartAdv = true; }
+
+Web4Conn web4LinkConn()
+{
+    if (!bleLinkHeld()) return WEB4_NO_LINK;
+    return upWanted && pongAt && millis() - pongAt < APP_GONE_MS ? WEB4_LINKED : WEB4_NO_APP;
+}
+
+bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *text)
+{
+    size_t room = web4PipeMaxPayload(mtu);
+    if (room > 244) room = 244;
+    bool last = false;
+    for (uint8_t part = 0; !last; part++) {
+        uint8_t out[251];
+        size_t n = web4PipeActPiece(out, sizeof(out), seq, kind, id, text, room, part, last);
+        if (!n || !upWanted || !bleLinkHeld() || !upChr->notify(out, n, conn)) return false;
+        txFrames++;
+    }
+    return true;
 }
 
 String bleText()
 {
     if (!bleUp) return "Bluetooth failed to start";
-    if (pairPending) return String("Pair with this phone?\n") + String(pairPin) + "\nSame on the phone? Press\nthe side button.";
+    if (pairPending) {
+        char t[96];
+        snprintf(t, sizeof(t), "Pair with this phone? %06u. Same number on your phone? Press the side button.", (unsigned)pairPin);
+        return t;
+    }
     String s;
-    if (conn == BLE_HS_CONN_HANDLE_NONE) s = String("Waiting for the phone\n(advertising ") + (fastAdv ? "fast)" : "slow)");
-    else if (!encrypted) s = "Connected, pairing...";
-    else s = String("Paired. MTU ") + mtu + (busy ? " busy" : " idle");
-    s += String("\nPipe in ") + rxFrames + " out " + txFrames + " credit " + (unsigned)credits[0].n + "/" + (unsigned)credits[1].n;
-    s += String("\nNotifications: ") + ancsState;
+    if (conn == BLE_HS_CONN_HANDLE_NONE) s = String("waiting for the phone (") + NimBLEDevice::getNumBonds() + " bonded)";
+    else if (!encrypted) s = "connected, pairing...";
+    else s = String("paired, Web4 Relay app ") + (web4LinkConn() == WEB4_LINKED ? "answers" : "not answering");
+    s += String(". Pipe in ") + rxFrames + " out " + txFrames + ", MTU " + mtu + ". Notifications: " + ancsState;
     return s;
 }
 

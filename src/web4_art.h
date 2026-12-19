@@ -19,3 +19,8 @@ enum Web4ArtId {
 
 // The picture, or nullptr if it could not be decoded (the screen then shows its plain colour).
 const lv_image_dsc_t *web4Art(Web4ArtId id);
+
+// The self-test's art check (the watch's SELFTEST art and host/render.cpp's ART CHECK): a 4x4 block of the card
+// art's plain corner, (8..11, 228..231), must be the page colour #16161F with the dither, which covers all
+// sixteen dither thresholds. Returns the number of wrong pixels (16 if the art did not decode).
+int web4ArtCheck();

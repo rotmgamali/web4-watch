@@ -1,10 +1,8 @@
-// The fake backend: fills the store with made-up lines so every screen can be seen and pressed.
-// Nothing here is real work, a real company or a real person. Nothing leaves the watch.
-// v1a's pipe replaces this whole file (same three functions, see web4_store.h).
+// The demo: made-up rows so every screen can be seen and pressed. Used only after the serial command
+// "demo on" (web4_backend.cpp); the screens then say "demo". Nothing here is real work, a real company or
+// a real person. Nothing leaves the watch.
 #include <stdio.h>
 #include "web4_store.h"
-
-Web4Store web4Store;
 
 static const char *DEMO_WORDS[] = {"Ask", "the", "team", "to", "finish", "the", "quarterly", "report", "by",
                                    "Friday", "and", "send", "me", "the", "draft."};
@@ -29,7 +27,7 @@ static void addCard(const char *id, const char *who, const char *when, const cha
     web4Copy(c.body, body);
     web4Copy(c.yes, yes);
     web4Copy(c.no, no);
-    c.phoneOnly = phoneOnly;
+    c.watchAnswerable = !phoneOnly;
     web4Copy(c.replies[0], r0);
     web4Copy(c.replies[1], r1);
     web4Copy(c.replies[2], r2);
@@ -63,9 +61,13 @@ static void setLine(const char *from, const char *text, Web4Buzz buzz)
     web4Store.line.seq++;
 }
 
-void web4BackendBegin()
+void web4DemoBegin()
 {
-    web4Store.demo = true;
+    // the backend has cleared the store and set demo
+    listening = false;
+    noticeDone = false;
+    wordsShown = 0;
+    replyAtMs = startedMs = 0;
     web4Store.conn = WEB4_LINKED;
     addCard("c1", "Finance", "9:02 am", "Approve the March invoice run?",
             "What it is. 42 invoices drafted from the March time records, each total checked against the hours.\n\n"
@@ -105,7 +107,7 @@ static void removeCard(const char *id)
     }
 }
 
-void web4BackendLoop(uint32_t nowMs)
+void web4DemoLoop(uint32_t nowMs)
 {
     if (!startedMs) startedMs = nowMs ? nowMs : 1;
     lastNowMs = nowMs;
@@ -133,11 +135,8 @@ static void replyLater(const char *text)
     replyAtMs = (lastNowMs + 2500) | 1;  // the OS agent answers a moment later; never 0 (0 = none)
 }
 
-void web4Emit(const Web4Action &a)
+void web4DemoEmit(const Web4Action &a)
 {
-    char log[200];
-    snprintf(log, sizeof(log), "ACTION kind=%u id=%s text=%s", (unsigned)a.kind, a.id ? a.id : "", a.text ? a.text : "");
-    web4HwLog(log);
     switch (a.kind) {
     case WEB4_ACT_CARD_ANSWER:
         removeCard(a.id ? a.id : "");

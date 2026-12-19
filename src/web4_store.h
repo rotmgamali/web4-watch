@@ -1,8 +1,8 @@
 // The one seam between the watch's screens and whatever feeds them.
 // The screens (web4_ui.cpp) only READ web4Store and only EMIT web4Emit().
-// A backend fills the store and receives the actions. Today that backend is the fake
-// (web4_fake.cpp: made-up Web4 lines, demo only). v1a's Bluetooth pipe replaces that one
-// file with its own web4BackendBegin / web4BackendLoop / web4Emit and nothing else changes.
+// A backend fills the store and receives the actions: web4_backend.cpp (v1c), fed by the Bluetooth pipe
+// and the iPhone's notifications through the link functions below. The made-up rows of web4_fake.cpp
+// appear only after the serial command "demo on" (the screens then say "demo").
 //
 // Rules for any writer:
 //   - text is plain ASCII (the watch's font has no curly quotes, dashes or accents);
@@ -46,7 +46,8 @@ struct Web4Card {          // one card that waits on him
     char body[1200];       // the whole card; paragraphs split by a blank line
     char yes[16];          // the card's own button words, e.g. "Approve"
     char no[16];           // e.g. "Decline"
-    bool phoneOnly;        // money, the irreversible, anything outward: "Open on phone", no buttons
+    bool watchAnswerable;  // opt-in: only true shows the card's buttons; false (the default, a zeroed card)
+                           // is phone only: "Open on phone", no buttons, no voice answer
     char replies[WEB4_MAX_REPLIES][64];  // likely replies, written by the OS agent for this card
 };
 
@@ -70,6 +71,15 @@ struct Web4Line {          // the newest line: a phone notification or the OS ag
     Web4Buzz buzz;
 };
 
+// Phone only unless the data says the watch may answer and gives both button words.
+inline bool web4CardPhoneOnly(const Web4Card &c) { return !c.watchAnswerable || !c.yes[0] || !c.no[0]; }
+
+struct Web4Result {        // the phone's answer to one send: bumped once per send, in order
+    uint32_t seq;
+    uint8_t kind;          // the Web4ActKind that was sent
+    bool ok;               // true only when the phone acknowledged delivery
+};
+
 struct Web4Store {
     // filled by the backend
     Web4Card cards[WEB4_MAX_CARDS];
@@ -82,11 +92,13 @@ struct Web4Store {
     Web4Conn conn;
     char heard[512];       // words heard so far while listening (live), then the final words
     bool demo;             // true while the fake fills the store: the screens say "demo"
+    Web4Result result;     // "Sent" is shown only from here, never on the tap
     // filled by main.cpp
     char clock[8];         // "9:41", or "--:--" when the clock is not set
     char date[32];         // "Friday 18 December"
-    int8_t battery;        // percent, -1 unknown
+    int8_t battery;        // percent, -1 no battery (the power chip reads none)
     bool charging;
+    char sys[480];         // the Watch screen: version, Bluetooth, Wi-Fi, updates (main.cpp)
     // bumped by web4Touch() on every change
     uint32_t version;
 };
@@ -105,7 +117,7 @@ template <size_t N> inline void web4Copy(char (&dst)[N], const char *src)
 }
 
 // What the screens send. Every action goes to the OS agent through the backend.
-enum Web4ActKind : uint8_t {
+enum Web4ActKind : uint8_t {  // numbers are on the wire too (PIPE.md ACT kind)
     WEB4_ACT_CARD_ANSWER = 1,  // id = card, text = the button's words (card.yes or card.no)
     WEB4_ACT_CARD_PHONE,       // id = card: put this card on his phone
     WEB4_ACT_PROMPT,           // text = the prompt, word for word
@@ -128,3 +140,17 @@ void web4HwLog(const char *line);
 void web4BackendBegin();                  // fill the store once
 void web4BackendLoop(uint32_t nowMs);     // called every loop; may change the store
 void web4Emit(const Web4Action &action);  // an action from the screens
+
+// The link (web4_ble.cpp on the watch, host/render.cpp for the pictures).
+Web4Conn web4LinkConn();  // no bonded link: NO_LINK; linked but the Web4 Relay app does not answer: NO_APP
+bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *text);  // false: nothing went
+// ... and what the link hands the backend (web4_backend.cpp):
+void web4OnAck(uint16_t seq, uint8_t result);                                         // PIPE.md ACK
+void web4OnLine(uint8_t buzz, const char *from, const char *text);                    // PIPE.md LINE (UTF-8)
+void web4OnNotification(const char *app, const char *title, const char *line, Web4Buzz buzz);  // ANCS (UTF-8)
+void web4DemoSet(bool on);  // serial "demo on" / "demo off"
+
+// The made-up rows (web4_fake.cpp), used by the backend only while demo is on.
+void web4DemoBegin();
+void web4DemoLoop(uint32_t nowMs);
+void web4DemoEmit(const Web4Action &action);
