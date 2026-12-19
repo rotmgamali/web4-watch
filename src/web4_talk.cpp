@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <ESP_I2S.h>
 #include <esp_heap_caps.h>
+#include <esp_partition.h>
 #include <freertos/idf_additions.h>
 #include <opus.h>
 #include "web4_talk.h"
@@ -31,6 +32,7 @@ static uint8_t *ringBuf;                     // PSRAM, 2 s of frames
 static TalkRing ring;
 static SemaphoreHandle_t lock;               // the ring, between the encode task and the loop
 static TaskHandle_t task;
+static bool taskCaps;                        // made with ...WithCaps: deleted only with vTaskDeleteWithCaps (talk read, must 2)
 static volatile bool running, taskDone, micOn, testMode;
 static volatile uint32_t pkts, pktBytes, encErr, micShort, clipped, encUsSum, encUsMax;
 static volatile int16_t peak;
@@ -42,6 +44,11 @@ static uint32_t framesSent, lastLineMs, lastBarMs, stoppedAt, testStart;
 static uint8_t viewPage = 0xFE, viewRow;
 static char viewId[129];
 static char words[100];                      // the phone's text, ASCII; cleared at stop
+
+// Set while the microphone is on; a restart with it set (a crash) erases the core dump at the next boot, since the
+// encode task's stack and libopus's locals may hold sound (talk read, should 1). Survives a panic, not a power-off.
+static const uint32_t MIC_MARK = 0x4D494331;
+static RTC_NOINIT_ATTR uint32_t micMark;
 
 extern "C" char *scratch_ptr;                // libopus's pseudo-stack (NONTHREADSAFE_PSEUDOSTACK, celt.c): zeroed at stop
 
@@ -100,7 +107,7 @@ static void encodeTask(void *)
     memset(slot, 0, sizeof(slot));
     memset(pkt, 0, sizeof(pkt));
     taskDone = true;
-    vTaskDelete(NULL);
+    vTaskSuspend(NULL);  // micAndEncoderOff deletes it: a task made WithCaps cannot free its own buffers (talk read, must 2)
 }
 
 // ---------- start and stop ----------
@@ -108,7 +115,16 @@ static void micAndEncoderOff()
 {
     if (running) {
         running = false;
-        for (uint32_t t0 = millis(); !taskDone && millis() - t0 < 1000;) delay(5);  // the read times out in 100 ms
+        // the read times out in 100 ms; suspended = past its last line, so it can be deleted
+        for (uint32_t t0 = millis(); task && !(taskDone && eTaskGetState(task) == eSuspended) && millis() - t0 < 1000;) delay(5);
+    }
+    if (task) {
+        if (taskDone && eTaskGetState(task) == eSuspended) {
+            if (taskCaps) vTaskDeleteWithCaps(task);  // the control block (internal) and the PSRAM stack both freed
+            else vTaskDelete(task);
+        } else {
+            Serial.println("TALK task_stuck (not deleted)");  // never deleted mid-run: it may hold the ring's lock
+        }
     }
     if (micOn) mic.end();  // the driver goes: no clock, no sound data
     micOn = false;
@@ -124,6 +140,7 @@ static void micAndEncoderOff()
     }
     if (scratch_ptr && !running) memset(scratch_ptr, 0, GLOBAL_STACK_SIZE);
     web4Store.talk.level = 0;
+    micMark = 0;
 }
 
 // Microphone, encoder and task; false (everything undone) if any part fails.
@@ -150,6 +167,7 @@ static bool micAndEncoderOn(bool test)
     xSemaphoreTake(lock, portMAX_DELAY);
     ring.begin(ringBuf, cap > 64 ? 64 : cap);
     xSemaphoreGive(lock);
+    micMark = MIC_MARK;
     // The maker's PDM set-up for this watch (LilyGoLib src/audio/AudioDevice.h, the ESP-IDF 5 path).
     mic.setPinsPdmRx(MIC_SCK, MIC_DAT);
     if (!mic.begin(I2S_MODE_PDM_RX, 16000, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO, I2S_STD_SLOT_LEFT)) {
@@ -166,8 +184,10 @@ static bool micAndEncoderOn(bool test)
     taskDone = false;
     // Core 0, beside NimBLE's host (higher priority) and away from the screen's loop on core 1. The stack is in PSRAM
     // when the framework allows it (libopus works on its own pseudo-stack, malloc'd once, in PSRAM by the 4 KB rule).
+    task = nullptr;
     BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(encodeTask, "talk", 8192, NULL, 3, &task, 0, MALLOC_CAP_SPIRAM);
     const char *stackIn = "psram";
+    taskCaps = ok == pdPASS;
     if (ok != pdPASS) {
         ok = xTaskCreatePinnedToCore(encodeTask, "talk", 8192, NULL, 3, &task, 0);
         stackIn = "internal";
@@ -175,6 +195,7 @@ static bool micAndEncoderOn(bool test)
     if (ok != pdPASS) {
         running = false;
         taskDone = true;
+        task = nullptr;
         Serial.println("TALK fail task");
         micAndEncoderOff();
         return false;
@@ -196,11 +217,12 @@ static void setBar(Web4TalkMode m, const char *text)
 
 static void heapLine(const char *what)
 {
-    Serial.printf("TALK %s frames=%u lost=%u credit=%u pkts=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u internal_free=%u internal_min=%u largest_internal=%u\n",
+    // every caller is the loop task (the BLE frames are taken from a queue in bleLoop), so NULL is the loop's own stack
+    Serial.printf("TALK %s frames=%u lost=%u credit=%u pkts=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u\n",
                   what, (unsigned)framesSent, (unsigned)ring.droppedTotal, (unsigned)bleTalkCredit(), (unsigned)pkts,
                   (unsigned)(pkts ? encUsSum / pkts : 0), (unsigned)encUsMax, (unsigned)micShort, (unsigned)encErr,
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
 
 static void stopTalk(TalkStop why)
@@ -266,6 +288,10 @@ static void startTalk()
 
 void web4HwTalk(bool start)
 {
+    if (testStart) {  // talk read, should 8: the press is not lost without a word
+        Serial.println("TALK press_ignored (talk test running)");
+        return setBar(WEB4_TALK_AMBER, "Mic test: talk after it");
+    }
     if (start) startTalk();
     else stopTalk(TALK_STOP_PRESSED);
 }
@@ -282,7 +308,7 @@ void web4OnTalk(const TalkState &t)
 void web4OnTalkClosed(uint8_t reason)
 {
     Serial.printf("TALK closed_by_phone reason=%u\n", reason);
-    if (live) stopTalk(rules.phone.state == TALK_PHONE_STOP ? TALK_STOP_PHONE : TALK_STOP_PHONE_CLOSED);
+    if (live) stopTalk(web4TalkClosedWhy(reason, rules.phone.state == TALK_PHONE_STOP, framesSent, bleTalkCredit()));
 }
 
 // ---------- the loop (core 1) ----------
@@ -316,9 +342,12 @@ void web4TalkLoop()
         uint32_t p = pkts, b = pktBytes, s = encUsSum, mx = encUsMax, sh = micShort, er = encErr, cl = clipped;
         int16_t pk = peak;
         micAndEncoderOff();
-        Serial.printf("TALK test frames=%u bytes=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u peak=%d clipped=%u internal_min=%u largest_internal=%u\n",
+        setBar(WEB4_TALK_OFF, "");
+        // internal_free here against the start line's: equal on a second run (the task's buffers are freed, must 2)
+        Serial.printf("TALK test frames=%u bytes=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u peak=%d clipped=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u\n",
                       (unsigned)p, (unsigned)b, (unsigned)(p ? s / p : 0), (unsigned)mx, (unsigned)sh, (unsigned)er, pk, (unsigned)cl,
-                      (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
         heap_caps_monitor_local_minimum_free_size_stop();
     }
     if (!live) {
@@ -358,6 +387,15 @@ void web4TalkLoop()
 
 bool web4TalkLive() { return live; }
 
+void web4TalkBoot()
+{
+    if (micMark != MIC_MARK) return;
+    micMark = 0;
+    const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
+    esp_err_t e = p ? esp_partition_erase_range(p, 0, p->size) : ESP_ERR_NOT_FOUND;
+    Serial.printf("TALK boot_after_mic_on coredump_erased=%s\n", e == ESP_OK ? "yes" : "no");
+}
+
 // `talk test`: 10 s of microphone through the encoder with no link; prints counts. Nothing is sent or kept.
 void web4TalkTest()
 {
@@ -366,6 +404,7 @@ void web4TalkTest()
         return;
     }
     perFrame = TALK_PKTS_MAX;
+    unsigned before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     heap_caps_monitor_local_minimum_free_size_start();
     if (!micAndEncoderOn(true)) {
         heap_caps_monitor_local_minimum_free_size_stop();
@@ -373,7 +412,10 @@ void web4TalkTest()
         return;
     }
     testStart = millis() ? millis() : 1;
-    Serial.println("TALK test start seconds=10");
+    Serial.printf("TALK test start seconds=10 internal_free=%u\n", before);
+    memset(&rules, 0, sizeof(rules));
+    stoppedAt = 0;
+    setBar(WEB4_TALK_AMBER, "Mic test, nothing sent");  // talk read, should 2: he sees the microphone is on
 }
 
 void web4TalkSelfTest()

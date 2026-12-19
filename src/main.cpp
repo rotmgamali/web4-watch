@@ -38,6 +38,7 @@ static const uint8_t HAPTIC_LONG = 15;            // "750 ms Alert 100%"
 static const uint32_t WAKE_IGNORE_MS = 150;       // a button click this soon after a wake is the wake itself
 static const uint32_t JOIN_TIMEOUT_MS = 20000;
 static const uint32_t RETRY_MS = 60000;           // saved networks are tried again this often while none is joined
+static const uint32_t WAKE_WIFI_AFTER_MS = 1000;  // after the saver ends: past the 450 ms double-press window of the waking press
 static const char *HEALTH_URL = "https://api.web4guru.com/healthz";
 static const uint32_t PORTAL_MS = 300000;         // the open setup network closes after 5 min with no phone on it
 static const float BATTERY_MAH = 470;
@@ -747,7 +748,9 @@ static void saveBattery(bool on)
         setCpuFrequencyMhz(80);
     } else {
         setCpuFrequencyMhz(240);
-        wifiStart();
+        // Not wifiStart() here: its scan blocks the loop 2 to 4 s. wifiLoop starts Wi-Fi once the waking press's
+        // double-press window has passed, and never while a talk is live (talk read, must 1 and should 9).
+        lastRetryMs = millis() - RETRY_MS + WAKE_WIFI_AFTER_MS;
     }
 }
 
@@ -844,6 +847,7 @@ void setup()
     digitalWrite(IR_SEND, LOW);  // IR emitter unused: a shop review reports heat when it is driven
 
     Serial.begin(115200);
+    web4TalkBoot();  // a crash with the microphone on: its core dump is erased before anything else runs
     otaBegin();  // first: a new image that never gets healthy hands the watch back to the old one
     LilyGoDeviceInitOptions opts = instance.getDefaultInitOptions();
     opts.initFatfs = false;  // no USB drive: Wi-Fi settings live in NVS

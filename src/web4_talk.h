@@ -132,7 +132,8 @@ inline size_t web4PipeView(uint8_t *out, size_t cap, uint8_t page, uint8_t row, 
 
 // Why a talk ended, as the watch's own record and serial line (`TALK stop why=<n>`): the CLOSE reason when the
 // watch sent one (0, 4, 5, 6, 7), else 8 the phone stopped it (TALK state 2), 9 the phone closed the stream,
-// 10 the link dropped, 11 the microphone or encoder did not start, 12 the link is too small for sound.
+// 10 the link dropped, 11 the microphone or encoder did not start, 12 the link is too small for sound, 13 the phone's
+// app is too old for live talk (it refused the OPEN before any credit).
 enum TalkStop : uint8_t {
     TALK_GO = 255,
     TALK_STOP_PRESSED = 0,
@@ -145,6 +146,7 @@ enum TalkStop : uint8_t {
     TALK_STOP_LINK = 10,
     TALK_STOP_MIC = 11,
     TALK_STOP_MTU = 12,
+    TALK_STOP_OLD_APP = 13,
 };
 
 // The clocks of one talk. All times are the caller's milliseconds.
@@ -209,6 +211,14 @@ inline int web4TalkCloseReason(TalkStop s)
     return s == TALK_STOP_PRESSED || s == TALK_STOP_QUIET || s == TALK_STOP_CAP || s == TALK_STOP_GAVE_UP || s == TALK_STOP_BATTERY ? (int)s : -1;
 }
 
+// Why a talk ended when the phone closed its stream. An app before live talk knows no target 4 and answers the OPEN at
+// once with CLOSE reason 1, before any credit or frame (talk read, should 3): say to update it, not "the phone ended".
+inline TalkStop web4TalkClosedWhy(uint8_t reason, bool phoneStopped, uint32_t framesSent, uint32_t credit)
+{
+    if (phoneStopped) return TALK_STOP_PHONE;
+    return reason == PIPE_CLOSE_REFUSED && !framesSent && !credit ? TALK_STOP_OLD_APP : TALK_STOP_PHONE_CLOSED;
+}
+
 // The phone's sentences for TALK state 2 and 3 (PIPE.md); the phone's own text is used for a why not listed.
 inline const char *web4TalkPhoneLine(uint8_t why)
 {
@@ -253,6 +263,7 @@ inline void web4TalkStopLine(TalkStop s, const TalkRules &r, bool linkHeld, cons
     case TALK_STOP_LINK: t = "Stopped: phone out of reach"; break;
     case TALK_STOP_MIC: t = "Stopped: the microphone did not start"; break;
     case TALK_STOP_MTU: t = "Not started: the link to your phone is still setting up. Try again in a minute."; break;
+    case TALK_STOP_OLD_APP: t = "Not started: update Web4 Relay on your phone"; break;
     default: break;
     }
     snprintf(out, cap, "%s", t);
@@ -290,6 +301,7 @@ void web4TalkLoop();      // every loop: frames out, VIEW, the stop rules, the b
 bool web4TalkLive();      // a talk is on: Wi-Fi stays off, the screen never goes dark, no sleep
 void web4TalkTest();      // serial "talk test": 10 s of microphone through the encoder, no link, counts printed
 void web4TalkSelfTest();  // one SELFTEST line: the microphone driver and the talk flag
+void web4TalkBoot();      // setup(): after a restart with the microphone on, the core dump is erased
 // ... and provided by main.cpp:
 void web4HwTalkStarting();  // Wi-Fi off for the whole talk
 void web4HwTalkEnded();     // Wi-Fi may come back

@@ -266,6 +266,12 @@ int main(int argc, char **argv)
         snap("talk-live-card-sent-not-taken");
         talkBar(WEB4_TALK_STOPPED, "Not started: the link to your phone is still setting up. Try again in a minute.", 0, 0, 0, 0);
         snap("talk-stopped-longest-line");
+        talkBar(WEB4_TALK_STOPPED, "Not started: update Web4 Relay on your phone", 0, 0, 0, 0);
+        snap("talk-stopped-old-app");
+        talkBar(WEB4_TALK_AMBER, "Mic test, nothing sent", 0, 0, 0, 60);
+        snap("talk-test-mic-on");
+        talkBar(WEB4_TALK_AMBER, "Mic test: talk after it", 0, 0, 0, 20);
+        snap("talk-test-press-ignored");
         talkBar(WEB4_TALK_OFF, "", 0, 0, 0, 0);
         snap("talk-off-card-back-again");
     }

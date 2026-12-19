@@ -312,7 +312,7 @@ static void onFrame(const uint8_t *b, size_t n)
     }
     case PIPE_DATA:
         setBusy(true);
-        if (!PIPE_TEST_ECHO) break;
+        if (!PIPE_TEST_ECHO || f.stream != 0) break;  // the echo test is stream 0's: never spends the talk's credit (talk read, should 7)
         if (web4PipeBurstCount(f, count)) {
             burstLeft = count;
             burstSeq = 0;

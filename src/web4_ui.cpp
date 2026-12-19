@@ -45,6 +45,7 @@ static int openRow = 255;     // for VIEW: the card's place in Needs you (0-9) o
 // live talk's bar, over every page (design section 4); the back buttons' words move under it while it shows
 static lv_obj_t *talkBar, *talkDot, *talkText, *talkCount, *backLbl[3];
 static int nBack = 0, talkDotSize = 0;
+static bool lineHeld;  // a line with a buzz not yet shown (it came during a talk)
 static bool talkOn() { return web4Store.talk.mode == WEB4_TALK_LIVE || web4Store.talk.mode == WEB4_TALK_AMBER; }
 // notice, locked, no link
 static lv_obj_t *noticeFrom, *noticeText, *noticeScroll, *lockTime, *lockDots[4], *lockHint, *nolinkText;
@@ -568,6 +569,7 @@ static void buildTalkBar()
     lv_obj_set_style_border_side(talkBar, LV_BORDER_SIDE_BOTTOM, 0);
     lv_obj_set_style_border_width(talkBar, 2, 0);
     talkDot = plain(talkBar);
+    lv_obj_remove_flag(talkDot, LV_OBJ_FLAG_CLICKABLE);  // the bar takes no taps: they fall to the Back button under it
     lv_obj_set_style_radius(talkDot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(talkDot, C_RED, 0);
     lv_obj_set_style_bg_opa(talkDot, LV_OPA_COVER, 0);
@@ -1013,12 +1015,17 @@ void web4UiLoop()
         seenLineSeq = ln.seq;
         if (ln.buzz != WEB4_BUZZ_NONE) {
             web4HwBuzz(ln.buzz);
-            // never over his talk (it would change the page he is talking about) or the lock: the buzz alone tells him
-            if (!talkOn() && cur != WEB4_SCR_LOCKED) {
-                fillNotice();
-                if (cur != WEB4_SCR_NOTICE) overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES ? cur : (cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME);
-                show(WEB4_SCR_NOTICE, false);
-            }
+            lineHeld = true;
+        }
+    }
+    // never over his talk (it would change the page he is talking about): a line that came during it shows when it
+    // stops (talk read, should 4); on the lock the buzz alone tells him, as before
+    if (lineHeld && !talkOn()) {
+        lineHeld = false;
+        if (cur != WEB4_SCR_LOCKED) {
+            fillNotice();
+            if (cur != WEB4_SCR_NOTICE) overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES ? cur : (cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME);
+            show(WEB4_SCR_NOTICE, false);
         }
     }
 }

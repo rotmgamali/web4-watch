@@ -614,6 +614,14 @@ int main()
         assert(web4TalkCloseReason(TALK_STOP_PRESSED) == 0 && web4TalkCloseReason(TALK_STOP_QUIET) == 4 && web4TalkCloseReason(TALK_STOP_CAP) == 5);
         assert(web4TalkCloseReason(TALK_STOP_GAVE_UP) == 6 && web4TalkCloseReason(TALK_STOP_BATTERY) == 7);
         assert(web4TalkCloseReason(TALK_STOP_PHONE) == -1 && web4TalkCloseReason(TALK_STOP_LINK) == -1 && web4TalkCloseReason(TALK_STOP_MTU) == -1);
+        // the phone closed the stream: an old app refuses the OPEN (reason 1) before any credit or frame
+        assert(web4TalkClosedWhy(PIPE_CLOSE_REFUSED, false, 0, 0) == TALK_STOP_OLD_APP && web4TalkCloseReason(TALK_STOP_OLD_APP) == -1);
+        assert(web4TalkClosedWhy(PIPE_CLOSE_REFUSED, false, 0, 32) == TALK_STOP_PHONE_CLOSED);  // credit given: a new app
+        assert(web4TalkClosedWhy(PIPE_CLOSE_REFUSED, false, 5, 0) == TALK_STOP_PHONE_CLOSED);   // frames went: not the old app
+        assert(web4TalkClosedWhy(PIPE_CLOSE_NORMAL, false, 0, 0) == TALK_STOP_PHONE_CLOSED);
+        assert(web4TalkClosedWhy(PIPE_CLOSE_REFUSED, true, 0, 0) == TALK_STOP_PHONE);           // after TALK state 2
+        web4TalkStopLine(TALK_STOP_OLD_APP, TalkRules(), true, "", line, sizeof(line));
+        assert(!strcmp(line, "Not started: update Web4 Relay on your phone"));
         // the fallback road: taken stays 0, so "team not reading" never shows
         TalkRules fb;
         fb.begin(0);
