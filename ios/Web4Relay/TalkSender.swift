@@ -1,0 +1,264 @@
+import Foundation
+
+/// The door's error code, and the seq `watch_talk` expects, from a refusal's body.
+func doorError(_ body: Data?) -> (code: String?, expected: Int?) {
+    let e = (body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["error"] as? [String: Any]
+    return (e?["code"] as? String, e?["expected"] as? Int)
+}
+
+/// One talk's phrases to the door (design section 3; PIPE.md "Where the phrases go"). `watch_talk`, one call at a time,
+/// in order; when the door has no `watch_talk`, one `watch_say` per thought. Phrases wait in memory only, 10 minutes at
+/// most, then are dropped and counted. Everything on the main queue; the clock is injected for the tests.
+final class TalkSender {
+    enum Road: Equatable { case talk, say }
+    static let keep: TimeInterval = 600, quiet: TimeInterval = 4, thoughtMax: TimeInterval = 30, sayPerHour = 60
+    static let noTalkDoor: Set<String> = ["not_implemented", "unknown_command", "machine_scope"]
+    /// The watch's CLOSE reason on a talk stream (PIPE.md) as the door's `why`.
+    static let whyFor: [UInt8: String] = [0: "pressed", 4: "silence", 5: "limit", 6: "lost", 7: "battery"]
+
+    typealias Call = (_ command: String, _ args: [String: AnyHashable], _ done: @escaping (DoorOutcome, Data?) -> Void) -> Void
+
+    private struct Item {
+        var op: String                  // start, phrase, end (watch_talk); say (watch_say)
+        var text = ""
+        var view: [String: String]?
+        var why = ""
+        var made: Date
+        var last: Date                  // a thought's newest phrase
+        var phrases = 0                 // phrases this item carries
+        var seq: Int?                   // given at the first try, kept for every retry
+        var nonce: String?
+        var words: Bool { op == "phrase" || op == "say" }
+    }
+
+    var canSend: () -> Bool = { true }   // false while the phone holds no credential: words wait
+    var onChange: (() -> Void)?
+    private let call: Call
+    private let now: () -> Date
+
+    private(set) var road = Road.talk
+    private(set) var heard = 0, sent = 0, taken = 0, dropped = 0
+    private(set) var note: String?          // the door's last plain sentence, or why words wait
+    private(set) var switchedOff = false    // watch_say answered 501 too: the watch is off for this account
+    private(set) var talk = TalkSender.newTalk()
+    var waiting: Int { queue.reduce(0) { $0 + $1.phrases } + (thought?.phrases ?? 0) }
+    var idle: Bool { ended && queue.isEmpty && thought == nil && !busy }
+
+    private var nextSeq = 0
+    private var queue: [Item] = []
+    private var thought: Item?
+    private var busy = false
+    private var ended = false
+    private var retryAt = Date.distantPast
+    private var backoff: TimeInterval = 2
+    private var says: [Date] = []
+    private var firstView: [String: String] = [:]
+    private var takenSeq = 0, ackedThisTalk = 0, takenBefore = 0
+
+    init(call: @escaping Call, now: @escaping () -> Date = Date.init) {
+        self.call = call
+        self.now = now
+    }
+
+    static func newTalk() -> String {
+        "t" + String((0..<16).map { _ in "abcdefghijklmnopqrstuvwxyz0123456789".randomElement()! })
+    }
+
+    func start(view: [String: String]) {
+        firstView = view
+        queue.append(Item(op: "start", view: view, made: now(), last: now()))
+        pump()
+    }
+
+    func phrase(_ text: String, view: [String: String]) {
+        heard += 1
+        if road == .talk {
+            queue.append(Item(op: "phrase", text: text, view: view, made: now(), last: now(), phrases: 1))
+        } else {
+            think(text, view: view, at: now())
+        }
+        pump()
+    }
+
+    func end(why: String) {
+        guard !ended else { return }
+        ended = true
+        if road == .talk { queue.append(Item(op: "end", why: why, made: now(), last: now())) } else { closeThought() }
+        pump()
+    }
+
+    /// Once a second: close a quiet thought, drop phrases older than 10 minutes, retry when due.
+    func tick() {
+        let t = now()
+        if let th = thought, t.timeIntervalSince(th.last) >= TalkSender.quiet || t.timeIntervalSince(th.made) >= TalkSender.thoughtMax {
+            closeThought()
+        }
+        let old = { (i: Item) in i.words && t.timeIntervalSince(i.made) > TalkSender.keep }   // start and end carry no words
+        if let th = thought, old(th) { dropped += th.phrases; thought = nil }
+        var restartNeeded = false
+        queue = queue.enumerated().compactMap { pair -> Item? in
+            let (n, item) = pair
+            guard old(item), !(n == 0 && busy) else { return item }
+            dropped += item.phrases
+            if item.seq != nil { restartNeeded = true }   // tried, maybe landed: its number cannot be reused
+            return nil
+        }
+        if restartNeeded { restart() }
+        pump()
+    }
+
+    // MARK: the live road
+
+    private func pump() {
+        defer { onChange?() }
+        guard !busy, now() >= retryAt, canSend(), !queue.isEmpty else { return }
+        if road == .say { return pumpSay() }
+        if queue[0].seq == nil { queue[0].seq = nextSeq }
+        let item = queue[0]
+        var args: [String: AnyHashable] = ["talk": talk, "seq": item.seq!, "op": item.op]
+        if item.op == "phrase" { args["text"] = item.text }
+        if let v = item.view { args["view"] = v }
+        if item.op == "end" { args["why"] = item.why }
+        busy = true
+        call("watch_talk", args) { [weak self] outcome, body in self?.talked(outcome, body) }
+    }
+
+    private func talked(_ outcome: DoorOutcome, _ body: Data?) {
+        busy = false
+        guard road == .talk, let item = queue.first else { return pump() }
+        let error = doorError(body)
+        switch outcome {
+        case .ok(let json):
+            let r = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
+            if let t = r?["taken"] as? Int { takenSeq = max(takenSeq, t) }
+            delivered()
+        case .refused where error.code == "out_of_order":
+            // the next number: our last try landed after all; anything else: the door holds less (or more) than we
+            // think, and what we no longer hold cannot be resent, so a new talk carries what we still have
+            if let e = error.expected, let seq = item.seq, e == seq + 1 { delivered() } else { restart() }
+        case .switchedOff:
+            fallBack()
+        case .refused where TalkSender.noTalkDoor.contains(error.code ?? ""):
+            fallBack()
+        case .refused(let m):
+            note = m
+            if item.op == "start" { fallBack() } else { dropped += queue.removeFirst().phrases }   // words still reach the team
+        case .busy(let wait, let m):
+            retryAt = now().addingTimeInterval(wait)
+            note = m
+        case .unreached, .late:
+            retry()
+        case .unpaired:
+            note = "Not paired with your account"
+        }
+        pump()
+    }
+
+    private func delivered() {
+        let item = queue.removeFirst()
+        nextSeq = (item.seq ?? nextSeq) + 1
+        if item.op == "phrase" { sent += 1; ackedThisTalk += 1 }
+        taken = takenBefore + min(max(takenSeq, 0), ackedThisTalk)   // phrases are seq 1 to n; start is 0
+        backoff = 2
+        note = nil
+    }
+
+    private func restart() {
+        takenBefore = taken
+        takenSeq = 0
+        ackedThisTalk = 0
+        talk = TalkSender.newTalk()
+        nextSeq = 0
+        queue.removeAll { $0.op == "start" }
+        for i in queue.indices { queue[i].seq = nil }
+        queue.insert(Item(op: "start", view: firstView, made: now(), last: now()), at: 0)
+    }
+
+    private func retry() {
+        retryAt = now().addingTimeInterval(backoff)
+        backoff = min(backoff * 2, 30)
+        note = "Web4 not reached. Trying again."
+    }
+
+    // MARK: the fallback road
+
+    private func fallBack() {
+        road = .say
+        note = "The live road is not on for this account yet: one message per thought"
+        let waiting = queue.filter { $0.op == "phrase" }
+        queue = []
+        for p in waiting { think(p.text, view: p.view ?? [:], at: p.made) }
+        if ended { closeThought() }
+    }
+
+    private func think(_ text: String, view: [String: String], at t: Date) {
+        if thought == nil {
+            thought = Item(op: "say", text: text, view: view, made: t, last: t, phrases: 1)
+        } else {
+            thought!.text += " " + text
+            thought!.last = t
+            thought!.phrases += 1
+        }
+    }
+
+    /// A thought becomes one watch_say (more only past the door's 500 characters).
+    private func closeThought() {
+        guard let th = thought else { return }
+        thought = nil
+        let pieces = phrases(th.text.split(whereSeparator: \.isWhitespace).map(String.init), max: 500)
+        for (n, text) in pieces.enumerated() {
+            queue.append(Item(op: "say", text: text, view: th.view, made: th.made, last: th.last,
+                              phrases: n == pieces.count - 1 ? th.phrases : 0))
+        }
+    }
+
+    private func pumpSay() {
+        let t = now()
+        says.removeAll { t.timeIntervalSince($0) >= 3600 }
+        guard says.count < TalkSender.sayPerHour else {
+            retryAt = says[0].addingTimeInterval(3600)
+            note = "60 messages from the watch this hour: words wait on the phone"
+            return
+        }
+        if queue[0].nonce == nil { queue[0].nonce = UUID().uuidString }   // a retry is the same message
+        var args: [String: AnyHashable] = ["text": queue[0].text, "nonce": queue[0].nonce!]
+        if let h = queue[0].view?["cardHandle"] { args["cardHandle"] = h }
+        busy = true
+        call("watch_say", args) { [weak self] outcome, body in self?.said(outcome, body) }
+    }
+
+    private func said(_ outcome: DoorOutcome, _ body: Data?) {
+        busy = false
+        guard !queue.isEmpty else { return pump() }
+        let code = doorError(body).code
+        switch outcome {
+        case .ok:
+            sent += queue.removeFirst().phrases
+            taken = sent   // watch_say has no reader count: each message is a turn in his chat
+            says.append(now())
+            backoff = 2
+            note = nil
+            switchedOff = false
+        case .refused where code == "unknown_card":
+            queue[0].view?["cardHandle"] = nil   // the card is gone; the words still go
+        case .refused(let m) where code == "rate_limited":
+            retryAt = now().addingTimeInterval(300)
+            note = m
+        case .refused(let m):
+            dropped += queue.removeFirst().phrases
+            note = m
+        case .busy(let wait, let m):
+            retryAt = now().addingTimeInterval(wait)
+            note = m
+        case .switchedOff:
+            switchedOff = true
+            retryAt = now().addingTimeInterval(60)
+            note = "The watch is switched off for this account"
+        case .unreached, .late:
+            retry()
+        case .unpaired:
+            note = "Not paired with your account"
+        }
+        pump()
+    }
+}

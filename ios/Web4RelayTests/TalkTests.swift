@@ -1,0 +1,470 @@
+import AVFoundation
+import XCTest
+@testable import Web4Relay
+
+private func frame(_ stream: UInt8, _ type: FrameType, _ seq: UInt16, _ payload: [UInt8] = []) -> Data {
+    Frame(stream: stream, type: type, seq: seq, payload: Data(payload)).bytes
+}
+
+/// 20 ms of one level at 16 kHz: a "word" is a run of blocks at its own level, silence is level 0.
+private func block(_ level: Float, samples: Int = 320) -> AVAudioPCMBuffer {
+    let b = AVAudioPCMBuffer(pcmFormat: OpusDecoder.pcmFormat, frameCapacity: AVAudioFrameCount(samples))!
+    for n in 0..<samples { b.floatChannelData![0][n] = level }
+    b.frameLength = AVAudioFrameCount(samples)
+    return b
+}
+
+private func zeroed(_ b: AVAudioPCMBuffer) -> Bool {
+    b.frameLength == 0 && UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameCapacity)).allSatisfy { $0 == 0 }
+}
+
+/// A stand-in for one on-device request: hears a word per run of blocks at one level ("w<level x 1000>").
+private final class WordRecognizer: Recognizer {
+    static var made: [WordRecognizer] = []
+    var given: [AVAudioPCMBuffer] = []
+    let copies: [AVAudioPCMBuffer] = []
+    var failOnStart = false
+    private var words: [String] = []
+    private var lastLevel: Float = 0
+    private var onWords: ((String) -> Void)?
+    private var onDone: ((String) -> Void)?
+    var onFailed: ((String) -> Void)?
+    var onFinal: ((String, Double) -> Void)?
+    private var fed = 0.0
+
+    init() { WordRecognizer.made.append(self) }
+
+    func start(onWords: @escaping (String) -> Void, onDone: @escaping (String) -> Void, onFailed: @escaping (String) -> Void) {
+        self.onWords = onWords
+        self.onDone = onDone
+        self.onFailed = onFailed
+    }
+    func append(_ pcm: AVAudioPCMBuffer) {
+        given.append(pcm)
+        fed += Double(pcm.frameLength) / 16000
+        let level = pcm.floatChannelData![0][0]
+        if level > 0, level != lastLevel { words.append("w\(Int((level * 1000).rounded()))"); onWords?(words.joined(separator: " ")) }
+        lastLevel = level
+    }
+    /// The single-session road: everything heard so far is final, up to here.
+    func finalNow() { onFinal?(words.joined(separator: " "), fed); words = [] }
+    func finish() { onDone?(words.joined(separator: " ")) }
+    func cancel() {}
+}
+
+private func chained() -> LiveTalk {
+    WordRecognizer.made = []
+    let t = LiveTalk(format: 2, chained: true) { _ in WordRecognizer() }!
+    t.readiness = { nil }
+    return t
+}
+
+final class TalkFrameTests: XCTestCase {
+    func testTalkLayoutAndSaturation() {
+        let st = TalkStatus(state: 1, why: 0, heard: 3, sent: 2, taken: 70000, text: "hello")
+        XCTAssertEqual([UInt8](Frame.talk(seq: 5, st, maxPayload: 240).bytes),
+                       [0xFF, 11, 0, 5, 1, 0, 0, 3, 0, 2, 0xFF, 0xFF] + Array("hello".utf8))
+        // the text keeps the newest words when the frame is small
+        let small = Frame.talk(seq: 0, TalkStatus(state: 2, why: 7, text: "abcdefgh"), maxPayload: 11)
+        XCTAssertEqual(small.payload.count, 11)
+        XCTAssertEqual(String(decoding: small.payload.suffix(3), as: UTF8.self), "fgh")
+    }
+
+    func testViewFromTheWatchAndHarmlessUnknowns() {
+        let r = PipeRouter()
+        XCTAssertEqual(r.receive(frame(0xFF, .view, 9, [5, 101, 3] + Array("e_1".utf8))), [.view(WatchView(page: 5, row: 101, id: "e_1"))])
+        XCTAssertEqual(r.receive(frame(0xFF, .view, 9, [1, 255, 0])), [.view(WatchView(page: 1))])
+        XCTAssertEqual(r.receive(frame(0xFF, .view, 9, [1, 255, 4, 65])), [])   // id past the end
+        XCTAssertEqual(r.receive(frame(0, .view, 9, [1, 255, 0])), [])          // not the link stream
+        XCTAssertEqual(r.receive(frame(0xFF, .talk, 1, [1, 0, 0, 0, 0, 0, 0, 0])), [])   // phone to watch only
+        XCTAssertNil(Frame(Data([0xFF, 13, 0, 0])))                              // a type nobody knows yet
+    }
+
+    func testTalkStreamOpensClosesAndStaysAlone() {
+        let r = PipeRouter()
+        XCTAssertEqual(r.receive(frame(1, .open, 0, [4, 1])), [.openTalk(1, 1)])
+        XCTAssertEqual(r.talkReady(1), [.send(Frame(stream: 1, type: .credit, seq: 0, payload: Data([0, 32])))])
+        XCTAssertEqual(r.receive(frame(0, .open, 0, [4, 2])), [.send(Frame(stream: 0, type: .close, seq: 0, payload: Data([1])))])
+        XCTAssertEqual(r.receive(frame(1, .close, 0, [4])), [.closeTalk(1, 4)])   // quiet for 10 minutes
+        _ = r.receive(frame(1, .open, 0, [4, 1]))
+        XCTAssertEqual(r.linkDropped(), [.closeTalk(1, 6)])
+        _ = r.receive(frame(1, .open, 0, [4, 9]))   // the app judges the format, so it can say why
+        XCTAssertEqual(r.talkStopped(1, .refused), [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([1])))])
+        XCTAssertFalse(r.isOpen(1))
+    }
+
+    func testCreditsStartAt32AndTopUpAt16() {
+        let r = PipeRouter()
+        _ = r.receive(frame(1, .open, 0, [4, 1]))
+        _ = r.talkReady(1)
+        for n in 1...15 {
+            XCTAssertEqual(r.receive(frame(1, .data, UInt16(n), [0, 1, 7])), [.talk(1, Data([0, 1, 7]))], "frame \(n)")
+        }
+        XCTAssertEqual(r.receive(frame(1, .data, 16, [0])),
+                       [.talk(1, Data([0])), .send(Frame(stream: 1, type: .credit, seq: 1, payload: Data([0, 16])))])
+        for n in 17...48 { _ = r.receive(frame(1, .data, UInt16(n), [0])) }   // 32 more: the top-ups keep pace
+        XCTAssertTrue(r.isOpen(1))
+        XCTAssertEqual(r.receive(frame(1, .data, 50, [0])).first, .send(Frame(stream: 1, type: .close, seq: 4, payload: Data([3]))))   // a gap
+    }
+
+    func testDataBeyondCreditCloses() {
+        let r = PipeRouter()
+        _ = r.receive(frame(1, .open, 0, [4, 1]))   // no talkReady: no credit yet
+        XCTAssertEqual(r.receive(frame(1, .data, 1, [0])),
+                       [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([3]))), .closeTalk(1, 6)])
+    }
+}
+
+final class TalkSoundTests: XCTestCase {
+    /// The standard IMA-ADPCM encoder, for the round trip.
+    private func encode(_ pcm: [Int16]) -> (block: [UInt8], heard: [Int16]) {
+        var predictor = Int32(pcm[0]), index = 0
+        var out: [UInt8] = [UInt8(UInt16(bitPattern: pcm[0]) & 0xFF), UInt8(UInt16(bitPattern: pcm[0]) >> 8), 0, 0]
+        var nibbles: [UInt8] = []
+        var heard = [pcm[0]]
+        for s in pcm.dropFirst() {
+            let step = ImaAdpcm.steps[index]
+            var diff = Int32(s) - predictor
+            var code: UInt8 = 0
+            if diff < 0 { code = 8; diff = -diff }
+            var delta = step >> 3
+            if diff >= step { code |= 4; diff -= step; delta += step }
+            if diff >= step >> 1 { code |= 2; diff -= step >> 1; delta += step >> 1 }
+            if diff >= step >> 2 { code |= 1; delta += step >> 2 }
+            predictor = min(max(predictor + (code & 8 != 0 ? -delta : delta), -32768), 32767)
+            index = min(max(index + ImaAdpcm.indexStep[Int(code & 7)], 0), 88)
+            nibbles.append(code)
+            heard.append(Int16(predictor))
+        }
+        for i in stride(from: 0, to: nibbles.count, by: 2) { out.append(nibbles[i] | (i + 1 < nibbles.count ? nibbles[i + 1] << 4 : 0)) }
+        return (out, heard)
+    }
+
+    func testAdpcmRoundTrip() throws {
+        let pcm = (0..<321).map { Int16(8000 * sin(Double($0) * 2 * .pi * 440 / 16000)) }
+        let (block, heard) = encode(pcm)
+        XCTAssertEqual(block.count, 164)
+        let back = try XCTUnwrap(ImaAdpcm.decode(block))
+        XCTAssertEqual(back, heard, "the decoder hears exactly what the encoder meant")
+        XCTAssertNil(ImaAdpcm.decode([0, 0, 0, 0]))     // under 5 bytes
+        XCTAssertNil(ImaAdpcm.decode([0, 0, 89, 0, 0]))  // index past 88
+    }
+
+    func testLostFramesBecomeSilenceAndBadFramesAreCounted() throws {
+        let sound = try XCTUnwrap(TalkSound(format: 2))
+        let out = sound.decode(Data([2, 0, 0, 0, 0] + [UInt8](repeating: 0x11, count: 160)))   // 2 lost, then 321 samples
+        XCTAssertEqual(out.map(\.frameLength), [642, 321])
+        XCTAssertEqual(sound.lost, 2)
+        XCTAssertEqual(sound.decode(Data([0, 1, 2])).map(\.frameLength), [960])   // unreadable: 60 ms of silence
+        XCTAssertEqual(sound.bad, 1)
+        XCTAssertEqual(sound.decode(Data()), [])
+        XCTAssertNil(TalkSound(format: 9))
+        XCTAssertNil(LiveTalk(format: 0, chained: true) { _ in WordRecognizer() })   // the phone says why 7
+    }
+
+    func testOpusFrameParsing() throws {
+        guard let sound = TalkSound(format: 1) else { throw XCTSkip("no Opus decoder on this Simulator runtime") }
+        XCTAssertEqual(sound.decode(Data([1, 9, 1, 2])).map(\.frameLength).first, 960)   // a len past the end: 60 ms lost + 60 ms bad
+        XCTAssertEqual(sound.bad, 1)
+        XCTAssertEqual(sound.lost, 1)
+    }
+}
+
+final class ChainTests: XCTestCase {
+    /// Words of 7 blocks (140 ms) back to back for two minutes, no pause: the 50 s cuts land inside words, and the
+    /// phrases joined must be exactly the words spoken, none lost and none doubled.
+    func testHardCutsLoseAndDoubleNoWord() {
+        let talk = chained()
+        var said: [String] = []
+        talk.onPhrase = { said.append($0) }
+        XCTAssertNil(talk.start())
+        var spoken: [String] = []
+        for id in 30..<(30 + 857) {
+            spoken.append("w\(id)")
+            for _ in 0..<7 { talk.feed(block(Float(id) / 1000)) }
+        }
+        var ended = false
+        talk.end { ended = true }
+        XCTAssertTrue(ended)
+        XCTAssertGreaterThanOrEqual(WordRecognizer.made.count, 3, "two minutes needs at least two cuts")
+        XCTAssertEqual(said.joined(separator: " ").split(separator: " ").map(String.init), spoken)
+        XCTAssertTrue(said.allSatisfy { $0.count <= 400 })
+    }
+
+    /// Five words, then a second of silence, four times: each pause ends a phrase.
+    func testPausesCutPhrases() {
+        let talk = chained()
+        var said: [String] = []
+        talk.onPhrase = { said.append($0) }
+        _ = talk.start()
+        var groups: [String] = []
+        var id = 100
+        for _ in 0..<4 {
+            var g: [String] = []
+            for _ in 0..<5 { g.append("w\(id)"); for _ in 0..<10 { talk.feed(block(Float(id) / 1000)) }; id += 1 }
+            groups.append(g.joined(separator: " "))
+            for _ in 0..<50 { talk.feed(block(0)) }
+        }
+        XCTAssertEqual(said, groups, "four pauses, four phrases, before the end")
+        talk.end {}
+        XCTAssertEqual(said, groups)
+    }
+
+    func testDoubledWordAtTheJoin() {
+        XCTAssertEqual(doubledAtJoin(["so", "the", "invoice"], ["Invoice,", "goes", "out"]), 1)
+        XCTAssertEqual(doubledAtJoin(["a", "b", "c"], ["b", "c", "d"]), 2)
+        XCTAssertEqual(doubledAtJoin(["a", "b"], ["c"]), 0)
+        XCTAssertEqual(phrases(["aaaa", "bbbb", "cccc"], max: 9), ["aaaa bbbb", "cccc"])
+    }
+}
+
+final class TalkBufferTests: XCTestCase {
+    func testSoundIsZeroedOncePhrasedAndAtTheEnd() {
+        let talk = chained()
+        _ = talk.start()
+        for _ in 0..<10 { talk.feed(block(0.2)) }
+        for _ in 0..<50 { talk.feed(block(0)) }   // the pause: the first request is finished and its sound zeroed
+        let first = WordRecognizer.made[0]
+        XCTAssertTrue(first.given.allSatisfy(zeroed), "sound kept after its phrase")
+        for _ in 0..<10 { talk.feed(block(0.3)) }
+        talk.end {}
+        XCTAssertTrue(talk.heldBuffers.isEmpty)
+        XCTAssertTrue(WordRecognizer.made.flatMap(\.given).allSatisfy(zeroed), "sound kept after the talk")
+    }
+
+    func testNothingIsKeptPast60Seconds() {
+        let talk = chained()
+        var clock = Date()
+        talk.now = { clock }
+        _ = talk.start()
+        for _ in 0..<10 { talk.feed(block(0.2)) }   // words, no pause, no final
+        let early = WordRecognizer.made[0].given
+        clock += 61
+        talk.tick()
+        XCTAssertTrue(talk.heldBuffers.isEmpty)
+        XCTAssertTrue(early.allSatisfy(zeroed))
+    }
+
+    func testOneSessionZeroesWhatIsFinalisedPast() {
+        WordRecognizer.made = []
+        let talk = LiveTalk(format: 2, chained: false) { onFinal in let r = WordRecognizer(); r.onFinal = onFinal; return r }!
+        talk.readiness = { nil }
+        var said: [String] = []
+        talk.onPhrase = { said.append($0) }
+        _ = talk.start()
+        let r = WordRecognizer.made[0]
+        for _ in 0..<10 { talk.feed(block(0.2)) }
+        r.finalNow()
+        for _ in 0..<10 { talk.feed(block(0.3)) }
+        XCTAssertEqual(said, ["w200"])
+        XCTAssertEqual(talk.heldBuffers.count, 10, "only the sound not yet final is kept")
+        XCTAssertTrue(r.given.prefix(10).allSatisfy(zeroed))
+        XCTAssertFalse(r.given.suffix(10).contains(where: zeroed))
+    }
+}
+
+final class TalkStopTests: XCTestCase {
+    func testRefusedBeforeStart() {
+        let talk = chained()
+        talk.readiness = { 2 }
+        XCTAssertEqual(talk.start(), 2)
+    }
+
+    func testLockedFailureStopsWithUnlock() {
+        let talk = chained()
+        var why: UInt8?
+        talk.onStop = { why = $0 }
+        talk.isLocked = { true }
+        _ = talk.start()
+        talk.feed(block(0.2))
+        WordRecognizer.made[0].onFailed?("denied")
+        XCTAssertEqual(why, 1)
+        XCTAssertTrue(talk.heldBuffers.isEmpty)
+    }
+
+    func testThreeFailuresInARowStop() {
+        let talk = chained()
+        var why: UInt8?
+        talk.onStop = { why = $0 }
+        _ = talk.start()
+        for n in 0..<3 { WordRecognizer.made[n].onFailed?("busy") }
+        XCTAssertEqual(why, 8)
+    }
+
+    func testMissingModelSaysSettingUp() {
+        WordRecognizer.made = []
+        let talk = LiveTalk(format: 2, chained: false) { _ in WordRecognizer() }!
+        talk.readiness = { nil }
+        var why: UInt8?
+        talk.onStop = { why = $0 }
+        _ = talk.start()
+        WordRecognizer.made[0].onFailed?(speechModelMissing)
+        XCTAssertEqual(why, 4)
+    }
+}
+
+/// The door, as the tests answer it: one call at a time, never two at once.
+private func str(_ a: [String: AnyHashable], _ k: String) -> String? { a[k] as? String }
+private func int(_ a: [String: AnyHashable], _ k: String) -> Int? { a[k] as? Int }
+
+private final class FakeDoor {
+    var calls: [(command: String, args: [String: AnyHashable])] = []
+    private var pending: ((DoorOutcome, Data?) -> Void)?
+
+    func call(_ command: String, _ args: [String: AnyHashable], _ done: @escaping (DoorOutcome, Data?) -> Void) {
+        XCTAssertNil(pending, "a second call while one is out")
+        calls.append((command, args))
+        pending = done
+    }
+
+    func answer(_ o: DoorOutcome, _ body: String? = nil) {
+        let p = pending
+        pending = nil
+        p?(o, body.map { Data($0.utf8) })
+    }
+
+    func ok(taken: Int) { answer(.ok(Data("{\"ok\":true,\"taken\":\(taken)}".utf8))) }
+    var last: [String: AnyHashable] { calls.last!.args }
+}
+
+final class TalkSenderTests: XCTestCase {
+    private var door = FakeDoor()
+    private var clock = Date()
+
+    private func sender() -> TalkSender {
+        door = FakeDoor()
+        return TalkSender(call: { [unowned self] in self.door.call($0, $1, $2) }, now: { [unowned self] in self.clock })
+    }
+
+    func testOneAtATimeInOrder() {
+        let s = sender()
+        s.start(view: ["page": "Now"])
+        s.phrase("one", view: ["page": "Now"])
+        s.phrase("two", view: ["page": "Needs you", "cardHandle": "e_1"])
+        s.end(why: "pressed")
+        XCTAssertEqual(door.calls.count, 1)
+        door.ok(taken: 0)
+        door.ok(taken: 0)
+        door.ok(taken: 1)
+        door.ok(taken: 2)
+        XCTAssertEqual(door.calls.map { int($0.args, "seq") }, [0, 1, 2, 3])
+        XCTAssertEqual(door.calls.map { str($0.args, "op") }, ["start", "phrase", "phrase", "end"])
+        XCTAssertEqual(str(door.calls[2].args, "text"), "two")
+        XCTAssertEqual(door.calls[2].args["view"] as? [String: String], ["page": "Needs you", "cardHandle": "e_1"])
+        XCTAssertEqual(str(door.last, "why"), "pressed")
+        XCTAssertEqual(Set(door.calls.map { str($0.args, "talk") }).count, 1)
+        XCTAssertTrue((s.heard, s.sent, s.taken, s.waiting) == (2, 2, 2, 0))
+        XCTAssertTrue(s.idle)
+    }
+
+    func testUnreachedRetriesTheSameSeqAndText() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("hello", view: [:])
+        door.answer(.unreached)
+        s.tick()
+        XCTAssertEqual(door.calls.count, 2, "no retry before the backoff")
+        clock += 3
+        s.tick()
+        XCTAssertEqual(door.calls.count, 3)
+        XCTAssertEqual(int(door.last, "seq"), 1)
+        XCTAssertEqual(str(door.last, "text"), "hello")
+    }
+
+    func testOutOfOrderResendsFromWhatTheDoorExpects() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("a", view: [:])
+        s.phrase("b", view: [:])
+        door.answer(.late)                    // seq 1 timed out but landed
+        clock += 3
+        s.tick()
+        door.answer(.refused("out of order"), #"{"ok":false,"error":{"code":"out_of_order","message":"x","expected":2}}"#)
+        XCTAssertEqual(int(door.last, "seq"), 2)   // "a" counted sent; "b" goes next
+        XCTAssertEqual(str(door.last, "text"), "b")
+        XCTAssertEqual(s.sent, 1)
+        let first = str(door.last, "talk")
+        door.answer(.refused("out of order"), #"{"ok":false,"error":{"code":"out_of_order","message":"x","expected":0}}"#)
+        // the door lost what we no longer hold: a new talk carries what is left
+        XCTAssertNotEqual(str(door.last, "talk"), first)
+        XCTAssertEqual(str(door.last, "op"), "start")
+        door.ok(taken: 0)
+        XCTAssertEqual(int(door.last, "seq"), 1)
+        XCTAssertEqual(str(door.last, "text"), "b")
+    }
+
+    func testPhrasesWaitTenMinutesAtMost() {
+        let s = sender()
+        var paired = false
+        s.canSend = { paired }
+        s.start(view: [:])
+        s.phrase("a", view: [:])
+        s.phrase("b", view: [:])
+        XCTAssertTrue(door.calls.isEmpty)
+        XCTAssertEqual(s.waiting, 2)
+        clock += 601
+        s.tick()
+        XCTAssertTrue((s.waiting, s.dropped) == (0, 2))
+        paired = true
+        s.tick()
+        XCTAssertEqual(str(door.last, "op"), "start", "the talk itself still opens")
+    }
+
+    func testNo501FallsBackToOneSayPerThought() {
+        let s = sender()
+        s.start(view: ["page": "Now"])
+        door.answer(.switchedOff)
+        XCTAssertEqual(s.road, .say)
+        s.phrase("land the chat page", view: ["page": "Needs you", "cardHandle": "e_7"])
+        clock += 2
+        s.phrase("tonight", view: [:])
+        s.tick()
+        XCTAssertEqual(door.calls.count, 1, "the thought is still open")
+        clock += 4
+        s.tick()
+        XCTAssertEqual(door.calls.last?.command, "watch_say")
+        XCTAssertEqual(str(door.last, "text"), "land the chat page tonight")
+        XCTAssertEqual(str(door.last, "cardHandle"), "e_7")
+        let nonce = str(door.last, "nonce")
+        XCTAssertNotNil(nonce)
+        door.answer(.unreached)
+        clock += 3
+        s.tick()
+        XCTAssertEqual(str(door.last, "nonce"), nonce, "a retry is the same message")
+        door.answer(.ok(Data("{\"ok\":true}".utf8)))
+        XCTAssertTrue((s.sent, s.taken) == (2, 2))
+    }
+
+    func testUnknownCommandAndMachineScopeAlsoFallBack() {
+        for code in ["unknown_command", "machine_scope", "not_implemented"] {
+            let s = sender()
+            s.start(view: [:])
+            door.answer(.refused("no"), "{\"ok\":false,\"error\":{\"code\":\"\(code)\",\"message\":\"no\"}}")
+            XCTAssertEqual(s.road, .say, code)
+        }
+    }
+
+    func testThoughtsCloseAt30SecondsAndSaysStayUnder60AnHour() {
+        let s = sender()
+        s.start(view: [:])
+        door.answer(.switchedOff)
+        for _ in 0..<31 { s.phrase("word", view: [:]); clock += 1; s.tick() }
+        XCTAssertEqual(door.calls.count, 2, "30 s of steady talk closes one thought")
+        door.answer(.ok(Data("{\"ok\":true}".utf8)))
+        for _ in 0..<70 {
+            s.phrase("more", view: [:])
+            clock += 5
+            s.tick()
+            if door.calls.last?.command == "watch_say" { door.answer(.ok(Data("{\"ok\":true}".utf8))) }
+        }
+        XCTAssertEqual(door.calls.filter { $0.command == "watch_say" }.count, 60)
+        XCTAssertGreaterThan(s.waiting, 0)
+    }
+
+    func testLateAckTellsTheWatch() {
+        XCTAssertEqual(DoorOutcome.late.ack.code, 2)
+        XCTAssertNotNil(DoorOutcome.late.ack.line)
+    }
+}

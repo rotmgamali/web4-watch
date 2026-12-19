@@ -6,11 +6,13 @@ import Foundation
 enum FrameType: UInt8 {
     case open = 1, data, close, credit, ping, pong
     case act, ack, line, sync   // 7 to 10, on the link stream only (PIPE.md)
+    case talk, view             // 11 phone to watch, 12 watch to phone: live talk (PIPE.md target 4)
 }
 
 enum Target: UInt8 {
     case api = 1      // plain TCP to api.web4guru.com:443; the watch runs TLS itself
     case speech = 2   // the phone's on-device speech test, only while its switch is on
+    case talk = 4     // live talk: the watch's microphone, made into words on the phone
 }
 
 enum CloseReason: UInt8 {
@@ -45,6 +47,15 @@ struct Frame: Equatable {
     }
 
     /// The phone's answer to one ACT (same seq): 0 delivered to Web4OS, 1 refused, 2 Web4OS not reached.
+    /// The live talk's state for the watch's bar: `state(1) why(1) heard(2) sent(2) taken(2) text`.
+    static func talk(seq: UInt16, _ s: TalkStatus, maxPayload: Int) -> Frame {
+        let n = { (v: Int) -> [UInt8] in let c = UInt16(min(max(v, 0), 65535)); return [UInt8(c >> 8), UInt8(c & 0xFF)] }
+        var t = s.text
+        while 8 + t.utf8.count > maxPayload, !t.isEmpty { t.removeFirst() }   // keep the newest words
+        return Frame(stream: linkStream, type: .talk, seq: seq,
+                     payload: Data([s.state, s.why] + n(s.heard) + n(s.sent) + n(s.taken)) + Data(t.utf8))
+    }
+
     static func ack(_ seq: UInt16, _ result: UInt8) -> Frame {
         Frame(stream: linkStream, type: .ack, seq: seq, payload: Data([result]))
     }
@@ -70,6 +81,29 @@ struct Frame: Equatable {
             let part = UInt8(i) | (i == starts.count - 1 ? 0x80 : 0)
             return Frame(stream: linkStream, type: .sync, seq: seq, payload: Data([part]) + Data(b[at..<min(at + size, b.count)]))
         }
+    }
+}
+
+/// What the watch's bar shows during a live talk (PIPE.md `TALK`).
+struct TalkStatus: Equatable {
+    var state: UInt8 = 0   // 0 none, 1 live, 2 stopped (microphone off now), 3 live, words kept on the phone
+    var why: UInt8 = 0
+    var heard = 0, sent = 0, taken = 0
+    var text = ""
+}
+
+/// What he is looking at on the watch (PIPE.md `VIEW`): `page(1) row(1) idlen(1) id`.
+struct WatchView: Equatable {
+    var page: UInt8
+    var row: UInt8   // 0 to 9 a card, 100 + n the n-th Now item, 255 none
+    var id: String   // the card's handle from the last SYNC, or ""
+
+    init(page: UInt8, row: UInt8 = 255, id: String = "") { self.page = page; self.row = row; self.id = id }
+
+    init?(_ payload: Data) {
+        let p = [UInt8](payload)
+        guard p.count >= 3, p.count >= 3 + Int(p[2]) else { return nil }
+        self.init(page: p[0], row: p[1], id: String(decoding: p[3..<(3 + Int(p[2]))], as: UTF8.self))
     }
 }
 
@@ -110,16 +144,16 @@ struct ActAssembler {
 
 /// Frames the watch may still send on one stream. Only the phone grants; the watch never sends beyond.
 struct CreditCounter: Equatable {
-    static let window = 16
-    static let low = 8
+    var window = 16
+    var low = 8
 
     private(set) var available = 0   // granted, not yet used by the watch
     private(set) var pending = 0     // received, not yet passed on
 
     /// The first grant, sent once the stream's far end is ready.
     mutating func open() -> UInt16 {
-        available = CreditCounter.window
-        return UInt16(CreditCounter.window)
+        available = window
+        return UInt16(window)
     }
 
     /// One frame arrived. false means the watch sent beyond its credit.
@@ -133,8 +167,8 @@ struct CreditCounter: Equatable {
     /// One received frame was passed on. Returns a top-up grant once the watch's credit is low.
     mutating func delivered() -> UInt16? {
         pending = max(pending - 1, 0)
-        guard available + pending <= CreditCounter.low else { return nil }
-        let grant = CreditCounter.window - available - pending
+        guard available + pending <= low else { return nil }
+        let grant = window - available - pending
         guard grant > 0 else { return nil }
         available += grant
         return UInt16(grant)
@@ -148,6 +182,10 @@ enum PipeAction: Equatable {
     case closeAPI(UInt8)
     case speech(UInt8, Data)            // one Opus packet; empty ends the utterance
     case closeSpeech(UInt8)
+    case openTalk(UInt8, UInt8)         // a live talk opened on this stream, in this sound format
+    case talk(UInt8, Data)              // one talk DATA payload: lost(1) then the sound
+    case closeTalk(UInt8, UInt8)        // the talk ended; the watch's reason (PIPE.md), 6 for a link drop
+    case view(WatchView)
     case action(WatchAction)            // a whole ACT, for the door
     case watchAck(UInt16, UInt8)        // the watch's ACK to a SYNC: 0 taken, 1 could not parse
 }
@@ -157,6 +195,8 @@ final class PipeRouter {
     static let streams: Set<UInt8> = [0, 1]
 
     var speechAllowed: () -> Bool = { false }
+    static let talkFormats: Set<UInt8> = [1, 2]   // 1 Opus, 2 IMA-ADPCM
+    static let talkLost: UInt8 = 6                // a talk ended by a link drop: the watch's "lost"
 
     private struct Stream {
         var target: Target
@@ -181,10 +221,16 @@ final class PipeRouter {
         case .open:
             guard PipeRouter.streams.contains(s), open[s] == nil, f.seq == 0,
                   let target = f.payload.first.flatMap(Target.init(rawValue:)),
-                  target != .speech || speechAllowed()
+                  target != .speech || speechAllowed(),
+                  target != .talk || !open.values.contains(where: { $0.target == .talk })   // one talk at a time
             else {
                 if open[s] != nil { return fail(s) }
                 return [.send(Frame(stream: s, type: .close, seq: 0, payload: Data([CloseReason.refused.rawValue])))]
+            }
+            if target == .talk {
+                // the app decides off and unknown formats, so it can tell the watch why (TALK, then talkStopped)
+                open[s] = Stream(target: target, credits: CreditCounter(window: 32, low: 16))
+                return [.openTalk(s, f.payload.dropFirst().first ?? 0)]
             }
             open[s] = Stream(target: target)
             if target == .api { return [.openAPI(s)] }
@@ -195,11 +241,11 @@ final class PipeRouter {
             st.nextIn &+= 1
             open[s] = st
             if st.target == .api { return [.writeAPI(s, f.payload)] }
-            // the speech test takes a packet at once
-            return [.speech(s, f.payload)] + grant(s, open[s]!.credits.delivered())
+            // the speech test and the talk take a frame at once (decoded and handed to the recogniser)
+            return [st.target == .talk ? .talk(s, f.payload) : .speech(s, f.payload)] + grant(s, open[s]!.credits.delivered())
         case .close:
             guard let st = open.removeValue(forKey: s) else { return [] }
-            return [st.target == .api ? .closeAPI(s) : .closeSpeech(s)]
+            return [farEnd(s, st.target, reason: f.payload.first ?? 0)]
         case .credit:
             return open[s] == nil ? [] : fail(s)   // only the phone grants
         case .act:
@@ -208,7 +254,10 @@ final class PipeRouter {
         case .ack:
             guard s == Frame.linkStream else { return [] }
             return [.watchAck(f.seq, f.payload.first ?? 1)]
-        case .line, .sync:
+        case .view:
+            guard s == Frame.linkStream, let v = WatchView(f.payload) else { return [] }
+            return [.view(v)]
+        case .line, .sync, .talk:
             return []   // phone to watch only
         }
     }
@@ -237,6 +286,18 @@ final class PipeRouter {
         return close(s, failed ? .networkFailed : .normal)
     }
 
+    /// The app accepted the talk: give the watch its first 32 credits.
+    func talkReady(_ s: UInt8) -> [PipeAction] {
+        guard open[s]?.target == .talk else { return [] }
+        return grant(s, open[s]!.credits.open())
+    }
+
+    /// The phone stopped the talk (after its TALK stop): close the stream with `reason`.
+    func talkStopped(_ s: UInt8, _ reason: CloseReason = .normal) -> [PipeAction] {
+        guard open[s]?.target == .talk else { return [] }
+        return close(s, reason)
+    }
+
     /// The final words of one utterance, then the empty end mark.
     func speechWords(_ s: UInt8, _ text: String, maxPayload: Int) -> [PipeAction] {
         guard open[s]?.target == .speech else { return [] }
@@ -246,7 +307,7 @@ final class PipeRouter {
 
     /// The Bluetooth link went down: drop every stream.
     func linkDropped() -> [PipeAction] {
-        let actions: [PipeAction] = open.keys.sorted().map { s in open[s]!.target == .api ? .closeAPI(s) : .closeSpeech(s) }
+        let actions: [PipeAction] = open.keys.sorted().map { s in farEnd(s, open[s]!.target, reason: PipeRouter.talkLost) }
         open = [:]
         acts.reset()
         return actions
@@ -281,6 +342,14 @@ final class PipeRouter {
     /// The watch broke the rules on an open stream: tell it, and drop the far end.
     private func fail(_ s: UInt8) -> [PipeAction] {
         let target = open[s]!.target
-        return close(s, .protocolError) + [target == .api ? .closeAPI(s) : .closeSpeech(s)]
+        return close(s, .protocolError) + [farEnd(s, target, reason: PipeRouter.talkLost)]
+    }
+
+    private func farEnd(_ s: UInt8, _ target: Target, reason: UInt8) -> PipeAction {
+        switch target {
+        case .api: return .closeAPI(s)
+        case .speech: return .closeSpeech(s)
+        case .talk: return .closeTalk(s, reason)
+        }
     }
 }

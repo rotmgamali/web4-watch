@@ -64,7 +64,16 @@ protocol Recognizer: AnyObject {
     func cancel()
     /// Sound the recogniser copied (format conversion), for the caller to zero.
     var copies: [AVAudioPCMBuffer] { get }
+    /// Live talk: zero and drop the copies of sound up to `seconds` from the start (finalised past, or too old).
+    func release(through seconds: Double)
 }
+
+extension Recognizer {
+    func release(through seconds: Double) {}
+}
+
+/// The failure an on-device recogniser reports when Apple's model is not on the phone yet (live talk does not wait).
+let speechModelMissing = "model-missing"
 
 /// The newest on-device recogniser the SDK has, else the older buffer API, on-device only.
 func onDeviceRecognizer() -> Recognizer {
@@ -194,6 +203,13 @@ final class BufferRecognizer: Recognizer {
 @available(iOS 26.0, *)
 final class AnalyzerRecognizer: Recognizer {
     private(set) var copies: [AVAudioPCMBuffer] = []
+    /// Live talk: each final piece, with where it ends in the sound (seconds from the start); partials are then the
+    /// volatile words only, and nothing is gathered for onDone.
+    var onFinal: ((String, Double) -> Void)?
+    /// The speech test fetches a missing model and waits; live talk starts the fetch and fails with speechModelMissing.
+    var installIfMissing = true
+    private var copyEnds: [Double] = []
+    private var fed = 0.0
     private var raw: AsyncStream<AVAudioPCMBuffer>.Continuation?
     private var task: Task<Void, Never>?
 
@@ -206,6 +222,10 @@ final class AnalyzerRecognizer: Recognizer {
                                                     reportingOptions: [.volatileResults], attributeOptions: [])
                 // fetches Apple's model once if missing; no sound is involved
                 if let install = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                    guard self?.installIfMissing ?? true else {
+                        Task { try? await install.downloadAndInstall() }
+                        return onFailed(speechModelMissing)
+                    }
                     try await install.downloadAndInstall()
                 }
                 let best: AVAudioFormat? = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
@@ -219,16 +239,20 @@ final class AnalyzerRecognizer: Recognizer {
                     var done = ""
                     for try await r in transcriber.results {
                         let text = String(r.text.characters)
-                        if r.isFinal { done += text; onWords(done) } else { onWords(done + text) }
+                        if let onFinal = self?.onFinal {
+                            if r.isFinal { onWords(""); onFinal(text, CMTimeGetSeconds(r.range.end)) } else { onWords(text) }
+                        } else if r.isFinal { done += text; onWords(done) } else { onWords(done + text) }
                     }
                     return done
                 }
                 var converter: AVAudioConverter?
                 for await pcm in rawStream {
+                    self?.fed += Double(pcm.frameLength) / pcm.format.sampleRate
                     if pcm.format == format { feed.yield(AnalyzerInput(buffer: pcm)); continue }
                     if converter == nil { converter = AVAudioConverter(from: pcm.format, to: format) }
                     guard let converter, let out = Self.convert(pcm, converter, format) else { continue }
                     self?.copies.append(out)
+                    self?.copyEnds.append(self?.fed ?? 0)
                     feed.yield(AnalyzerInput(buffer: out))
                 }
                 feed.finish()
@@ -243,6 +267,13 @@ final class AnalyzerRecognizer: Recognizer {
     func append(_ pcm: AVAudioPCMBuffer) { raw?.yield(pcm) }
     func finish() { raw?.finish() }
     func cancel() { raw?.finish(); task?.cancel() }
+
+    func release(through seconds: Double) {
+        let n = copyEnds.prefix { $0 <= seconds }.count
+        copies.prefix(n).forEach(wipe)
+        copies.removeFirst(n)
+        copyEnds.removeFirst(n)
+    }
 
     private static func convert(_ pcm: AVAudioPCMBuffer, _ converter: AVAudioConverter, _ format: AVAudioFormat) -> AVAudioPCMBuffer? {
         let ratio = format.sampleRate / pcm.format.sampleRate

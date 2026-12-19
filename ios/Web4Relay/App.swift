@@ -59,6 +59,7 @@ struct ContentView: View {
                     }
                     if let note = relay.pairingNote { Text(note).font(.footnote) }
                 }
+                LiveTalkSection(relay: relay)
                 Section {
                     LabeledContent("Last sync", value: relay.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "Never")
                     LabeledContent("Last action", value: relay.lastAction ?? "None")
@@ -72,6 +73,40 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("Web4 Relay")
+        }
+    }
+}
+
+/// Live talk: a double press on the watch streams its microphone here; the phone makes words and sends each phrase on.
+struct LiveTalkSection: View {
+    @ObservedObject var relay: Relay
+
+    var body: some View {
+        let t = relay.talk
+        Section {
+            Toggle("Live talk from the watch", isOn: $relay.talkAllowed)
+                .onChange(of: relay.talkAllowed) { _, on in
+                    if on { SFSpeechRecognizer.requestAuthorization { _ in } }
+                }
+            LabeledContent("Now", value: t.on ? "Listening" : "Off")
+            Text(t.words.isEmpty ? "…" : t.words)
+            LabeledContent("Heard by your phone", value: "\(t.heard)")
+            LabeledContent("Sent to Web4", value: "\(t.sent)")
+            LabeledContent("Taken by your team", value: "\(t.taken)")
+            if t.waiting > 0 { LabeledContent("Waiting on the phone", value: "\(t.waiting)") }
+            if t.dropped > 0 { LabeledContent("Not delivered", value: "\(t.dropped)") }
+            LabeledContent("Sound from the watch", value: "\(t.fps) a second, \(t.lost) lost")
+            LabeledContent("Road", value: t.road)
+            if let note = t.note { Text(note).font(.footnote) }
+            LabeledContent("Last stop", value: t.lastStop)
+        } header: {
+            Text("Live talk")
+        } footer: {
+            Text("Double press the watch to start and again to stop. Your words are made on this phone; the sound is never saved and never leaves it.")
+        }
+        .onAppear {
+            // ask once, while the app is open: iOS cannot ask with the phone in a pocket
+            if relay.talkAllowed, SFSpeechRecognizer.authorizationStatus() == .notDetermined { SFSpeechRecognizer.requestAuthorization { _ in } }
         }
     }
 }

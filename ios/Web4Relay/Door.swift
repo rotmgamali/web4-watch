@@ -10,6 +10,7 @@ enum DoorOutcome: Equatable {
     case unpaired                                   // 401: the credential is dead; stop calling
     case switchedOff                                // 501: the door is off for this account
     case unreached                                  // no answer, a redirect, a timeout, or not the contract's shape
+    case late                                       // no answer by the caller's deadline; the call may still land
 
     static func parse(status: Int?, retryAfter: String?, body: Data?) -> DoorOutcome {
         guard let status else { return .unreached }
@@ -39,6 +40,7 @@ enum DoorOutcome: Equatable {
         case .unpaired: return (1, "Unpaired. Pair Web4 Relay with your account on your phone.")
         case .switchedOff: return (1, "The watch is switched off for this account")
         case .unreached: return (2, nil)
+        case .late: return (2, "Web4 did not answer in time. It may still have gone through.")
         }
     }
 }
@@ -207,17 +209,27 @@ final class Door: NSObject, URLSessionTaskDelegate {
         return URLSession(configuration: c, delegate: self, delegateQueue: .main)
     }()
 
-    /// `done` runs on the main queue.
-    func call(_ command: String, _ args: [String: AnyHashable], credential: String?, done: @escaping (DoorOutcome) -> Void) {
+    /// `done` runs on the main queue, with the answer's body (for a refusal's code). Past `deadline` the call is
+    /// cancelled and answers `.late`: the server may still have acted on it.
+    func call(_ command: String, _ args: [String: AnyHashable], credential: String?, deadline: TimeInterval? = nil,
+              done: @escaping (DoorOutcome, Data?) -> Void) {
         var r = URLRequest(url: Door.url)
         r.httpMethod = "POST"
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if let credential { r.setValue(credential, forHTTPHeaderField: "X-Machine-Credential") }
         r.httpBody = try? JSONSerialization.data(withJSONObject: ["command": command, "args": args.mapValues { $0.base }] as [String: Any])
-        session.dataTask(with: r) { data, response, _ in
+        let task = session.dataTask(with: r) { data, response, error in
+            // only the deadline below cancels a call (a refused redirect is not a cancel)
+            if (error as? URLError)?.code == .cancelled { return done(.late, nil) }
             let http = response as? HTTPURLResponse
-            done(DoorOutcome.parse(status: http?.statusCode, retryAfter: http?.value(forHTTPHeaderField: "Retry-After"), body: data))
-        }.resume()
+            done(DoorOutcome.parse(status: http?.statusCode, retryAfter: http?.value(forHTTPHeaderField: "Retry-After"), body: data), data)
+        }
+        task.resume()
+        if let deadline {
+            DispatchQueue.main.asyncAfter(deadline: .now() + deadline) {
+                if task.state == .running { task.cancel() }
+            }
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

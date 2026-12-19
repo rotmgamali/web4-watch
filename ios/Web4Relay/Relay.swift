@@ -17,6 +17,24 @@ final class Relay: NSObject, ObservableObject {
     private static let savedWatch = "watchIdentifier"   // iOS's id for the bonded watch; not a secret
     private static let savedName = "watchName"          // the paired watch's short name; not a secret
     static let ackWindow: TimeInterval = 9               // the watch ignores an ACK after its 10 s
+    static let actDeadline: TimeInterval = 8             // a door call for an ACT is cut off inside the ACK window
+    private static let savedTalk = "liveTalk"            // the Live talk switch; not a secret
+    static let pageNames: [UInt8: String] = [0: "Home", 1: "Needs you", 2: "Now", 3: "Say it for me", 4: "The watch",
+                                             5: "A card", 6: "Replies"]
+    /// TALK state 2 and 3 sentences (PIPE.md), shown on the watch and on this screen.
+    static let talkWords: [UInt8: String] = [
+        1: "Stopped: unlock your phone",
+        2: "Stopped: allow speech in Web4 Relay",
+        3: "Stopped: speech is not available on your phone",
+        4: "Stopped: your phone is setting up speech. Try again in a minute.",
+        5: "Words stay on your phone: pair Web4 Relay with your account",
+        6: "Words stay on your phone: the watch is switched off for this account",
+        7: "Stopped: the phone cannot read the watch's sound",
+        8: "Stopped: speech failed on your phone",
+        9: "Stopped: live talk is off in Web4 Relay"]
+    static let endWords: [String: String] = ["pressed": "You stopped it on the watch", "silence": "Quiet for 10 minutes",
+                                             "limit": "60 minutes reached", "lost": "The watch and the phone lost each other",
+                                             "battery": "The watch's battery is low or it is warm"]
 
     enum Link: String {
         case off = "Bluetooth is off"
@@ -47,6 +65,34 @@ final class Relay: NSObject, ObservableObject {
     @Published private(set) var lastAction: String?
     @Published private(set) var pairingNote: String?
     let speech = SpeechTest()
+
+    /// The Live talk section of the screen: plain words and counts, never what was said beyond the words forming.
+    struct TalkScreen: Equatable {
+        var on = false
+        var words = ""
+        var heard = 0, sent = 0, taken = 0, waiting = 0, dropped = 0
+        var fps = 0, lost = 0
+        var road = "No talk yet"
+        var note: String?
+        var lastStop = "None"
+    }
+    @Published private(set) var talk = TalkScreen()
+    @Published var talkAllowed = UserDefaults.standard.object(forKey: Relay.savedTalk) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(talkAllowed, forKey: Relay.savedTalk) }
+    }
+    private var live: LiveTalk?
+    private var liveStream: UInt8?
+    private var finishing: [LiveTalk] = []   // ended by the watch, still making their last phrases
+    private var senders: [TalkSender] = []   // the newest is this talk's; older ones still sending what they hold
+    private var watchView: WatchView?
+    private var formingView: [String: String]?
+    private var lastPhrase = ""
+    private var lastSyncJSON: Data?
+    private var lineN = 0
+    private var syncWaits = true             // false once the door refuses waitMs: poll as usual during a talk
+    private var talkTimer: Timer?
+    private var talkSent: (status: TalkStatus, at: Date)?
+    private var talkQueued = false
 
     private var central: CBCentralManager!
     private var watch: CBPeripheral?
@@ -157,6 +203,14 @@ final class Relay: NSObject, ObservableObject {
                 handle(a)
             case .watchAck(_, let code):
                 if code != 0 { lastAction = "The watch could not read the last sync" }
+            case .openTalk(let s, let format):
+                openTalk(s, format)
+            case .talk(_, let payload):
+                live?.frame(payload)
+            case .closeTalk(_, let reason):
+                endTalk(TalkSender.whyFor[reason] ?? "lost")
+            case .view(let v):
+                watchView = v
             }
         }
         flush()
@@ -280,7 +334,7 @@ extension Relay {
         guard !code.isEmpty else { pairingNote = "Type the pairing code from your Account page."; return }
         pairingNote = "Pairing..."
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }   // for "Open on phone"
-        callDoor("watch_pair_redeem", ["code": code], credential: nil) { [weak self] outcome in
+        callDoor("watch_pair_redeem", ["code": code], credential: nil) { [weak self] outcome, _ in
             guard let self else { return }
             switch outcome {
             case .ok(let json):
@@ -299,7 +353,7 @@ extension Relay {
                 if self.link == .paired { self.gate.reset(); self.sync() }
             case .refused(let m), .busy(_, let m): self.pairingNote = m
             case .switchedOff: self.pairingNote = "The watch is switched off for this account"
-            case .unpaired, .unreached: self.pairingNote = "Web4 could not be reached. Try again."
+            case .unpaired, .unreached, .late: self.pairingNote = "Web4 could not be reached. Try again."
             }
         }
     }
@@ -327,18 +381,40 @@ extension Relay {
         guard let credential, Date() >= blockedUntil else { return }
         guard !syncing else { syncAgain = true; return }
         syncing = true
-        callDoor("watch_sync", [:], credential: credential) { [weak self] outcome in
+        // during a talk the call waits up to 8 s for the CEO's next reply, back to back, so it reaches the watch at once
+        let waiting = live != nil && syncWaits
+        let args: [String: AnyHashable] = waiting ? ["waitMs": 8000, "after": lineN] : [:]
+        let asked = Date()
+        callDoor("watch_sync", args, credential: credential) { [weak self] outcome, _ in
             guard let self else { return }
             self.syncing = false
-            defer { if self.syncAgain { self.syncAgain = false; self.sync() } }
+            defer {
+                if self.syncAgain {
+                    self.syncAgain = false
+                    self.sync()
+                } else if self.live != nil, self.syncWaits {
+                    // never faster than every 2 s (a door that answers at once), 5 s after a failure
+                    let gap: TimeInterval
+                    if case .ok = outcome { gap = 2 } else { gap = 5 }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + max(0, gap - Date().timeIntervalSince(asked))) { [weak self] in
+                        if self?.live != nil { self?.sync() }
+                    }
+                }
+            }
             switch outcome {
             case .ok(let json):
                 self.lastSync = Date()
                 if case .switchedOff = self.account { self.account = .paired(UserDefaults.standard.string(forKey: Relay.savedName) ?? "Watch") }
                 self.cards = CardButtons.from(syncResult: json)
-                let poll = ((try? JSONSerialization.jsonObject(with: json)) as? [String: Any])?["nextPollSec"] as? Int ?? 300
+                let result = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
+                let poll = result?["nextPollSec"] as? Int ?? 300
                 self.nextSyncAt = Date().addingTimeInterval(TimeInterval(min(max(poll, 60), 3600)))
+                self.lineN = (result?["line"] as? [String: Any])?["n"] as? Int ?? self.lineN
+                self.lastSyncJSON = json
                 self.sendSync(json)
+            case .refused where waiting:   // the door takes no wait: poll at its own pace, even during a talk
+                self.syncWaits = false
+                self.nextSyncAt = Date().addingTimeInterval(60)
             case .switchedOff:
                 self.account = .switchedOff
                 self.nextSyncAt = Date().addingTimeInterval(3600)
@@ -402,7 +478,7 @@ extension Relay {
                 return finish(nil, 2, "Open Web4 Relay on your phone and pair it with your account.")
             }
             guard Date() >= blockedUntil else { return finish(nil, 1, busyLine) }
-            callDoor(command, args, credential: credential) { [weak self] outcome in
+            callDoor(command, args, credential: credential, deadline: Relay.actDeadline) { [weak self] outcome, _ in
                 guard let self else { return }
                 if let key {
                     switch outcome {
@@ -434,12 +510,176 @@ extension Relay {
     }
 
     /// Every call runs inside background time, so the Bluetooth event that woke the app can finish it.
-    private func callDoor(_ command: String, _ args: [String: AnyHashable], credential: String?, done: @escaping (DoorOutcome) -> Void) {
+    private func callDoor(_ command: String, _ args: [String: AnyHashable], credential: String?, deadline: TimeInterval? = nil,
+                          done: @escaping (DoorOutcome, Data?) -> Void) {
         var task = UIBackgroundTaskIdentifier.invalid
         task = UIApplication.shared.beginBackgroundTask(withName: "web4.door") { UIApplication.shared.endBackgroundTask(task) }
-        door.call(command, args, credential: credential) { outcome in
-            done(outcome)
+        door.call(command, args, credential: credential, deadline: deadline) { outcome, body in
+            done(outcome, body)
             UIApplication.shared.endBackgroundTask(task)
         }
+    }
+}
+
+// Live talk (piece 5): the watch's sound to words on this phone, each phrase to the door. PIPE.md "Target 4".
+extension Relay {
+    private func openTalk(_ s: UInt8, _ format: UInt8) {
+        guard talkAllowed else { return refuseTalk(s, 9) }
+        guard let live = LiveTalk.onDevice(format: format) else { return refuseTalk(s, 7) }
+        let sender = TalkSender(call: { [weak self] command, args, done in
+            guard let self else { return }
+            self.callDoor(command, args, credential: self.credential) { outcome, body in
+                // a 501 to watch_talk means only that the door lacks it: the fallback road decides the rest
+                if command == "watch_talk", case .switchedOff = outcome {} else { self.settle(outcome) }
+                done(outcome, body)
+            }
+        })
+        sender.canSend = { [weak self] in self?.credential != nil }
+        sender.onChange = { [weak self] in self?.talkChanged() }
+        live.isLocked = { !UIApplication.shared.isProtectedDataAvailable }
+        live.onPartial = { [weak self] text in
+            guard let self else { return }
+            if self.formingView == nil, !text.isEmpty { self.formingView = self.doorView() }   // the view at its first word
+            self.talk.words = text
+            self.talkChanged()
+        }
+        live.onPhrase = { [weak self, weak sender] text in
+            guard let self, let sender else { return }
+            sender.phrase(text, view: self.formingView ?? self.doorView())
+            self.formingView = nil
+            self.lastPhrase = text
+        }
+        live.onStop = { [weak self] why in self?.stopTalk(why) }
+        if let why = live.start() { return refuseTalk(s, why) }
+        self.live = live
+        liveStream = s
+        senders.append(sender)
+        lastPhrase = ""
+        formingView = nil
+        talk = TalkScreen(on: true, road: "Live, phrase by phrase", lastStop: talk.lastStop)
+        sender.start(view: doorView())
+        perform(router.talkReady(s))
+        if talkTimer == nil {
+            talkTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.talkTick() }
+        }
+        sync()
+    }
+
+    /// The talk cannot start: tell the watch why (it stops its microphone), then close the stream.
+    private func refuseTalk(_ s: UInt8, _ why: UInt8) {
+        talk.lastStop = Relay.talkWords[why] ?? "Stopped"
+        sendTalk(TalkStatus(state: 2, why: why, text: talk.lastStop), now: true)
+        perform(router.talkStopped(s, .refused))
+    }
+
+    /// The phone stops a running talk (recognition refused or failed): the watch first, then the door's end.
+    private func stopTalk(_ why: UInt8) {
+        guard let s = liveStream else { return }
+        live = nil
+        liveStream = nil
+        senders.last?.end(why: "lost")
+        talk.on = false
+        talk.words = ""
+        talk.lastStop = Relay.talkWords[why] ?? "Stopped"
+        var st = status()
+        st.state = 2
+        st.why = why
+        st.text = talk.lastStop
+        sendTalk(st, now: true)
+        perform(router.talkStopped(s))
+    }
+
+    /// The watch ended the talk (or the link dropped): finish the last words, then tell the door, with the watch's why.
+    private func endTalk(_ why: String) {
+        guard let live else { return }
+        self.live = nil
+        liveStream = nil
+        talk.on = false
+        talk.lastStop = Relay.endWords[why] ?? "Ended"
+        finishing.append(live)
+        let sender = senders.last
+        live.end { [weak self, weak live] in
+            sender?.end(why: why)
+            self?.finishing.removeAll { $0 === live }
+            self?.talk.words = ""
+        }
+    }
+
+    private func talkTick() {
+        live?.tick()
+        senders.forEach { $0.tick() }
+        let current = senders.last
+        senders.removeAll { $0.idle && $0 !== current }
+        talkChanged()
+        if live == nil, finishing.isEmpty, senders.allSatisfy(\.idle) {
+            talkTimer?.invalidate()
+            talkTimer = nil
+        }
+    }
+
+    /// The bar's state from this talk's counts.
+    private func status() -> TalkStatus {
+        let sender = senders.last
+        var st = TalkStatus(state: 1, why: 0, heard: sender?.heard ?? 0, sent: sender?.sent ?? 0, taken: sender?.taken ?? 0,
+                            text: String((talk.words.isEmpty ? lastPhrase : talk.words).suffix(24)))
+        if credential == nil { st.state = 3; st.why = 5 }
+        else if sender?.switchedOff == true || account == .switchedOff { st.state = 3; st.why = 6 }
+        return st
+    }
+
+    private func talkChanged() {
+        if let sender = senders.last {
+            talk.heard = sender.heard
+            talk.sent = sender.sent
+            talk.taken = sender.taken
+            talk.waiting = sender.waiting
+            talk.dropped = sender.dropped
+            talk.road = sender.road == .talk ? "Live, phrase by phrase" : "One message per thought (the live road is not on yet)"
+            talk.note = sender.note
+        }
+        if let live {
+            talk.fps = live.fps
+            talk.lost = live.dropped
+            sendTalk(status())
+        }
+    }
+
+    /// TALK to the watch on each change, at most twice a second; a stop goes at once.
+    private func sendTalk(_ st: TalkStatus, now: Bool = false) {
+        guard link == .paired, now || st != talkSent?.status else { return }
+        let wait = 0.5 - Date().timeIntervalSince(talkSent?.at ?? .distantPast)
+        if !now, wait > 0 {
+            if !talkQueued {
+                talkQueued = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                    self?.talkQueued = false
+                    self?.talkChanged()
+                }
+            }
+            return
+        }
+        talkSent = (st, Date())
+        linkSeq &+= 1
+        perform([.send(.talk(seq: linkSeq, st, maxPayload: maxPayload))])
+    }
+
+    /// What he is looking at, for the door: the page in words, the card's handle, and its title from the last sync.
+    private func doorView() -> [String: String] {
+        guard let v = watchView else { return ["page": "Unknown"] }
+        var out = ["page": Relay.pageNames[v.page] ?? "Other"]
+        let r = lastSyncJSON.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        let cards = r?["cards"] as? [[String: Any]] ?? [], now = r?["now"] as? [[String: Any]] ?? []
+        var title: String?
+        if !v.id.isEmpty {
+            out["cardHandle"] = v.id
+            title = cards.first { $0["handle"] as? String == v.id }?["title"] as? String
+        } else if v.row >= 100, Int(v.row) - 100 < now.count {
+            title = now[Int(v.row) - 100]["title"] as? String
+        } else if Int(v.row) < cards.count {
+            out["cardHandle"] = cards[Int(v.row)]["handle"] as? String
+            title = cards[Int(v.row)]["title"] as? String
+        }
+        if let title { out["title"] = String(title.prefix(160)) }
+        return out
     }
 }

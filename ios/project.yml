@@ -25,7 +25,7 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [bluetooth-central]
         NSBluetoothAlwaysUsageDescription: Web4 Relay connects to your Web4 watch and passes its sealed messages to Web4.
-        NSSpeechRecognitionUsageDescription: The speech test turns the watch's sound into words on this phone, without the network.
+        NSSpeechRecognitionUsageDescription: Web4 Relay turns the watch's sound into words on this phone, without the network, and sends only the words to your team.
   Web4RelayTests:
     type: bundle.unit-test
     platform: iOS
