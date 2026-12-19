@@ -24,10 +24,13 @@ static const uint32_t UNDO_MS = 3000;  // an answer waits this long, tap to undo
 static const char *SEP = " " LV_SYMBOL_BULLET " ";
 
 // ---------- state ----------
-static lv_obj_t *tv, *tiles[4], *dots[4], *overlay[WEB4_SCR_COUNT];
+static const int TILES = WEB4_SCR_WATCH + 1;  // the screens swiped left and right
+static lv_obj_t *tv, *tiles[TILES], *dots[TILES], *overlay[WEB4_SCR_COUNT], *watchText;
 static Web4Screen cur = WEB4_SCR_HOME, cardBack = WEB4_SCR_NEEDS, overlayBack = WEB4_SCR_HOME;
 static uint32_t seenVersion = 0xFFFFFFFF, seenLineSeq = 0;
 static bool lineSeqKnown = false;
+static uint32_t seenResult = 0, listsHash = 0;
+static bool heldFail = false;  // a send failed while an undo bar was up: said when the bar closes
 
 // home
 static lv_obj_t *homeDot, *homeConn, *homeBatt, *homeTime, *homeDate, *homeStrip, *homeStripTxt, *homeLine;
@@ -185,11 +188,28 @@ static lv_obj_t *buttonRow(lv_obj_t *parent)
     return r;
 }
 
+// A flat card for text that would otherwise sit on the art's lines.
+static lv_obj_t *flat(lv_obj_t *parent, int y)
+{
+    lv_obj_t *c = plain(parent);
+    lv_obj_set_pos(c, 16, y);
+    lv_obj_set_size(c, 208, LV_SIZE_CONTENT);
+    lv_obj_set_style_bg_color(c, C_SURF, 0);
+    lv_obj_set_style_bg_opa(c, LV_OPA_90, 0);
+    lv_obj_set_style_radius(c, 10, 0);
+    lv_obj_set_style_pad_all(c, 12, 0);
+    lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(c, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(c, 6, 0);
+    return c;
+}
+
 static lv_obj_t *backButton(lv_obj_t *parent, lv_event_cb_t cb)
 {
     lv_obj_t *b = plain(parent);
-    lv_obj_set_pos(b, 4, 2);
-    lv_obj_set_size(b, 96, 34);  // bigger than it looks: a thumb, not a pointer
+    lv_obj_set_pos(b, 4, 0);
+    lv_obj_set_size(b, 96, 40);  // bigger than it looks: a thumb, not a pointer
+    lv_obj_set_ext_click_area(b, 2);  // 44 px tall to the touch
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t *l = label(b, &lv_font_montserrat_14, C_SEC, LV_SYMBOL_LEFT "  Back");
     lv_obj_align(l, LV_ALIGN_LEFT_MID, 10, 0);
@@ -218,24 +238,50 @@ static void toastInfo(const char *text)
     lv_timer_resume(toastTimer);
 }
 
-static void commitPending(lv_timer_t *)
+// Waits for the phone's answer: "Sent" or "Not sent" replaces it (the backend always gives one, 10 s at most).
+static void toastWait(const char *text)
+{
+    toastInfo(text);
+    lv_timer_set_period(toastTimer, 15000);
+    lv_timer_reset(toastTimer);
+}
+
+// Sends the held action now; false (nothing sent) when there is no link.
+static bool commitNow()
 {
     lv_timer_pause(toastTimer);
     lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);
     toastUndo = false;
-    if (web4Store.conn != WEB4_LINKED) {  // never pretend it went: say so, send nothing
+    if (web4Store.conn != WEB4_LINKED) return false;
+    Web4Action a = {pending.kind, pending.id, pending.text};
+    web4Emit(a);
+    return true;
+}
+
+static void commitPending(lv_timer_t *)
+{
+    if (!commitNow()) {  // never pretend it went: say so, send nothing
+        heldFail = false;
         overlayBack = WEB4_SCR_HOME;
         show(WEB4_SCR_NOLINK, true);
         return;
     }
-    Web4Action a = {pending.kind, pending.id, pending.text};
-    web4Emit(a);
-    toastInfo("Sent");
+    if (heldFail) {
+        heldFail = false;
+        toastInfo("Earlier one not sent");
+    } else {
+        toastWait("Sending...");  // "Sent" only when the phone says it arrived
+    }
 }
 
 // Hold an action for UNDO_MS with "<what>. Tap to undo." then send it.
 static void sendWithUndo(Web4ActKind kind, const char *id, const char *text, const char *what, Web4Screen after)
 {
+    if (toastUndo && !commitNow()) {  // a second send inside the undo window: the first goes now, or visibly not at all
+        heldFail = false;
+        toastInfo("Not sent");
+        return;
+    }
     pending.kind = kind;
     web4Copy(pending.id, id);
     web4Copy(pending.text, text);
@@ -257,7 +303,8 @@ static void onToast(lv_event_t *)
 {
     if (!toastUndo) return;
     lv_timer_pause(toastTimer);
-    toastInfo("Not sent");
+    toastInfo(heldFail ? "Not sent, nor the earlier one" : "Not sent");
+    heldFail = false;
 }
 
 // ---------- navigation ----------
@@ -267,22 +314,35 @@ static void hideOverlays()
         if (overlay[i]) lv_obj_add_flag(overlay[i], LV_OBJ_FLAG_HIDDEN);
 }
 
+static const char *const NAMES[WEB4_SCR_COUNT] = {"home", "needs", "now", "prompts", "watch", "card", "replies", "listen",
+                                                  "said", "notice", "locked", "phone", "nolink"};
+const char *web4UiName(Web4Screen s) { return s >= 0 && s < WEB4_SCR_COUNT ? NAMES[s] : "?"; }
+
+static void setCur(Web4Screen s)  // one serial line per page change (asked for after v0)
+{
+    if (s == cur) return;
+    cur = s;
+    char t[40];
+    snprintf(t, sizeof(t), "EVENT page %s", NAMES[s]);
+    web4HwLog(t);
+}
+
 static void show(Web4Screen s, bool anim)
 {
     hideOverlays();
-    if (s <= WEB4_SCR_PROMPTS) {
+    if (s < WEB4_SCR_CARD) {
         lv_tileview_set_tile_by_index(tv, s, 0, anim ? LV_ANIM_ON : LV_ANIM_OFF);
     } else {
         lv_obj_remove_flag(overlay[s], LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(overlay[s]);
     }
-    cur = s;
+    setCur(s);
 }
 
 static Web4Screen tileNow()
 {
     lv_obj_t *t = lv_tileview_get_tile_active(tv);
-    for (int i = 0; i < 4; i++)
+    for (int i = 0; i < TILES; i++)
         if (tiles[i] == t) return (Web4Screen)i;
     return WEB4_SCR_HOME;
 }
@@ -290,8 +350,8 @@ static Web4Screen tileNow()
 static void onTileChanged(lv_event_t *)
 {
     Web4Screen t = tileNow();
-    for (int i = 0; i < 4; i++) lv_obj_set_style_bg_color(dots[i], i == t ? C_GOLDL : lv_color_hex(0x4A4A55), 0);
-    if (cur <= WEB4_SCR_PROMPTS) cur = t;
+    for (int i = 0; i < TILES; i++) lv_obj_set_style_bg_color(dots[i], i == t ? C_GOLDL : lv_color_hex(0x4A4A55), 0);
+    if (cur < WEB4_SCR_CARD) setCur(t);
 }
 
 static void goTile(lv_event_t *e) { show((Web4Screen)(intptr_t)lv_event_get_user_data(e), true); }
@@ -300,6 +360,7 @@ static void goBackOverlay(lv_event_t *) { show(overlayBack, true); }
 // ---------- the full card ----------
 static void onAnswer(lv_event_t *e)
 {
+    if (openIsNow || web4CardPhoneOnly(openCard)) return;  // no answer from the watch unless the data allows it
     bool yes = lv_event_get_user_data(e) != NULL;
     const char *words = yes ? openCard.yes : openCard.no;
     char what[40];
@@ -315,10 +376,14 @@ static void onOpenOnPhone(lv_event_t *)
         show(WEB4_SCR_NOLINK, true);
         return;
     }
+    if (toastUndo && !commitNow()) {
+        heldFail = false;
+        toastInfo("Not sent");
+        return;
+    }
     Web4Action a = {WEB4_ACT_CARD_PHONE, openCard.id, ""};
     web4Emit(a);
-    overlayBack = WEB4_SCR_NEEDS;
-    show(WEB4_SCR_PHONE, true);
+    toastWait("Sending...");  // the Open on phone screen comes only when the phone says it has the card
 }
 
 static void onReplies(lv_event_t *) { web4UiShow(WEB4_SCR_REPLIES); }
@@ -337,7 +402,7 @@ static void fillCard()
     lv_obj_set_style_text_line_space(b, 3, 0);
     lv_obj_set_style_pad_top(b, 6, 0);
     if (openIsNow) return;
-    if (openCard.phoneOnly) {
+    if (web4CardPhoneOnly(openCard)) {
         lv_obj_t *n = wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Too big for a wrist: answer it on your phone.", 206);
         lv_obj_set_style_pad_top(n, 6, 0);
         lv_obj_t *p = button(cardScroll, "Open on phone", true, onOpenOnPhone, NULL);
@@ -370,7 +435,7 @@ static void onPrompt(lv_event_t *e)
 static void onReply(lv_event_t *e)
 {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if (i < 0 || i >= WEB4_MAX_REPLIES) return;
+    if (i < 0 || i >= WEB4_MAX_REPLIES || openIsNow || web4CardPhoneOnly(openCard)) return;
     sendWithUndo(WEB4_ACT_SAY, openCard.id, openCard.replies[i], "Sending", WEB4_SCR_NEEDS);
 }
 
@@ -432,17 +497,18 @@ static void showHeard()
 static void startListening()
 {
     if (web4Store.conn != WEB4_LINKED) {
-        overlayBack = cur <= WEB4_SCR_PROMPTS ? cur : WEB4_SCR_HOME;
+        overlayBack = cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME;
         show(WEB4_SCR_NOLINK, true);
         return;
     }
-    web4Copy(listenContext, (cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES) && !openIsNow ? openCard.id : "");
+    // never a phone-only card: his voice must not answer what only the phone may answer
+    bool answerable = (cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES) && !openIsNow && !web4CardPhoneOnly(openCard);
+    web4Copy(listenContext, answerable ? openCard.id : "");
     web4Store.heard[0] = 0;
     listening = true;
     listenStartMs = lv_tick_get();
     showHeard();
-    lv_obj_remove_flag(listenDemo, LV_OBJ_FLAG_HIDDEN);
-    if (!web4Store.demo) lv_obj_add_flag(listenDemo, LV_OBJ_FLAG_HIDDEN);
+    // listenDemo stays shown: v1c records no sound (no microphone, nothing streamed), demo or not
     show(WEB4_SCR_LISTEN, false);
     listenTick(NULL);
     lv_timer_resume(listenTimer);
@@ -553,7 +619,8 @@ static void buildHome(lv_obj_t *t)
     lv_obj_set_style_text_align(homeLine, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(homeLine, 14, 194);
     lv_obj_add_flag(homeLine, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_ext_click_area(homeLine, 8);
+    lv_obj_set_height(homeLine, 20);
+    lv_obj_set_ext_click_area(homeLine, 12);  // 44 px to the touch
     lv_obj_add_event_cb(homeLine, goTile, LV_EVENT_CLICKED, (void *)(intptr_t)WEB4_SCR_NOW);
 }
 
@@ -697,26 +764,23 @@ static void buildOverlays(lv_obj_t *scr)
     // open on phone
     o = buildOverlay(scr, WEB4_SCR_PHONE, WEB4_ART_PHONE);
     backButton(o, goBackOverlay);
-    l = label(o, &lv_font_montserrat_20, C_TEXT, "Open on your phone");
-    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 62);
-    l = wrapLabel(o, &lv_font_montserrat_14, C_SEC,
-                  "The card is on your phone now. Money and anything that cannot be undone are answered there.", 200);
+    lv_obj_t *fc = flat(o, 52);
+    lv_obj_set_style_text_align(wrapLabel(fc, &lv_font_montserrat_20, C_TEXT, "Open on your phone", 184), LV_TEXT_ALIGN_CENTER, 0);
+    l = wrapLabel(fc, &lv_font_montserrat_14, C_SEC,
+                  "The card is on your phone now. Money and anything that cannot be undone are answered there.", 184);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(l, 3, 0);
-    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 96);
     ok = button(o, "OK", false, goBackOverlay, NULL);
     lv_obj_set_size(ok, 208, 44);
     lv_obj_set_pos(ok, 16, 184);
 
     // no connection
     o = buildOverlay(scr, WEB4_SCR_NOLINK, WEB4_ART_LOCKED);
-    l = label(o, &lv_font_montserrat_28, C_RED, LV_SYMBOL_WARNING);
-    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 40);
-    l = label(o, &lv_font_montserrat_20, C_TEXT, "No connection");
-    lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 84);
-    nolinkText = wrapLabel(o, &lv_font_montserrat_14, C_SEC, "", 200);
+    fc = flat(o, 30);
+    label(fc, &lv_font_montserrat_28, C_RED, LV_SYMBOL_WARNING);
+    label(fc, &lv_font_montserrat_20, C_TEXT, "No connection");
+    nolinkText = wrapLabel(fc, &lv_font_montserrat_14, C_SEC, "", 184);
     lv_obj_set_style_text_align(nolinkText, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(nolinkText, LV_ALIGN_TOP_MID, 0, 116);
     ok = button(o, "OK", false, goBackOverlay, NULL);
     lv_obj_set_size(ok, 208, 44);
     lv_obj_set_pos(ok, 16, 184);
@@ -733,9 +797,9 @@ void web4UiBegin()
     lv_obj_set_size(tv, 240, 240);
     lv_obj_set_style_bg_opa(tv, LV_OPA_TRANSP, 0);
     lv_obj_set_scrollbar_mode(tv, LV_SCROLLBAR_MODE_OFF);
-    static const Web4ArtId ART[4] = {WEB4_ART_HOME, WEB4_ART_NEEDS, WEB4_ART_NOW, WEB4_ART_PROMPTS};
-    for (int i = 0; i < 4; i++) {
-        uint8_t dir = (i == 0 ? 0 : LV_DIR_LEFT) | (i == 3 ? 0 : LV_DIR_RIGHT);
+    static const Web4ArtId ART[TILES] = {WEB4_ART_HOME, WEB4_ART_NEEDS, WEB4_ART_NOW, WEB4_ART_PROMPTS, WEB4_ART_CARD};
+    for (int i = 0; i < TILES; i++) {
+        uint8_t dir = (i == 0 ? 0 : LV_DIR_LEFT) | (i == TILES - 1 ? 0 : LV_DIR_RIGHT);
         tiles[i] = lv_tileview_add_tile(tv, i, 0, (lv_dir_t)dir);
         lv_obj_set_scrollbar_mode(tiles[i], LV_SCROLLBAR_MODE_OFF);
         page(tiles[i], ART[i]);
@@ -749,6 +813,14 @@ void web4UiBegin()
     lv_obj_set_style_pad_row(nowList, 0, 0);
     smallTitle(lv_obj_get_child(tiles[3], 0), "SAY IT FOR ME");
     promptList = list(lv_obj_get_child(tiles[3], 0), 34, 190);
+    lv_obj_t *wt = lv_obj_get_child(tiles[WEB4_SCR_WATCH], 0);
+    smallTitle(wt, "WATCH");
+    lv_obj_t *wl = list(wt, 34, 190);
+    lv_obj_t *wc = chip(wl, C_SURF, false);
+    lv_obj_remove_flag(wc, LV_OBJ_FLAG_CLICKABLE);
+    watchText = wrapLabel(wc, &lv_font_montserrat_12, C_SEC, "", 196);
+    lv_obj_set_width(button(wl, "Set up Wi-Fi", false, [](lv_event_t *) { web4HwWifiSetup(); }, NULL), lv_pct(100));
+    lv_obj_set_width(button(wl, "Self-test", false, [](lv_event_t *) { web4HwSelfTest(); }, NULL), lv_pct(100));
 
     lv_obj_t *dotRow = plain(scr);
     lv_obj_set_size(dotRow, 240, 10);
@@ -757,7 +829,7 @@ void web4UiBegin()
     lv_obj_set_flex_flow(dotRow, LV_FLEX_FLOW_ROW);
     lv_obj_set_flex_align(dotRow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(dotRow, 6, 0);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < TILES; i++) {
         dots[i] = plain(dotRow);
         lv_obj_set_size(dots[i], 5, 5);
         lv_obj_set_style_radius(dots[i], LV_RADIUS_CIRCLE, 0);
@@ -776,11 +848,13 @@ void web4UiBegin()
     lv_obj_add_flag(toast, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(toast, onToast, LV_EVENT_CLICKED, NULL);
-    toastTxt = label(toast, &lv_font_montserrat_14, C_TEXT, "");
+    toastTxt = wrapLabel(toast, &lv_font_montserrat_14, C_TEXT, "", 204);
+    lv_obj_set_style_text_align(toastTxt, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_center(toastTxt);
     toastTimer = lv_timer_create(toastHide, 1500, NULL);
     lv_timer_pause(toastTimer);
 
+    seenResult = web4Store.result.seq;
     onTileChanged(NULL);
     rebuild();
 }
@@ -798,7 +872,7 @@ static void rebuild()
              s.demo ? "  demo" : "");
     setText(homeConn, t);
     if (s.battery >= 0) snprintf(t, sizeof(t), "%s%d%%", s.charging ? LV_SYMBOL_CHARGE " " : "", s.battery);
-    else t[0] = 0;
+    else snprintf(t, sizeof(t), "no battery");
     setText(homeBatt, t);
     setText(homeTime, s.clock[0] ? s.clock : "--:--");
     setText(homeDate, s.date);
@@ -818,54 +892,73 @@ static void rebuild()
     snprintf(t, sizeof(t), "%d working%s%d waiting", work, SEP, wait);
     setText(homeLine, t);
 
-    // needs you
-    snprintf(t, sizeof(t), "NEEDS YOU%s%u", SEP, (unsigned)s.nCards);
-    setText(needsTitle, t);
-    lv_obj_clean(needsList);
-    for (int i = 0; i < s.nCards; i++) {
-        const Web4Card &c = s.cards[i];
-        lv_obj_t *ch = chip(needsList, c.phoneOnly ? C_VIOLET : C_GOLD, true);
-        snprintf(t, sizeof(t), "%s%s%s", c.who, c.when[0] ? SEP : "", c.when);
-        label(ch, &lv_font_montserrat_12, C_MUT, t);
-        lv_obj_t *ti = wrapLabel(ch, &lv_font_montserrat_16, C_TEXT, c.title, 190);
-        lv_obj_set_style_max_height(ti, 40, 0);
-        lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
-        label(ch, &lv_font_montserrat_12, c.phoneOnly ? C_VIOLET : C_GOLDL, c.phoneOnly ? "Open on phone" : "Tap to read");
-        lv_obj_add_event_cb(ch, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-    }
-    if (!s.nCards) label(needsList, &lv_font_montserrat_16, C_SEC, "Nothing needs you.");
+    setText(watchText, s.sys);
 
-    // now
-    lv_obj_clean(nowList);
-    for (int i = 0; i < s.nNow; i++) {
-        const Web4Now &n = s.now[i];
-        lv_obj_t *r = plain(nowList);
-        lv_obj_set_size(r, lv_pct(100), 42);
-        lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_set_style_border_side(r, LV_BORDER_SIDE_BOTTOM, 0);
-        lv_obj_set_style_border_width(r, i + 1 < s.nNow ? 1 : 0, 0);
-        lv_obj_set_style_border_color(r, lv_color_white(), 0);
-        lv_obj_set_style_border_opa(r, LV_OPA_10, 0);
-        lv_obj_set_style_bg_color(r, C_ELEV, LV_STATE_PRESSED);
-        lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
-        lv_color_t tc = n.tone == WEB4_TONE_WORK ? C_GREEN : n.tone == WEB4_TONE_YOU ? C_GOLDL : lv_color_hex(0x6A6A75);
-        lv_obj_t *d = label(r, &lv_font_montserrat_16, tc, LV_SYMBOL_BULLET);
-        lv_obj_align(d, LV_ALIGN_LEFT_MID, 4, 0);
-        lv_obj_t *ti = label(r, &lv_font_montserrat_16, C_TEXT, n.title);
-        lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
-        lv_obj_set_size(ti, 120, 20);  // one line: dots need a fixed size
-        lv_obj_align(ti, LV_ALIGN_LEFT_MID, 20, 0);
-        lv_obj_t *st = label(r, &lv_font_montserrat_12, n.tone == WEB4_TONE_YOU ? C_GOLDL : C_MUT, n.state);
-        lv_obj_align(st, LV_ALIGN_RIGHT_MID, -4, 0);
-        lv_obj_add_event_cb(r, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)(100 + i));
-    }
-    if (!s.nNow) label(nowList, &lv_font_montserrat_16, C_SEC, "Nothing in flight.");
+    // The lists are remade only when their rows change, not on every clock tick (a scrolled list keeps its place).
+    uint32_t h = 2166136261u;
+    auto mix = [&h](const void *p, size_t n) {
+        for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
+    };
+    mix(&s.nCards, 1);
+    mix(s.cards, sizeof(Web4Card) * s.nCards);
+    mix(&s.nNow, 1);
+    mix(s.now, sizeof(Web4Now) * s.nNow);
+    mix(&s.nPrompts, 1);
+    mix(s.prompts, sizeof(Web4Prompt) * s.nPrompts);
+    if (h != listsHash) {
+        listsHash = h;
+        // needs you
+        snprintf(t, sizeof(t), "NEEDS YOU%s%u", SEP, (unsigned)s.nCards);
+        setText(needsTitle, t);
+        lv_obj_clean(needsList);
+        for (int i = 0; i < s.nCards; i++) {
+            const Web4Card &c = s.cards[i];
+            bool phone = web4CardPhoneOnly(c);
+            lv_obj_t *ch = chip(needsList, phone ? C_VIOLET : C_GOLD, true);
+            snprintf(t, sizeof(t), "%s%s%s", c.who, c.when[0] ? SEP : "", c.when);
+            label(ch, &lv_font_montserrat_12, C_MUT, t);
+            lv_obj_t *ti = wrapLabel(ch, &lv_font_montserrat_16, C_TEXT, c.title, 190);
+            lv_obj_set_style_max_height(ti, 40, 0);
+            lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
+            label(ch, &lv_font_montserrat_12, phone ? C_VIOLET : C_GOLDL, phone ? "Open on phone" : "Tap to read");
+            lv_obj_add_event_cb(ch, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        }
+        if (!s.nCards) label(needsList, &lv_font_montserrat_16, C_SEC, "Nothing needs you.");
 
-    // prompts
-    lv_obj_clean(promptList);
-    for (int i = 0; i < s.nPrompts; i++) promptChip(promptList, s.prompts[i].text, s.prompts[i].hint, onPrompt, i);
-    if (!s.nPrompts) label(promptList, &lv_font_montserrat_16, C_SEC, "No prompts yet.");
-    orSpeak(promptList);
+        // now
+        lv_obj_clean(nowList);
+        for (int i = 0; i < s.nNow; i++) {
+            const Web4Now &n = s.now[i];
+            lv_obj_t *r = plain(nowList);
+            lv_obj_set_size(r, lv_pct(100), 42);
+            lv_obj_add_flag(r, LV_OBJ_FLAG_CLICKABLE);
+            lv_obj_set_style_border_side(r, LV_BORDER_SIDE_BOTTOM, 0);
+            lv_obj_set_style_border_width(r, i + 1 < s.nNow ? 1 : 0, 0);
+            lv_obj_set_style_border_color(r, lv_color_white(), 0);
+            lv_obj_set_style_border_opa(r, LV_OPA_10, 0);
+            lv_obj_set_style_bg_color(r, C_ELEV, LV_STATE_PRESSED);
+            lv_obj_set_style_bg_opa(r, LV_OPA_COVER, LV_STATE_PRESSED);
+            lv_obj_set_flex_flow(r, LV_FLEX_FLOW_ROW);  // the title takes all the width the state word leaves
+            lv_obj_set_flex_align(r, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+            lv_obj_set_style_pad_hor(r, 4, 0);
+            lv_obj_set_style_pad_column(r, 8, 0);
+            lv_color_t tc = n.tone == WEB4_TONE_WORK ? C_GREEN : n.tone == WEB4_TONE_YOU ? C_GOLDL : lv_color_hex(0x6A6A75);
+            label(r, &lv_font_montserrat_16, tc, LV_SYMBOL_BULLET);
+            lv_obj_t *ti = label(r, &lv_font_montserrat_16, C_TEXT, n.title);
+            lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
+            lv_obj_set_size(ti, 1, 20);  // one line: dots need a fixed height; the width comes from flex_grow
+            lv_obj_set_flex_grow(ti, 1);
+            label(r, &lv_font_montserrat_12, n.tone == WEB4_TONE_YOU ? C_GOLDL : C_MUT, n.state);
+            lv_obj_add_event_cb(r, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)(100 + i));
+        }
+        if (!s.nNow) label(nowList, &lv_font_montserrat_16, C_SEC, "Nothing in flight.");
+
+        // prompts
+        lv_obj_clean(promptList);
+        for (int i = 0; i < s.nPrompts; i++) promptChip(promptList, s.prompts[i].text, s.prompts[i].hint, onPrompt, i);
+        if (!s.nPrompts) label(promptList, &lv_font_montserrat_16, C_SEC, "No prompts yet.");
+        orSpeak(promptList);
+    }
 
     // listening, locked, no link
     if (listening || cur == WEB4_SCR_SAID) showHeard();
@@ -880,6 +973,22 @@ void web4UiLoop()
     if (web4Store.version == seenVersion) return;
     seenVersion = web4Store.version;
     rebuild();
+    const Web4Result &r = web4Store.result;
+    if (r.seq != seenResult) {  // the phone's answer to a send: the only source of "Sent"
+        seenResult = r.seq;
+        if (toastUndo) {
+            if (!r.ok) heldFail = true;  // said when the undo bar closes, never hidden
+        } else if (!r.ok) {
+            toastInfo("Not sent");
+        } else if (r.kind == WEB4_ACT_CARD_PHONE) {
+            lv_timer_pause(toastTimer);
+            lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);
+            overlayBack = WEB4_SCR_NEEDS;
+            show(WEB4_SCR_PHONE, true);
+        } else {
+            toastInfo("Sent");
+        }
+    }
     const Web4Line &ln = web4Store.line;
     if (!lineSeqKnown) {  // the line already there at start is not news
         lineSeqKnown = true;
@@ -892,7 +1001,7 @@ void web4UiLoop()
             // never over his own speech or the lock: the buzz alone tells him
             if (!listening && cur != WEB4_SCR_LOCKED && cur != WEB4_SCR_SAID) {
                 fillNotice();
-                if (cur != WEB4_SCR_NOTICE) overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES ? cur : (cur <= WEB4_SCR_PROMPTS ? cur : WEB4_SCR_HOME);
+                if (cur != WEB4_SCR_NOTICE) overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES ? cur : (cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME);
                 show(WEB4_SCR_NOTICE, false);
             }
         }
@@ -912,7 +1021,7 @@ void web4UiPressSingle()
         web4Emit(a);
         web4Store.heard[0] = 0;
     }
-    show(WEB4_SCR_HOME, cur <= WEB4_SCR_PROMPTS);
+    show(WEB4_SCR_HOME, cur < WEB4_SCR_CARD);
 }
 
 void web4UiPressDouble()

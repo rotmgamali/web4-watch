@@ -6,10 +6,11 @@
 #include "web4_store.h"
 
 enum Web4Screen {
-    WEB4_SCR_HOME = 0,  // the four main screens, swiped left and right
+    WEB4_SCR_HOME = 0,  // the five main screens, swiped left and right
     WEB4_SCR_NEEDS,
     WEB4_SCR_NOW,
     WEB4_SCR_PROMPTS,
+    WEB4_SCR_WATCH,     // the watch itself: version, Bluetooth, Wi-Fi setup, self-test (the fifth swipe)
     WEB4_SCR_CARD,      // one card (or a Now item) read in full
     WEB4_SCR_REPLIES,   // likely replies to the open card
     WEB4_SCR_LISTEN,
@@ -27,8 +28,9 @@ void web4UiBegin();        // build every screen; LVGL and its display must be u
 void web4UiLoop();         // redraw from the store when it changed
 void web4UiPressSingle();  // side button once: stop listening, else back to Home
 void web4UiPressDouble();  // side button twice: start listening, from any screen
-void web4UiLock();         // show Locked (nothing calls it on the watch yet: the stored code comes with pairing)
+void web4UiLock();         // show Locked. v1c never calls it: no code is stored and no unlock exists (never a trap)
 Web4Screen web4UiCurrent();
+const char *web4UiName(Web4Screen s);  // for the serial lines: "home", "needs", ...
 
 // For the pictures: open a screen directly. item = card or Now index for WEB4_SCR_CARD
 // (Now items are numbered from 100), the card for WEB4_SCR_REPLIES.
@@ -38,3 +40,5 @@ void web4UiDemoUndo();         // show the undo bar as after pressing Approve on
 
 // Provided by main.cpp (the watch) or host/render.cpp.
 void web4HwBuzz(Web4Buzz pattern);
+void web4HwWifiSetup();  // the Watch screen's "Set up Wi-Fi": open the setup network (a press on the watch)
+void web4HwSelfTest();   // the Watch screen's "Self-test"
