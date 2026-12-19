@@ -8,6 +8,7 @@ Writes manifest.json and a copy of the image into --dir, makes a self-signed cer
 over HTTPS until stopped. Later the watch door on bb-api serves the same manifest under the public ISRG roots.
 """
 import argparse, base64, hashlib, http.server, json, os, shutil, ssl, subprocess, sys
+sys.stdout.reconfigure(line_buffering=True)  # every printed line reaches a log file at once
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--image", required=True, help="the app image (web4-watch-*-app.bin), not the merged 0x0 image")
