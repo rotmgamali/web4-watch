@@ -396,7 +396,7 @@ static void fillReplies()
     lv_obj_clean(repliesList);
     lv_obj_t *head = label(repliesList, &lv_font_montserrat_14, C_SEC, openCard.title);
     lv_label_set_long_mode(head, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_width(head, 220);
+    lv_obj_set_size(head, 220, 18);
     for (int i = 0; i < WEB4_MAX_REPLIES; i++)
         if (openCard.replies[i][0]) promptChip(repliesList, openCard.replies[i], "", onReply, i);
     orSpeak(repliesList);
@@ -703,8 +703,7 @@ static void buildOverlays(lv_obj_t *scr)
     l = label(o, &lv_font_montserrat_20, C_TEXT, "Open on your phone");
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 62);
     l = wrapLabel(o, &lv_font_montserrat_14, C_SEC,
-                  "The card is on your phone now. Money, anything that cannot be undone and anything a client would "
-                  "receive are answered there.", 200);
+                  "The card is on your phone now. Money and anything that cannot be undone are answered there.", 200);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(l, 3, 0);
     lv_obj_align(l, LV_ALIGN_TOP_MID, 0, 96);
@@ -874,7 +873,7 @@ static void rebuild()
     // listening, locked, no link
     if (listening || cur == WEB4_SCR_SAID) showHeard();
     setText(lockTime, s.clock[0] ? s.clock : "--:--");
-    setText(lockHint, s.demo ? "Enter your code (demo: any 4 digits)" : "Enter your code");
+    setText(lockHint, s.demo ? "Your code (demo: any 4 digits)" : "Enter your code");
     setText(nolinkText, s.conn == WEB4_NO_APP ? "Open Web4 Relay on your phone, then try again."
                                               : "Keep your phone close with Bluetooth on, or join a known Wi-Fi.");
 }
@@ -981,7 +980,7 @@ void web4UiShow(Web4Screen s, int item)
     show(s, false);
 }
 
-void web4UiScrollCard(int y) { lv_obj_scroll_by(cardScroll, 0, -y, LV_ANIM_OFF); }
+void web4UiScrollCard(int y) { lv_obj_scroll_by_bounded(cardScroll, 0, -y, LV_ANIM_OFF); }
 
 void web4UiDemoUndo()
 {
