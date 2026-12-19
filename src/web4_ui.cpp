@@ -390,9 +390,6 @@ static void orSpeak(lv_obj_t *parent)
 
 static void fillReplies()
 {
-    char t[48];
-    snprintf(t, sizeof(t), "REPLY%s", SEP);
-    setText(repliesTitle, t);
     lv_obj_clean(repliesList);
     lv_obj_t *head = label(repliesList, &lv_font_montserrat_14, C_SEC, openCard.title);
     lv_label_set_long_mode(head, LV_LABEL_LONG_MODE_DOTS);
