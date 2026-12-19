@@ -64,13 +64,17 @@ static uint32_t burstStart, burstBytes;
 static NimBLERemoteCharacteristic *ancsCp;
 static bool ancsWanted, ancsOn;
 static const char *ancsState = "waiting for a paired phone";
-static uint32_t ancsQueue[8];
-static uint8_t ancsBuzzQ[8], ancsBuzz;
+static const uint8_t ANCS_FETCH_MAX = 16;  // new notifications waiting for their text
+static uint32_t ancsQueue[ANCS_FETCH_MAX];
+static uint8_t ancsBuzzQ[ANCS_FETCH_MAX], ancsBuzz;
+static volatile uint32_t ancsDropped;  // ANCS only (rxDropped is the pipe's): every lost event or reply piece
 static uint8_t ancsHead, ancsCount;
 static uint32_t ancsUid, ancsAt;
 static bool ancsBusy;
 static AncsReply ancsReply;
 static volatile bool ancsTaskRunning;
+static volatile bool mtuChanged;
+static uint32_t notifyFailGen = ~0u;  // the link whose notify failure was logged: once per link
 static volatile uint32_t linkGen;  // +1 each time the link is reset: a late ANCS start for an old link is dropped
 
 static void push(QueueHandle_t q, const uint8_t *b, size_t n)
@@ -101,7 +105,11 @@ class ServerCb : public NimBLEServerCallbacks {
         restartAdv = true;
         Serial.printf("BLE disconnected reason=%d\n", reason);
     }
-    void onMTUChange(uint16_t m, NimBLEConnInfo &) override { mtu = m; }
+    void onMTUChange(uint16_t m, NimBLEConnInfo &) override
+    {
+        mtu = m;
+        mtuChanged = true;  // bleLoop pings again at once: the first PING may have gone before the app listened
+    }
     // Must 1 of the v1c read: a KeyboardOnly peer gets passkey entry with the watch as the displaying side, and
     // NimBLE's default passkey is 123456. A random one that is never shown makes that pairing always fail.
     uint32_t onPassKeyDisplay() override { return esp_random() % 1000000; }
@@ -221,7 +229,13 @@ static bool sendFrame(uint8_t stream, uint8_t type, uint16_t seq, const uint8_t 
     uint8_t out[251];
     size_t n = web4PipeBuild(out, sizeof(out), stream, type, seq, data, len);
     if (!n || n > (size_t)mtu - 3) return false;
-    if (!upChr->notify(out, n, conn)) return false;  // NimBLE sends this whatever the CCCD says
+    if (!upChr->notify(out, n, conn)) {  // NimBLE sends this whatever the CCCD says
+        if (notifyFailGen != linkGen) {
+            notifyFailGen = linkGen;
+            Serial.printf("BLE notify_fail type=%u len=%u mtu=%u (once per link)\n", (unsigned)type, (unsigned)n, (unsigned)mtu);
+        }
+        return false;
+    }
     upSent();
     return true;
 }
@@ -354,11 +368,21 @@ static void ancsStart()
     }
     NimBLERemoteCharacteristic *ns = svc->getCharacteristic(ANCS_NS), *ds = svc->getCharacteristic(ANCS_DS);
     ancsCp = svc->getCharacteristic(ANCS_CP);
-    auto toQ = [](QueueHandle_t q) {
-        return [q](NimBLERemoteCharacteristic *, uint8_t *d, size_t n, bool) { push(q, d, n); };
+    // Notification Source: only the 8-byte event is queued (64 deep, 512 bytes). The phone replays every notification
+    // it holds on connect (Added + PreExisting, never fetched): those are dropped here, before the queue, so that dump
+    // cannot crowd out a fresh one. Removed and Modified events are kept.
+    auto onNs = [](NimBLERemoteCharacteristic *, uint8_t *d, size_t n, bool) {
+        if (!web4AncsKeep(d, n)) return;
+        if (xQueueSend(nsQ, d, 0) != pdTRUE) ancsDropped++;
+    };
+    auto onDs = [](NimBLERemoteCharacteristic *, uint8_t *d, size_t n, bool) {
+        Chunk c;
+        c.len = n > sizeof(c.b) ? sizeof(c.b) : n;
+        memcpy(c.b, d, c.len);
+        if (xQueueSend(dsQ, &c, 0) != pdTRUE) ancsDropped++;
     };
     // Data Source first, so no reply can arrive before we listen for it.
-    if (!ns || !ds || !ancsCp || !ds->subscribe(true, toQ(dsQ)) || !ns->subscribe(true, toQ(nsQ))) {
+    if (!ns || !ds || !ancsCp || !ds->subscribe(true, onDs) || !ns->subscribe(true, onNs)) {
         ancsState = "found but could not subscribe";
         Serial.println("ANCS fail subscribe");
         return;
@@ -381,19 +405,23 @@ static void ancsTask(void *arg)
 
 static void ancsLoop()
 {
-    Chunk c;
-    while (xQueueReceive(nsQ, &c, 0) == pdTRUE) {
+    uint8_t ev[8];
+    while (xQueueReceive(nsQ, ev, 0) == pdTRUE) {
         AncsEvent e;
-        if (!web4AncsEvent(c.b, c.len, e)) continue;
+        if (!web4AncsEvent(ev, sizeof(ev), e)) continue;
         Serial.printf("ANCS event id=%u flags=0x%02X cat=%u count=%u uid=%u\n", e.id, e.flags, e.cat, e.count, (unsigned)e.uid);
         if (!web4AncsWanted(e)) continue;
-        if (ancsCount < 8) {
-            uint8_t i = (ancsHead + ancsCount++) % 8;
-            ancsQueue[i] = e.uid;
-            // silent: no buzz; marked important: two short (it needs you); else one short (to know)
-            ancsBuzzQ[i] = !web4AncsBuzz(e) ? WEB4_BUZZ_NONE : (e.flags & ANCS_IMPORTANT) ? WEB4_BUZZ_YOU : WEB4_BUZZ_KNOW;
+        if (ancsCount >= ANCS_FETCH_MAX) {
+            ancsDropped++;
+            Serial.printf("ANCS queue_full uid=%u\n", (unsigned)e.uid);
+            continue;
         }
+        uint8_t i = (ancsHead + ancsCount++) % ANCS_FETCH_MAX;
+        ancsQueue[i] = e.uid;
+        // silent: no buzz; marked important: two short (it needs you); else one short (to know)
+        ancsBuzzQ[i] = !web4AncsBuzz(e) ? WEB4_BUZZ_NONE : (e.flags & ANCS_IMPORTANT) ? WEB4_BUZZ_YOU : WEB4_BUZZ_KNOW;
     }
+    Chunk c;
     while (xQueueReceive(dsQ, &c, 0) == pdTRUE) {
         if (!ancsBusy) continue;
         int r = ancsReply.feed(c.b, c.len, ancsUid);
@@ -421,7 +449,7 @@ static void ancsLoop()
     if (!ancsBusy && ancsCount && ancsCp) {
         ancsUid = ancsQueue[ancsHead];
         ancsBuzz = ancsBuzzQ[ancsHead];
-        ancsHead = (ancsHead + 1) % 8;
+        ancsHead = (ancsHead + 1) % ANCS_FETCH_MAX;
         ancsCount--;
         uint8_t req[12];
         ancsReply.reset();
@@ -437,7 +465,7 @@ void bleBegin()
     // A SYNC is up to ~100 frames in a burst: room for them in PSRAM, so a slow screen redraw drops none.
     rxQ = xQueueCreateWithCaps(128, sizeof(Chunk), MALLOC_CAP_SPIRAM);
     if (!rxQ) rxQ = xQueueCreate(16, sizeof(Chunk));
-    nsQ = xQueueCreate(8, sizeof(Chunk));
+    nsQ = xQueueCreate(64, 8);  // ANCS events, 8 bytes each
     dsQ = xQueueCreate(16, sizeof(Chunk));
     bleUp = NimBLEDevice::init("Web4 Watch");
     NimBLEDevice::setMTU(247);
@@ -552,6 +580,10 @@ void bleLoop()
     burstPump();
     if (ancsOn) ancsLoop();
     if (busy && !burstLeft && (int32_t)(millis() - busyUntil) > 0) setBusy(false);
+    if (mtuChanged) {
+        mtuChanged = false;
+        pingAt = millis() - PING_EVERY_MS;
+    }
     if (bleLinkHeld() && millis() - pingAt >= PING_EVERY_MS) {
         pingAt = millis();
         const uint8_t p[2] = {'w', '4'};
@@ -639,9 +671,10 @@ void bleSelfTest()
     }
     uint16_t h = conn;  // read once: the radio task can drop the link meanwhile
     bool c = h != BLE_HS_CONN_HANDLE_NONE;
-    Serial.printf("SELFTEST ble %s addr=%s bonds=%d conn=%s encrypted=%s authed=%s up_sub=%s mtu=%u pipe_rx=%u pipe_tx=%u bad=%u dropped=%u no_credit=%u ancs=%s\n",
+    Serial.printf("SELFTEST ble %s addr=%s bonds=%d conn=%s encrypted=%s authed=%s up_sub=%s mtu=%u pipe_rx=%u pipe_tx=%u bad=%u dropped=%u no_credit=%u ancs=%s ancs_dropped=%u\n",
                   bleUp ? "ok" : "fail", NimBLEDevice::getAddress().toString().c_str(), NimBLEDevice::getNumBonds(),
                   c ? "yes" : "no", encrypted ? "yes" : "no", c && server->getPeerInfoByHandle(h).isAuthenticated() ? "yes" : "no",
                   upSubscribed(h) ? "yes" : "no", (unsigned)mtu, (unsigned)rxFrames,
-                  (unsigned)txFrames, (unsigned)badFrames, (unsigned)rxDropped, (unsigned)noCredit, ancsOn ? "on" : "off");
+                  (unsigned)txFrames, (unsigned)badFrames, (unsigned)rxDropped, (unsigned)noCredit, ancsOn ? "on" : "off",
+                  (unsigned)ancsDropped);
 }

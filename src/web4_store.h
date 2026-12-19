@@ -87,6 +87,7 @@ enum Web4Why : uint8_t {   // why a send did not go (v1c read, should 5: say it)
     WEB4_WHY_UNREACHED,    // ACK 2: the phone could not reach Web4OS
     WEB4_WHY_NO_ANSWER,    // no ACK within 10 s: the phone app did not answer
     WEB4_WHY_NO_LINK,      // nothing went: no link to the phone
+    WEB4_WHY_NO_APP,       // nothing went: linked, but the phone app does not answer PING (closed)
 };
 
 struct Web4Result {        // the phone's answer to one send: bumped once per send, in order

@@ -100,6 +100,18 @@ int main()
     assert(web4AncsEvent(old, 8, e) && !web4AncsWanted(e) && !web4AncsBuzz(e));
     assert(web4AncsEvent(gone, 8, e) && !web4AncsWanted(e));
     assert(web4AncsEvent(news, 8, e) && web4AncsWanted(e) && web4AncsBuzz(e));
+    // what the radio callback queues: never the connect-time replay, always a fresh one or a removal
+    const uint8_t goneOld[] = {ANCS_REMOVED, ANCS_PREEXISTING, 0, 0, 1, 0, 0, 0};
+    assert(!web4AncsKeep(old, 8) && web4AncsKeep(news, 8) && web4AncsKeep(ev, 8) && web4AncsKeep(gone, 8) && web4AncsKeep(goneOld, 8));
+    assert(!web4AncsKeep(news, 7) && !web4AncsKeep(nullptr, 8));
+    {  // a dump of 200 old ones and one fresh one in the middle: only the fresh one and nothing else is queued (depth 64)
+        int kept = 0, fresh = 0;
+        for (int i = 0; i < 201; i++) {
+            const uint8_t *d = i == 100 ? news : old;
+            if (web4AncsKeep(d, 8)) kept++, fresh += d == news;
+        }
+        assert(kept == 1 && fresh == 1);
+    }
     uint8_t req[12];
     assert(web4AncsRequest(req, 0x12345678, 32, 0x0164) == 12);
     const uint8_t reqWant[12] = {0, 0x78, 0x56, 0x34, 0x12, 0, 1, 32, 0, 3, 0x64, 0x01};

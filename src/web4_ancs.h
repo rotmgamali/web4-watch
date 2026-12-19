@@ -29,6 +29,9 @@ inline bool web4AncsEvent(const uint8_t *b, size_t n, AncsEvent &e)
 
 // Fetch text only for new notifications; old ones replayed on connect are not news.
 inline bool web4AncsWanted(const AncsEvent &e) { return e.id == ANCS_ADDED && !(e.flags & ANCS_PREEXISTING); }
+// What the Notification Source callback queues: an 8-byte event that is not the connect-time replay (Added with
+// PreExisting, never fetched). Removed and Modified events are kept, whatever their flags.
+inline bool web4AncsKeep(const uint8_t *d, size_t n) { return d && n == 8 && !(d[0] == ANCS_ADDED && (d[1] & ANCS_PREEXISTING)); }
 inline bool web4AncsBuzz(const AncsEvent &e) { return web4AncsWanted(e) && !(e.flags & ANCS_SILENT); }
 
 // Get Notification Attributes (command 0): app id, then title and message with the most bytes we take.

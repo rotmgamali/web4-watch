@@ -1047,8 +1047,9 @@ void web4UiLoop()
             if (!r.ok) heldFail = true;  // said when the undo bar closes, never hidden
         } else if (!r.ok) {
             static const char *const WHY[] = {"Not sent", "Not sent: Web4OS said no", "Not sent: Web4OS not reached",
-                                              "Not sent: the phone app did not answer", "Not sent: no link to the phone"};
-            toastInfo(WHY[r.why <= WEB4_WHY_NO_LINK ? r.why : 0]);
+                                              "Not sent: the phone app did not answer", "Not sent: no link to the phone",
+                                              "Not sent: open the phone app"};
+            toastInfo(WHY[r.why <= WEB4_WHY_NO_APP ? r.why : 0]);
         } else if (r.kind == WEB4_ACT_CARD_PHONE) {
             lv_timer_pause(toastTimer);
             lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);

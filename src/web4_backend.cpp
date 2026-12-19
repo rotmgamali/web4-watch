@@ -261,10 +261,12 @@ void web4Emit(const Web4Action &a)
     }
     if (!isSend(a.kind)) return;  // listening: no microphone in v1c, nothing to send
     uint16_t seq = ++actSeq;
-    if (nWaits == WAITS || !web4LinkSendAct(seq, a.kind, id, text)) {
+    // Only to an app that answers: with it closed the owner hears "open the phone app" at once, not after 10 s.
+    Web4Conn lc = web4LinkConn();
+    if (lc != WEB4_LINKED || nWaits == WAITS || !web4LinkSendAct(seq, a.kind, id, text)) {
         snprintf(log, sizeof(log), "ACT not_sent seq=%u", (unsigned)seq);
         web4HwLog(log);
-        postResult(a.kind, false, WEB4_WHY_NO_LINK);
+        postResult(a.kind, false, lc == WEB4_NO_APP ? WEB4_WHY_NO_APP : WEB4_WHY_NO_LINK);
         return;
     }
     waits[nWaits].seq = seq;
