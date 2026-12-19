@@ -524,8 +524,7 @@ static void sleepCheck()
     instance.decrementBrightness(0);
     // On USB the chip stays awake so the serial self-test still answers; the setup network needs the radio.
     if (instance.isUsbIn() || wifiState == W_PORTAL) return;
-    Serial.println("EVENT sleep");
-    Serial.flush();
+    Serial.println("EVENT sleep");  // no flush: on battery no computer is listening
     wifiOff();
     instance.lightSleep((WakeupSource_t)(WAKEUP_SRC_TOUCH_PANEL | WAKEUP_SRC_POWER_KEY));
     uint64_t pins = esp_sleep_get_ext1_wakeup_status();
