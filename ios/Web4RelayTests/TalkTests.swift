@@ -165,7 +165,7 @@ final class TalkSoundTests: XCTestCase {
     func testLostSilenceIsCappedAt50FramesAndCountedInFull() throws {
         let sound = try XCTUnwrap(TalkSound(format: 2))
         let out = sound.decode(Data([255, 0, 0, 0, 0] + [UInt8](repeating: 0x11, count: 160)))
-        XCTAssertEqual(out.map(\.frameLength), [50 * 321, 321])
+        XCTAssertEqual(out.map(\.frameLength), [16050, 321])   // 50 frames of 321 samples, then the frame
         XCTAssertEqual(sound.lost, 255)
     }
 
