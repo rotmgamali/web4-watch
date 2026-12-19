@@ -3,6 +3,8 @@
 #pragma once
 #include <Arduino.h>
 
+void otaTlsToPsram();                          // first line of setup(): mbedTLS allocates from PSRAM from then on
+void otaBlock(const char *why);                 // a reason no update may start (nullptr: none); set once at boot
 void otaBegin();                                // at the start of setup(): rollback bookkeeping and the health deadline
 void otaHealthy();                              // the screen is up and Bluetooth advertises: keep this image
 void otaLoop(bool wifiJoined, bool onCharger);  // checks now and then; downloads, verifies, switches, restarts

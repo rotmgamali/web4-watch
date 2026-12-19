@@ -42,8 +42,8 @@ static const float LOW_MV = 3300;                 // three samples in a row belo
 // LVGL draws in strips held in internal DMA memory: the maker's full-screen PSRAM buffers make the SPI driver borrow
 // a 38,400-byte internal copy per piece, which fails once Wi-Fi and Bluetooth are up, and the rest of the paint is dropped.
 // 10 rows: two strips take 9,600 bytes, leaving about 21 KB of the 31 KB internal_min v1c read with Wi-Fi and Bluetooth up.
-static const uint32_t STRIP_ROWS = 10;
-static const uint32_t STRIP_BYTES = 240 * STRIP_ROWS * 2;
+static const uint32_t STRIP_ROWS = 10, STRIP_ROWS_SMALL = 4;  // 4 rows (3,840 bytes) if 10 do not fit
+static uint32_t stripRows = STRIP_ROWS;
 
 // ---------- state ----------
 static volatile bool buttonClicked = false, tilted = false;
@@ -445,7 +445,7 @@ static void runSelfTest()
 
     // The display's read line is not wired, so the panel cannot be read back: ok means it was set up.
     Serial.printf("SELFTEST display ok driver=st7789v3 readback=none brightness=%u strips=%s rows=%u\n", instance.getBrightness(),
-                  yn(strips), strips ? (unsigned)STRIP_ROWS : 240u);
+                  yn(strips), strips ? (unsigned)stripRows : 240u);
     Serial.printf("SELFTEST touch %s chip=ft6336u\n", instance.hasTouch() ? "ok" : "fail");
     Serial.printf("SELFTEST haptic %s chip=drv2605 effect=%u\n", (probe & HW_DRV_ONLINE) ? "ok" : "fail", HAPTIC_SHORT);
 
@@ -753,9 +753,17 @@ static bool pmuReachable()
 
 void setup()
 {
+    otaTlsToPsram();  // before any secure connection; never changed afterwards
     // first, before the drivers, Bluetooth and Wi-Fi split the internal heap
-    strip[0] = heap_caps_aligned_alloc(16, STRIP_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
-    strip[1] = heap_caps_aligned_alloc(16, STRIP_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    for (uint32_t rows : {STRIP_ROWS, STRIP_ROWS_SMALL}) {
+        stripRows = rows;
+        strip[0] = heap_caps_aligned_alloc(16, 240 * rows * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        strip[1] = heap_caps_aligned_alloc(16, 240 * rows * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (strip[0] && strip[1]) break;
+        heap_caps_free(strip[0]);
+        heap_caps_free(strip[1]);
+        strip[0] = strip[1] = nullptr;
+    }
     pinMode(IR_SEND, OUTPUT);
     digitalWrite(IR_SEND, LOW);  // IR emitter unused: a shop review reports heat when it is driven
 
@@ -782,11 +790,11 @@ void setup()
     // The helper's rounder (an event on the display) and colour format (read here into the new buffers) both stay.
     strips = strip[0] && strip[1];
     if (strips) {
-        lv_display_set_buffers(lv_display_get_default(), strip[0], strip[1], STRIP_BYTES, LV_DISPLAY_RENDER_MODE_PARTIAL);
+        lv_display_set_buffers(lv_display_get_default(), strip[0], strip[1], 240 * stripRows * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
     } else {
-        heap_caps_free(strip[0]);
-        heap_caps_free(strip[1]);
+        // The maker's PSRAM buffers make each paint borrow up to 76,800 bytes inside: no room left for an update.
         Serial.println("WEB4 display strips=no");
+        otaBlock("the screen has no strips (strips=no)");
     }
     touchIn = lv_indev_get_next(NULL);
     if (touchIn) lv_indev_add_event_cb(touchIn, onTouchPressed, LV_EVENT_PRESSED, NULL);

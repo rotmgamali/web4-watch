@@ -15,7 +15,6 @@
 #include "web4_ble.h"
 #include "web4_logic.h"
 #include "web4_roots.h"
-// (mbedtls/platform.h brings the framework's own allocator, esp_mbedtls_mem_calloc and _free, through esp_config.h.)
 
 #ifndef WEB4_FW_SEQ
 #error "WEB4_FW_SEQ (the image's update number) must be set in platformio.ini"
@@ -30,6 +29,8 @@ static String url, token, ca, lastResult = "no check yet";
 static bool healthy, pendingVerify, checkNow;
 static uint32_t joinedAt, lastCheck, badSeq;
 static esp_timer_handle_t deadline;
+static bool tlsInPsram;
+static const char *blockWhy;  // set by main.cpp when an update must not start (the screen's strips failed)
 
 // A download that stopped restarts the watch (Bluetooth comes back only that way), and so may a crash during one.
 // These survive any restart but a power-on, so the watch does not try the same download again a minute later in a
@@ -83,6 +84,7 @@ void otaBegin()
     Serial.printf("OTA boot seq=%u slot=%s pending_verify=%s bad_seq=%u%s\n", WEB4_FW_SEQ, run ? run->label : "?",
                   pendingVerify ? "yes" : "no", (unsigned)badSeq, trySeq && trySeq != WEB4_FW_SEQ ? " rolled_back=yes" : "");
 
+    Serial.printf("OTA tls_in_psram=%s\n", tlsInPsram ? "yes" : "no (inside memory)");
     if (pendingVerify) {
         // A new image that hangs before it is healthy gives the watch back to the old one.
         esp_timer_create_args_t a = {};
@@ -126,11 +128,14 @@ static int get(HTTPClient &http, WiFiClientSecure &c, const String &u)
     return http.GET();
 }
 
-static void fail(const String &why)
+// A connection's failure carries mbedTLS's own words (lastError: the error text, never a secret).
+static void fail(const String &why, WiFiClientSecure *c = nullptr)
 {
     lastResult = "failed: " + why;
-    Serial.printf("OTA fail %s heap_internal=%u largest_internal=%u\n", why.c_str(), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    char tls[100] = "";
+    int err = c ? c->lastError(tls, sizeof(tls)) : 0;
+    Serial.printf("OTA fail %s tls_err=%d tls=\"%s\" heap_internal=%u largest_internal=%u\n", why.c_str(), err, tls,
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
 }
 
 struct Mem {
@@ -140,8 +145,9 @@ static Mem mem(const char *step)
 {
     Mem m = {(uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
              (uint32_t)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (uint32_t)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)};
-    Serial.printf("OTA mem step=%s heap_internal=%u largest_internal=%u psram_free=%u largest_psram=%u\n", step, (unsigned)m.freeInt,
-                  (unsigned)m.bigInt, (unsigned)m.freePs, (unsigned)m.bigPs);
+    Serial.printf("OTA mem step=%s heap_internal=%u largest_internal=%u internal_min=%u psram_free=%u largest_psram=%u\n", step,
+                  (unsigned)m.freeInt, (unsigned)m.bigInt, (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)m.freePs,
+                  (unsigned)m.bigPs);
     return m;
 }
 
@@ -165,25 +171,26 @@ static void hold(uint32_t seq, const char *why)
     for (;;) {}
 }
 
-// mbedTLS's two 16 KB record buffers and its handshake go to PSRAM for an update check, so the secure connection
-// does not need the inside memory Bluetooth and Wi-Fi use (the framework fixes the record size: the buffers cannot
-// be made smaller, only moved). Inside memory is the fallback. Put back when the check ends.
-static void *tlsCalloc(size_t n, size_t size)
+// mbedTLS's two 16 KB record buffers and its handshake live in PSRAM, set once in the first lines of setup() and
+// never changed: the secure connection then leaves the inside memory to Bluetooth, Wi-Fi and the screen (the framework
+// fixes the record size, so the buffers cannot be made smaller, only moved). Inside memory is only the fallback.
+static void *psramCalloc(size_t n, size_t size)
 {
-    return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    void *p = heap_caps_calloc(n, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    return p ? p : heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 }
-static void tlsFree(void *p) { heap_caps_free(p); }  // frees either kind, so the switch is safe for live allocations
-struct TlsInPsram {
-    bool on;
-    TlsInPsram() : on(heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0 && mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree) == 0) {}
-    ~TlsInPsram() { mbedtls_platform_set_calloc_free(esp_mbedtls_mem_calloc, esp_mbedtls_mem_free); }
-};
+
+void otaTlsToPsram()
+{
+    tlsInPsram = mbedtls_platform_set_calloc_free(psramCalloc, heap_caps_free) == 0 && heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0;
+}
+
+void otaBlock(const char *why) { blockWhy = why; }
 
 static void check()
 {
     lastCheck = millis();
-    TlsInPsram tls;
-    Serial.printf("OTA check tls_in_psram=%s\n", tls.on ? "yes" : "no");
+    Serial.printf("OTA check tls_in_psram=%s\n", tlsInPsram ? "yes" : "no");
     Mem m0 = mem("check");
     char body[MANIFEST_MAX + 1];
     {
@@ -197,8 +204,12 @@ static void check()
         String s;
         if (code == 200 && len > 0 && len <= (int)MANIFEST_MAX) s = http.getString();
         http.end();
+        if (!s.length()) {
+            fail("manifest code=" + String(code) + " len=" + String(len), &c);
+            c.stop();
+            return;
+        }
         c.stop();
-        if (!s.length()) return fail("manifest code=" + String(code) + " len=" + String(len));
         strlcpy(body, s.c_str(), sizeof(body));
     }
     Mem m1 = mem("manifest_closed");
@@ -219,18 +230,18 @@ static void check()
     }
 
     // Never start a download that cannot finish: first with Bluetooth still up (nothing lost if it says no)...
-    if (const char *why = web4OtaNoRoom(m1.freeInt, m1.bigInt, m1.freePs, m1.bigPs, tls.on)) {
+    const char *why = blockWhy ? blockWhy : web4OtaNoRoom(m1.freeInt, m1.bigInt, m1.freePs, m1.bigPs, tlsInPsram);
+    if (why) {
         lastResult = "update " + String(seq) + " not tried: " + why;
         Serial.printf("OTA not_tried seq=%u why=\"%s\"\n", (unsigned)seq, why);
         return;
     }
     Serial.printf("OTA download seq=%u version=%s size=%u slot=%s\n", (unsigned)seq, ver, (unsigned)size, slot->label);
-    web4OnUpdating("Updating, keep on charger\n0%");
     // ...then Bluetooth and ANCS go for the length of the download, and the watch restarts after it, good or not.
     hold(seq, "the watch restarted during the download");
     bool freed = bleQuiet();
     Mem m2 = mem(freed ? "bluetooth_released" : "bluetooth_closed");
-    if (const char *why = web4OtaNoRoom(m2.freeInt, m2.bigInt, m2.freePs, m2.bigPs, tls.on)) {
+    if ((why = web4OtaNoRoom(m2.freeInt, m2.bigInt, m2.freePs, m2.bigPs, tlsInPsram))) {
         web4OnUpdating("Update not started\nThe watch keeps its version");
         restartAfter(seq, why);
     }
@@ -240,20 +251,24 @@ static void check()
     int code = get(http, c, img);
     mem("image_open");
     if (code != 200 || http.getSize() != (int)size) {
-        String why = "image code=" + String(code) + " len=" + String(http.getSize());
+        String w = "image code=" + String(code) + " len=" + String(http.getSize());
         http.end();
+        fail(w, &c);
         c.stop();
-        fail(why);
         web4OnUpdating("Update stopped\nThe watch keeps its version");
-        restartAfter(seq, why.c_str());
+        restartAfter(seq, w.c_str());
     }
+    // Sequential writes: each sector is erased as the download reaches it, never the whole 3 MB slot up front
+    // (that erase holds the loop for seconds: the likely mid-download restart, the task watchdog). The size was
+    // checked against the slot by web4UpdateWanted; got == size is checked at the end.
     esp_ota_handle_t h;
-    if (esp_ota_begin(slot, size, &h) != ESP_OK) {
+    if (esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &h) != ESP_OK) {
         http.end();
         c.stop();
         fail("ota_begin");
         restartAfter(seq, "ota_begin");
     }
+    web4OnUpdating("Updating, keep on charger\n0%");  // only now: no paint while the image's handshake ran
     mbedtls_sha256_context sha;
     mbedtls_sha256_init(&sha);
     mbedtls_sha256_starts(&sha, 0);
@@ -281,6 +296,7 @@ static void check()
             break;
         }
         got += n;
+        delay(1);  // the idle task and the watchdog get their turn on every piece
         int pct = (int)((uint64_t)got * 100 / size);
         if (pct / 10 != shown / 10) {
             shown = pct;
@@ -300,9 +316,9 @@ static void check()
     if (!ok || got != size) {
         esp_ota_abort(h);
         web4OnUpdating("Update stopped\nThe watch keeps its version");
-        String why = "download got=" + String(got) + " of " + String(size);
-        fail(why);
-        restartAfter(seq, why.c_str());
+        String w = "download got=" + String(got) + " of " + String(size);
+        fail(w, &c);
+        restartAfter(seq, w.c_str());
     }
     if (memcmp(have, want, 32) != 0) {  // checked before the slot is switched
         esp_ota_abort(h);
