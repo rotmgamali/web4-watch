@@ -10,6 +10,7 @@ void bleConfirm(bool yes);      // the side button said yes (or the 30 s ran out
 bool bleLinkHeld();             // connected, encrypted, authenticated (digits confirmed) and bonded
 bool bleAlive();                // advertising or connected: part of "healthy" for the update rollback
 void bleForget();               // delete every bond and drop the link
+bool bleQuiet();                // for an update's download: Bluetooth off and its memory freed until restart; false if NimBLE was kept
 int bleBonds();                 // phones bonded to this watch
 void bleWake();                 // after a light sleep: advertise again
 String bleText();               // for the Watch screen

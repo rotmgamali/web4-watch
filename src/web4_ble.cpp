@@ -53,7 +53,7 @@ static volatile uint32_t connAt;
 static uint32_t pairAt, fastUntil, busyUntil, pingAt, pongAt, advHoldUntil;
 static uint8_t authFails;
 static uint16_t pingSeq;
-static bool fastAdv, busy, bleUp;
+static bool fastAdv, busy, bleUp, bleOffForUpdate;
 
 static PipeCredits credits[PIPE_STREAMS];
 static uint16_t txSeq[PIPE_STREAMS];
@@ -209,6 +209,7 @@ void bleConfirm(bool yes)
 
 void bleForget()
 {
+    if (!bleUp) return;
     if (conn != BLE_HS_CONN_HANDLE_NONE) server->disconnect(conn);
     Serial.printf("BLE forget bonds_deleted=%s\n", NimBLEDevice::deleteAllBonds() ? "yes" : "no");
 }
@@ -559,6 +560,38 @@ void bleLoop()
 }
 
 int bleBonds() { return bleUp ? NimBLEDevice::getNumBonds() : 0; }
+
+// For an update's download: no advertising, no link, no ANCS, and NimBLE's memory (host and controller) handed back,
+// so the image's secure connection has room (v1c could not open it beside Bluetooth). Only a restart brings
+// Bluetooth back; the updater restarts after every download, good or not. The bond stays in NVS.
+bool bleQuiet()
+{
+    if (!bleUp) return !bleOffForUpdate;
+    NimBLEDevice::stopAdvertising();
+    if (pairPending) bleConfirm(false);
+    uint16_t h = conn;
+    if (h != BLE_HS_CONN_HANDLE_NONE) server->disconnect(h);
+    uint32_t t0 = millis();
+    while ((conn != BLE_HS_CONN_HANDLE_NONE || ancsTaskRunning) && millis() - t0 < 3000) delay(20);
+    linkGen++;  // a late ANCS start belongs to no one
+    ancsWanted = false;
+    ancsOn = false;
+    ancsCp = nullptr;
+    ancsState = "off for an update";
+    restartAdv = false;
+    bleUp = false;  // bleLoop and every caller stop here
+    bleOffForUpdate = true;
+    if (ancsTaskRunning) {
+        // ANCS discovery still holds the client: tearing NimBLE down under it could crash, so keep its memory.
+        Serial.println("BLE quiet link=closed nimble=kept (ANCS discovery still running)");
+        return false;
+    }
+    NimBLEDevice::deinit(true);
+    conn = BLE_HS_CONN_HANDLE_NONE;
+    encrypted = false;
+    Serial.println("BLE quiet link=closed nimble=released");
+    return true;
+}
 void bleWake() { if (conn == BLE_HS_CONN_HANDLE_NONE) restartAdv = true; }
 
 Web4Conn web4LinkConn()
@@ -583,6 +616,7 @@ bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *tex
 
 String bleText()
 {
+    if (bleOffForUpdate) return "Bluetooth is off while the watch updates";
     if (!bleUp) return "Bluetooth failed to start";
     if (pairPending) {
         char t[96];
@@ -599,6 +633,10 @@ String bleText()
 
 void bleSelfTest()
 {
+    if (bleOffForUpdate) {
+        Serial.println("SELFTEST ble off (updating)");
+        return;
+    }
     uint16_t h = conn;  // read once: the radio task can drop the link meanwhile
     bool c = h != BLE_HS_CONN_HANDLE_NONE;
     Serial.printf("SELFTEST ble %s addr=%s bonds=%d conn=%s encrypted=%s authed=%s up_sub=%s mtu=%u pipe_rx=%u pipe_tx=%u bad=%u dropped=%u no_credit=%u ancs=%s\n",

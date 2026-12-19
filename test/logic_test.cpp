@@ -150,6 +150,15 @@ int main()
     assert(!web4UpdateWanted(2, 1, 0, 0x300001, 0x300000, "https://x/a.bin"));  // too big for the slot
     assert(!web4UpdateWanted(2, 1, 0, 1900000, 0x300000, "http://x/a.bin"));    // not https
     assert(!web4UpdateWanted(2, 1, 0, 0, 0x300000, "https://x/a.bin"));
+    // room before a download: v1c's numbers (69 KB inside after the manifest) refuse with TLS inside, pass with it in PSRAM
+    assert(web4OtaNoRoom(69000, 30000, 0, 0, false) != nullptr);
+    assert(web4OtaNoRoom(69000, 30000, 7000000, 4000000, true) == nullptr);
+    assert(web4OtaNoRoom(107000, 40000, 0, 0, false) == nullptr);
+    assert(web4OtaNoRoom(107000, 16000, 0, 0, false) != nullptr);              // enough in all, no whole 17 KB block
+    assert(web4OtaNoRoom(20000, 30000, 7000000, 4000000, true) != nullptr);    // Wi-Fi still needs inside memory
+    assert(web4OtaNoRoom(90000, 4000, 7000000, 4000000, true) != nullptr);
+    assert(web4OtaNoRoom(90000, 30000, 40000, 40000, true) != nullptr);        // PSRAM nearly full
+    assert(std::string(web4OtaNoRoom(107000, 16000, 0, 0, false)).find("broken up") != std::string::npos);
 
     // dither: black and white stay exact; mid grey lands on neighbouring 565 steps only
     assert(web4To565(0, 0, 0, 0, 0) == 0 && web4To565(3, 3, 0, 0, 0) == 0);

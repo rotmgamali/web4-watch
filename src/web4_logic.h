@@ -117,6 +117,25 @@ inline bool web4UpdateWanted(uint32_t seq, uint32_t running, uint32_t badSeq, ui
     return seq > running && seq != badSeq && size > 0 && size <= slot && url && strncmp(url, "https://", 8) == 0;
 }
 
+// Never start a download that cannot finish (v1c could not open the image's connection after the manifest's):
+// nullptr when there is room, else why not, in words for the log. One secure connection needs about 48 KB with two whole ~16.7 KB
+// buffers (the framework's mbedTLS has a fixed 16 KB record size and no variable buffers, so they cannot be made
+// smaller); tlsInPsram says the updater moved mbedTLS to PSRAM. Wi-Fi and lwIP always take inside memory.
+static const uint32_t WEB4_OTA_TLS_FREE = 48u * 1024, WEB4_OTA_TLS_BLOCK = 17u * 1024;
+static const uint32_t WEB4_OTA_NET_FREE = 24u * 1024, WEB4_OTA_NET_BLOCK = 8u * 1024;
+inline const char *web4OtaNoRoom(uint32_t freeInt, uint32_t bigInt, uint32_t freePsram, uint32_t bigPsram, bool tlsInPsram)
+{
+    if (tlsInPsram) {
+        if (freePsram < WEB4_OTA_TLS_FREE || bigPsram < WEB4_OTA_TLS_BLOCK) return "too little PSRAM for the secure connection";
+        if (freeInt < WEB4_OTA_NET_FREE) return "too little inside memory left for Wi-Fi";
+        if (bigInt < WEB4_OTA_NET_BLOCK) return "inside memory too broken up for Wi-Fi";
+        return nullptr;
+    }
+    if (freeInt < WEB4_OTA_TLS_FREE + WEB4_OTA_NET_FREE) return "too little inside memory for the secure connection";
+    if (bigInt < WEB4_OTA_TLS_BLOCK) return "inside memory too broken up for the secure connection";
+    return nullptr;
+}
+
 // 24-bit colour to the screen's RGB565 with a 4x4 ordered dither, so the cover art's soft glows
 // do not band on a 16-bit panel. x, y pick the threshold; the same pixel always gives the same value.
 inline uint16_t web4To565(int x, int y, uint8_t r, uint8_t g, uint8_t b)
