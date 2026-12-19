@@ -1,4 +1,5 @@
-// Host check of src/web4_logic.h, web4_pipe.h and web4_ancs.h. Run on a build box: g++ -std=c++17 -I src test/logic_test.cpp -o /tmp/lt && /tmp/lt
+// Host check of src/web4_logic.h, web4_pipe.h, web4_ancs.h and web4_sync.h. Run on a build box after the firmware build
+// (for ArduinoJson): g++ -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/logic_test.cpp -o /tmp/lt && /tmp/lt
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -7,6 +8,29 @@
 #include "web4_pipe.h"
 #include "web4_ancs.h"
 #include "web4_store.h"
+#include "web4_sync.h"
+#include "sync_example.h"
+
+static Web4Store st, st2;  // big: kept off the stack
+static char asmBuf[PIPE_SYNC_MAX + 1];
+
+// Joins a whole SYNC as the phone sends it (pieces of `per` bytes after the part byte) and returns the last feed.
+static int feedAll(PipeSyncAsm &a, uint16_t seq, const std::string &json, size_t per)
+{
+    int r = PIPE_SYNC_IGNORED;
+    size_t off = 0;
+    for (uint8_t part = 0;; part++) {
+        size_t k = json.size() - off < per ? json.size() - off : per;
+        std::string p(1, (char)((part & 0x7F) | (off + k >= json.size() ? 0x80 : 0)));
+        p += json.substr(off, k);
+        off += k;
+        r = a.feed(seq, (const uint8_t *)p.data(), p.size());
+        if (off >= json.size()) return r;
+        assert(r == PIPE_SYNC_MORE);
+    }
+}
+
+static bool parse(const std::string &j, Web4Store &d, Web4SyncMeta &m) { return web4SyncParse(j.c_str(), j.size(), d, m); }
 
 int main()
 {
@@ -158,8 +182,9 @@ int main()
         assert(web4PipeParse(ack, 5, f) && web4PipeAck(f, res) && res == 0 && f.seq == 9);
         assert(!web4PipeParse(ackOn0, 5, f));
         assert(web4PipeParse(ackBad, 5, f) && !web4PipeAck(f, res));
-        const uint8_t ten[] = {0xFF, 10, 0, 0};
-        assert(!web4PipeParse(ten, 4, f));
+        const uint8_t ten[] = {0xFF, 10, 0, 0}, tenOn0[] = {0, 10, 0, 0}, eleven[] = {0xFF, 11, 0, 0};
+        assert(web4PipeParse(ten, 4, f) && f.type == PIPE_SYNC);  // v1d: SYNC on the link stream only
+        assert(!web4PipeParse(tenOn0, 4, f) && !web4PipeParse(eleven, 4, f));
         const uint8_t line[] = {0xFF, PIPE_LINE, 0, 0, 2, 2, 'O', 'S', 'h', 'i'};
         uint8_t b;
         char from[8], text[8], tiny[2];
@@ -217,7 +242,8 @@ int main()
         assert(a[0] == 0);
     }
 
-    // a card is phone only unless the data opts in and gives both button words (v1b read, must 2)
+    // a card is phone only unless the data opts in (v1b read, must 2); v1d: the door's answer "here" is the opt-in,
+    // and a "here" card may have one button (no "no") or none (words only)
     {
         Web4Card c;
         memset(&c, 0, sizeof(c));
@@ -228,7 +254,191 @@ int main()
         c.watchAnswerable = true;
         assert(!web4CardPhoneOnly(c));
         c.no[0] = 0;
-        assert(web4CardPhoneOnly(c));
+        assert(!web4CardPhoneOnly(c));
+    }
+
+    // ---------- v1d: SYNC ----------
+    // reassembly: in order; a part 0 or a new seq drops a half-built one; a gap or more than 24,000 bytes fails once
+    {
+        PipeSyncAsm a;
+        a.buf = asmBuf;
+        std::string ex = WEB4_SYNC_EXAMPLE;
+        assert(feedAll(a, 7, ex, 239) == PIPE_SYNC_DONE && a.len == ex.size() && std::string(a.buf) == ex);
+        assert(feedAll(a, 8, ex, 20) == PIPE_SYNC_DONE && std::string(a.buf) == ex);  // 90 small pieces
+        {
+            std::string s128(128, 'x'), s129(129, 'x');  // at most 128 pieces: a 129th would be part 0 again
+            assert(feedAll(a, 20, s128, 1) == PIPE_SYNC_DONE && a.len == 128);
+            size_t i = 0;
+            int r = PIPE_SYNC_MORE;
+            for (; i < s129.size() && r == PIPE_SYNC_MORE; i++) {
+                uint8_t pc[2] = {(uint8_t)((i & 0x7F) | (i + 1 == s129.size() ? 0x80 : 0)), 'x'};
+                r = a.feed(21, pc, 2);
+            }
+            assert(r == PIPE_SYNC_FAILED && i == 128);
+        }
+        const uint8_t p0[] = {0x00, '{', '"'}, p1[] = {0x01, 'a'}, p2last[] = {0x82, '}'}, solo[] = {0x80, '{', '}'};
+        assert(a.feed(9, p0, 3) == PIPE_SYNC_MORE);
+        assert(a.feed(9, solo, 3) == PIPE_SYNC_DONE && std::string(a.buf) == "{}");      // part 0 again: the half is dropped
+        assert(a.feed(10, p0, 3) == PIPE_SYNC_MORE && a.feed(11, p1, 2) == PIPE_SYNC_FAILED);  // new seq mid-way
+        assert(a.feed(11, p2last, 2) == PIPE_SYNC_IGNORED);                                  // its rest: no second ACK
+        assert(a.feed(12, p0, 3) == PIPE_SYNC_MORE && a.feed(12, p2last, 2) == PIPE_SYNC_FAILED);  // piece 1 lost
+        assert(a.feed(13, p1, 2) == PIPE_SYNC_FAILED);                                      // no start at all
+        const uint8_t empty[] = {0};
+        assert(a.feed(14, empty, 0) == PIPE_SYNC_IGNORED);
+        std::string big = "{\"x\":\"" + std::string(PIPE_SYNC_MAX, 'a') + "\"}";
+        assert(feedAll(a, 15, std::string(PIPE_SYNC_MAX - 2, ' ') + "{}", 239) == PIPE_SYNC_DONE && a.len == PIPE_SYNC_MAX);
+        size_t off = 0;
+        int r = PIPE_SYNC_MORE;
+        for (uint8_t part = 0; r == PIPE_SYNC_MORE; part++, off += 239) {  // over 24,000: fails, never overflows
+            std::string pc(1, (char)(part & 0x7F));
+            pc += big.substr(off, 239);
+            r = a.feed(16, (const uint8_t *)pc.data(), pc.size());
+        }
+        assert(r == PIPE_SYNC_FAILED && off <= PIPE_SYNC_MAX + 239);
+        PipeSyncAsm none;
+        assert(none.feed(1, solo, 3) == PIPE_SYNC_IGNORED);  // no buffer: nothing taken
+    }
+
+    // the contract's example answer, end to end into the store
+    {
+        Web4SyncMeta m;
+        assert(parse(WEB4_SYNC_EXAMPLE, st, m));
+        assert(st.waiting == 3 && st.nCards == 3 && st.nNow == 3 && st.nPrompts == 2);
+        const Web4Card &a = st.cards[0], &b = st.cards[1], &c = st.cards[2];
+        assert(std::string(a.id) == "evt_7f3a91c2" && std::string(a.who) == "Your CEO" && std::string(a.when) == "12 min ago");
+        assert(std::string(a.title) == "Land the new chat page tonight?" && !a.more && a.watchAnswerable);
+        assert(std::string(a.yes) == "Yes, land it now" && std::string(a.no) == "Wait until morning" && a.nOptions == 0);
+        assert(std::string(a.body).find("one switch.") != std::string::npos && !web4CardPhoneOnly(a));
+        assert(b.watchAnswerable && b.nOptions == 3 && std::string(b.options[2]) == "Thursday" && !b.yes[0]);
+        assert(!c.watchAnswerable && web4CardPhoneOnly(c) && !c.yes[0] && std::string(c.id) == "evt_9e8d7c6b");
+        assert(std::string(st.now[0].title) == "Fix the watch pairing page" && st.now[0].tone == WEB4_TONE_WORK && !st.now[0].card[0]);
+        assert(st.now[1].tone == WEB4_TONE_WAIT && std::string(st.now[2].state) == "needs you" && st.now[2].tone == WEB4_TONE_YOU);
+        assert(std::string(st.now[2].card) == "evt_7f3a91c2");
+        assert(std::string(st.prompts[0].label) == "Where are we?" && std::string(st.prompts[0].hint) == "Everything in one line");
+        assert(std::string(st.prompts[1].text) == "Yes, land the new chat page tonight.");
+        assert(m.hasLine && m.lineN == 4182 && !m.lineMore && std::string(m.lineText).find("2 am your time.") != std::string::npos);
+        assert(std::string(st.zone) == "America/Denver" && m.nextPollSec == 300);
+        assert(!parse("{\"waiting\":", st2, m) && !parse("[1,2]", st2, m) && !parse("", st2, m) && !parse("null", st2, m));
+        assert(parse("{}", st2, m) && st2.nCards == 0 && st2.waiting == 0 && !m.hasLine && m.nextPollSec == 300 && !st2.zone[0]);
+    }
+
+    // bounds: clipped, never overflowed; at most 10 cards, 10 rows, 8 prompts, 3 options; curly text folded
+    {
+        std::string longT(5000, 'x'), cards = "[", rows = "[", prompts = "[";
+        for (int i = 0; i < 12; i++) {
+            cards += std::string(i ? "," : "") + "{\"handle\":\"h" + std::to_string(i) + "\",\"title\":\"" + longT + "\",\"text\":\"" + longT +
+                     "\",\"from\":\"" + longT + "\",\"when\":\"" + longT + "\",\"answer\":\"here\",\"options\":[\"a\",\"b\",\"c\",\"d\"]}";
+            rows += std::string(i ? "," : "") + "{\"title\":\"" + longT + "\",\"state\":\"working\"}";
+            prompts += std::string(i ? "," : "") + "{\"label\":\"" + longT + "\",\"hint\":\"" + longT + "\",\"text\":\"" + longT + "\"}";
+        }
+        std::string j = "{\"waiting\":12,\"cards\":" + cards + "],\"now\":" + rows + "],\"prompts\":" + prompts +
+                        "],\"line\":{\"n\":5,\"text\":\"" + longT + "\",\"more\":true},\"zone\":\"" + longT + "\",\"nextPollSec\":5}";
+        Web4SyncMeta m;
+        assert(parse(j, st, m));
+        assert(st.nCards == WEB4_MAX_CARDS && st.nNow == WEB4_MAX_NOW && st.nPrompts == WEB4_MAX_PROMPTS && st.waiting == 12);
+        assert(strlen(st.cards[9].title) == 160 && strlen(st.cards[9].body) == 2000 && strlen(st.cards[9].who) == 24);
+        assert(strlen(st.cards[9].when) == 16 && st.cards[9].nOptions == 3 && std::string(st.cards[9].options[2]) == "c");
+        assert(strlen(st.now[0].title) == 120 && strlen(st.prompts[7].label) == 28 && strlen(st.prompts[7].hint) == 60);
+        assert(strlen(st.prompts[7].text) == 300 && strlen(m.lineText) == 400 && m.lineMore && strlen(st.zone) == 40);
+        assert(m.nextPollSec == 60);  // clamped to 60..3600
+        std::string h129 = "{\"cards\":[{\"handle\":\"" + std::string(129, 'h') + "\",\"answer\":\"here\"},{\"handle\":\"a b\"},"
+                           "{\"handle\":\"" + std::string(128, 'h') + "\",\"title\":\"\\u201cHi\\u201d \\u2014 ok\\u2026\"}],\"nextPollSec\":99999}";
+        assert(parse(h129, st, m) && st.nCards == 3 && !st.cards[0].id[0] && !st.cards[1].id[0] && strlen(st.cards[2].id) == 128);
+        assert(std::string(st.cards[2].title) == "\"Hi\" - ok..." && m.nextPollSec == 3600);
+    }
+
+    // a wrong type means that field is empty; never more power on the watch than the door gave
+    {
+        Web4SyncMeta m;
+        std::string j = "{\"waiting\":\"3\",\"cards\":[7,{\"handle\":5,\"title\":true,\"text\":[\"x\"],\"more\":\"yes\","
+                        "\"answer\":1,\"yes\":\"Approve\"},{\"handle\":\"k\",\"answer\":\"here\",\"yes\":\"Go\",\"options\":[\"a\"]},"
+                        "{\"handle\":\"o\",\"answer\":\"here\",\"options\":[\"a\",2]},{\"handle\":\"p\",\"answer\":\"HERE\"},"
+                        "{\"handle\":\"q\",\"answer\":\"here\",\"no\":\"Decline\"}],"
+                        "\"now\":{\"title\":\"x\"},\"prompts\":[{\"label\":\"L\",\"text\":3},{\"label\":\"M\",\"text\":\"go\"}],"
+                        "\"line\":{\"n\":-4,\"text\":\"t\"},\"zone\":7,\"nextPollSec\":\"60\",\"extra\":{\"x\":1}}";
+        assert(parse(j, st, m));
+        assert(st.waiting == 0 && st.nCards == 5 && st.nNow == 0 && st.nPrompts == 1 && std::string(st.prompts[0].label) == "M");
+        const Web4Card &a = st.cards[0];
+        assert(!a.id[0] && !a.title[0] && !a.body[0] && !a.more && !a.watchAnswerable && !a.yes[0]);  // answer 1: phone only
+        assert(!st.cards[1].watchAnswerable && !st.cards[1].yes[0] && !st.cards[1].nOptions);  // both kinds of buttons: phone
+        assert(!st.cards[2].watchAnswerable && !st.cards[2].nOptions);  // an option that is not text: phone
+        assert(!st.cards[3].watchAnswerable);                           // "HERE" is not "here"
+        assert(st.cards[4].watchAnswerable && !st.cards[4].yes[0] && !st.cards[4].no[0]);  // a "no" without a "yes": words only
+        assert(!m.hasLine && !st.zone[0] && m.nextPollSec == 300);
+        assert(parse("{\"cards\":\"x\",\"now\":[1],\"prompts\":null,\"line\":null}", st, m) && !st.nCards && !st.nNow && !st.nPrompts && !m.hasLine);
+    }
+
+    // buzz rules: nothing on the first SYNC after the link; two short for a handle not seen; one short when line.n
+    // grows; kept across a restart (the saved Web4Seen)
+    {
+        Web4Seen seen;
+        memset(&seen, 0, sizeof(seen));
+        Web4SyncMeta m;
+        bool lineNew = true;
+        assert(parse(WEB4_SYNC_EXAMPLE, st, m));
+        assert(web4SyncBuzz(seen, st, m, true, lineNew) == WEB4_BUZZ_NONE && !lineNew && seen.count == 3 && seen.lineN == 4182);
+        assert(web4SyncBuzz(seen, st, m, false, lineNew) == WEB4_BUZZ_NONE && !lineNew);  // the same again: nothing
+        Web4Seen saved = seen;  // as written to NVS; a restart reads it back
+        std::string ex = WEB4_SYNC_EXAMPLE, j = ex;
+        j.replace(j.find("4182"), 4, "4183");
+        assert(parse(j, st, m) && web4SyncBuzz(seen, st, m, false, lineNew) == WEB4_BUZZ_KNOW && lineNew);  // one short
+        j.replace(j.find("evt_9e8d7c6b"), 12, "evt_00000001");
+        assert(parse(j, st, m) && web4SyncBuzz(seen, st, m, false, lineNew) == WEB4_BUZZ_YOU && !lineNew);  // a new card
+        j.replace(j.find("4183"), 4, "4184");
+        j.replace(j.find("evt_00000001"), 12, "evt_00000002");
+        assert(parse(j, st, m) && web4SyncBuzz(seen, st, m, false, lineNew) == WEB4_BUZZ_YOU && lineNew);  // both: two short
+        Web4Seen r = saved;  // after a restart, the first SYNC is old news even with new things in it
+        assert(web4SyncBuzz(r, st, m, true, lineNew) == WEB4_BUZZ_NONE && !lineNew && r.lineN == 4184);
+        assert(parse(ex, st, m) && web4SyncBuzz(r, st, m, false, lineNew) == WEB4_BUZZ_NONE);  // seen before the restart
+        // a card answered "phone" buzzes too ("answer either value"); a card with no handle never does
+        assert(parse("{\"cards\":[{\"handle\":\"new1\",\"answer\":\"phone\"},{\"title\":\"x\"}]}", st, m));
+        assert(web4SyncBuzz(r, st, m, false, lineNew) == WEB4_BUZZ_YOU);
+        assert(parse("{\"cards\":[{\"title\":\"x\"}]}", st, m) && web4SyncBuzz(r, st, m, false, lineNew) == WEB4_BUZZ_NONE);
+        // a card still waiting is never forgotten, however many others come and go
+        Web4Seen k;
+        memset(&k, 0, sizeof(k));
+        assert(parse("{\"cards\":[{\"handle\":\"keep\"}]}", st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_YOU);
+        for (int i = 0; i < 40; i++) {
+            std::string c = "{\"cards\":[{\"handle\":\"keep\"},{\"handle\":\"t" + std::to_string(i) + "\"}]}";
+            assert(parse(c, st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_YOU && k.count <= (uint32_t)WEB4_SEEN_MAX);
+        }
+        assert(parse("{\"cards\":[{\"handle\":\"keep\"}]}", st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_NONE);
+        // a lower line number (another account) is taken without a buzz; the next higher one buzzes
+        assert(parse("{\"line\":{\"n\":5000,\"text\":\"a\"}}", st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_KNOW && lineNew);
+        assert(parse("{\"line\":{\"n\":3,\"text\":\"a\"}}", st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_NONE && !lineNew && k.lineN == 3);
+        assert(parse("{\"line\":{\"n\":4,\"text\":\"b\"}}", st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_KNOW && lineNew);
+    }
+
+    // the clock's zone: UTC, Denver with daylight time (US rule), Makassar; anything else is UTC and says so
+    {
+        char ck[8], dt[32];
+        int off = 0;
+        const int64_t dec18 = 1797612060;  // 2026-12-18 16:41 UTC, a Friday
+        web4ClockText(dec18, "America/Denver", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "9:41" && std::string(dt) == "Friday 18 December");
+        web4ClockText(dec18, "Asia/Makassar", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "0:41" && std::string(dt) == "Saturday 19 December");
+        web4ClockText(dec18, "UTC", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "16:41" && std::string(dt) == "Friday 18 December UTC");
+        web4ClockText(dec18, "Europe/Nowhere", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "16:41" && std::string(dt) == "Friday 18 December UTC");
+        web4ClockText(dec18, "", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(dt) == "Friday 18 December UTC");
+        web4ClockText(1000, "America/Denver", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "--:--" && std::string(dt) == "Clock not set");
+        // 2026: daylight from 8 March 09:00 UTC (2 am MST) to 1 November 08:00 UTC (2 am MDT)
+        const int64_t start = 1772960400, end = 1793520000;
+        assert(web4ZoneOffset("America/Denver", start - 1, off) && off == -420);
+        assert(web4ZoneOffset("America/Denver", start, off) && off == -360);
+        assert(web4ZoneOffset("America/Denver", end - 1, off) && off == -360);
+        assert(web4ZoneOffset("America/Denver", end, off) && off == -420);
+        web4ClockText(start, "America/Denver", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "3:00" && std::string(dt) == "Sunday 8 March");  // 2 am does not exist that night
+        web4ClockText(end - 1, "America/Denver", ck, sizeof(ck), dt, sizeof(dt));
+        assert(std::string(ck) == "1:59" && std::string(dt) == "Sunday 1 November");
+        assert(web4ZoneOffset("America/Phoenix", start, off) && off == -420);  // no daylight time there
+        assert(web4ZoneOffset("Asia/Makassar", start, off) && off == 480 && !web4ZoneOffset("Asia/Tokyo", start, off) && off == 0);
+        assert(web4DaysFromCivil(1970, 1, 1) == 0 && web4DaysFromCivil(2000, 3, 1) == 11017);
     }
 
     puts("logic_test: all passed");

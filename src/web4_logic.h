@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 // Wi-Fi rules: a network name is 1-32 bytes; a password is empty (open network) or 8-63 characters.
@@ -205,4 +206,74 @@ inline void web4Ascii(char *out, size_t cap, const char *in)
         o += r;
     }
     out[o] = 0;
+}
+
+// ---------- the clock's zone (watch_sync zone, an IANA name) ----------
+// Only the few zones Web4's people use; any other name is shown as UTC and says so.
+// shortcut: a table, not the tz database; add a row (and its daylight rule) when a new account's zone appears.
+inline int64_t web4DaysFromCivil(int y, int m, int d)  // days since 1970-01-01 (H. Hinnant's algorithm)
+{
+    y -= m <= 2;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int yoe = (int)(y - era * 400), doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    return era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+}
+
+// The UTC second of US daylight time's start (second Sunday of March, 2:00 standard) or end (first Sunday of
+// November, 2:00 daylight) in year y, for a zone stdMin minutes from UTC.
+inline int64_t web4UsDstEdge(int y, bool start, int stdMin)
+{
+    int64_t first = web4DaysFromCivil(y, start ? 3 : 11, 1);
+    int dow = (int)((first + 4) % 7);  // 1970-01-01 was a Thursday; 0 = Sunday
+    int64_t sunday = first + (7 - dow) % 7 + (start ? 7 : 0);
+    return sunday * 86400 + 2 * 3600 - (int64_t)(stdMin + (start ? 0 : 60)) * 60;
+}
+
+// Minutes from UTC at utc for zone; false (and 0) for a zone the watch does not know, or none.
+inline bool web4ZoneOffset(const char *zone, int64_t utc, int &offMin)
+{
+    static const struct { const char *name; int16_t stdMin; bool usDst; } Z[] = {
+        {"UTC", 0, false},           {"Etc/UTC", 0, false},          {"America/Denver", -420, true},
+        {"America/Phoenix", -420, false}, {"America/Los_Angeles", -480, true}, {"America/Chicago", -360, true},
+        {"America/New_York", -300, true}, {"Asia/Makassar", 480, false},
+    };
+    offMin = 0;
+    for (const auto &z : Z) {
+        if (!zone || strcmp(zone, z.name) != 0) continue;
+        offMin = z.stdMin;
+        if (z.usDst) {
+            int64_t days = utc >= 0 ? utc / 86400 : (utc - 86399) / 86400;
+            int y = 1970 + (int)(days / 365);  // close enough to find the year, then fixed below
+            while (web4DaysFromCivil(y, 1, 1) > days) y--;
+            while (web4DaysFromCivil(y + 1, 1, 1) <= days) y++;
+            if (utc >= web4UsDstEdge(y, true, z.stdMin) && utc < web4UsDstEdge(y, false, z.stdMin)) offMin += 60;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Home's clock and date for utc in zone: "9:41" and "Friday 18 December", with " UTC" after the date when the
+// time shown is UTC (zone "UTC", none, or one the watch does not know). Before 2025 the clock is not set.
+inline void web4ClockText(int64_t utc, const char *zone, char *clock, size_t clockCap, char *date, size_t dateCap)
+{
+    static const char *DAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static const char *MONTHS[] = {"January", "February", "March", "April", "May", "June", "July",
+                                   "August", "September", "October", "November", "December"};
+    if (utc < 1735689600) {  // 2025-01-01: the clock chip was never set
+        snprintf(clock, clockCap, "--:--");
+        snprintf(date, dateCap, "Clock not set");
+        return;
+    }
+    int off = 0;
+    bool known = web4ZoneOffset(zone, utc, off);
+    int64_t t = utc + (int64_t)off * 60, days = t / 86400;
+    int secs = (int)(t % 86400);
+    // civil from days (H. Hinnant)
+    int64_t z = days + 719468, era = z / 146097;
+    int doe = (int)(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int d = doy - (153 * mp + 2) / 5 + 1, m = mp + (mp < 10 ? 3 : -9);
+    snprintf(clock, clockCap, "%d:%02d", secs / 3600, secs / 60 % 60);
+    snprintf(date, dateCap, "%s %d %s%s", DAYS[(days + 4) % 7], d, MONTHS[m - 1], !known || off == 0 ? " UTC" : "");  // only UTC is 0
 }

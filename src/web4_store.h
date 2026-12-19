@@ -1,7 +1,7 @@
 // The one seam between the watch's screens and whatever feeds them.
 // The screens (web4_ui.cpp) only READ web4Store and only EMIT web4Emit().
-// A backend fills the store and receives the actions: web4_backend.cpp (v1c), fed by the Bluetooth pipe
-// and the iPhone's notifications through the link functions below. The made-up rows of web4_fake.cpp
+// A backend fills the store and receives the actions: web4_backend.cpp, fed by the Bluetooth pipe (the
+// watch door's watch_sync answer in SYNC frames, v1d) and the iPhone's notifications through the link functions below. The made-up rows of web4_fake.cpp
 // appear only after the serial command "demo on" (the screens then say "demo").
 //
 // Rules for any writer:
@@ -14,10 +14,12 @@
 #include <stdint.h>
 #include <string.h>
 
-#define WEB4_MAX_CARDS 8
-#define WEB4_MAX_NOW 8
-#define WEB4_MAX_PROMPTS 6
+// Sizes follow watch_sync's bounds (PIPE.md, "Additions (v1d)"): each text is its bound + 1.
+#define WEB4_MAX_CARDS 10
+#define WEB4_MAX_NOW 10
+#define WEB4_MAX_PROMPTS 8
 #define WEB4_MAX_REPLIES 3
+#define WEB4_MAX_OPTIONS 3
 
 enum Web4Conn : uint8_t {
     WEB4_LINKED = 0,  // the OS agent can be reached
@@ -39,45 +41,59 @@ enum Web4Buzz : uint8_t {
 };
 
 struct Web4Card {          // one card that waits on him
-    char id[24];           // never shown
-    char who[32];          // who asks, e.g. "Your OS agent", "Finance"
-    char when[16];         // "9:02 pm"
-    char title[96];
-    char body[1200];       // the whole card; paragraphs split by a blank line
-    char yes[16];          // the card's own button words, e.g. "Approve"
-    char no[16];           // e.g. "Decline"
-    bool watchAnswerable;  // opt-in: only true shows the card's buttons; false (the default, a zeroed card)
-                           // is phone only: "Open on phone", no buttons, no voice answer
-    char replies[WEB4_MAX_REPLIES][64];  // likely replies, written by the OS agent for this card
+    char id[129];          // the door's handle, sent back unchanged in an ACT; never shown ("" = cannot be acted on)
+    char who[25];          // who asks, e.g. "Your CEO"
+    char when[17];         // "12 min ago"
+    char title[161];
+    char body[2001];       // the whole card text; paragraphs split by a blank line
+    bool more;             // the text was cut: the rest is on the phone
+    char yes[41];          // the card's own button words, e.g. "Approve" (answer "here" only)
+    char no[41];           // e.g. "Decline"; may be empty on a one-button card
+    char options[WEB4_MAX_OPTIONS][61];  // a choice card's options, sent back as their number 1..3
+    uint8_t nOptions;
+    bool watchAnswerable;  // the door's answer == "here"; false (the default, a zeroed card) is phone only:
+                           // one "Open on phone" button, no other, no voice answer
+    char replies[WEB4_MAX_REPLIES][64];  // likely replies (the demo only: watch_sync carries none)
 };
 
 struct Web4Now {           // one piece of work in flight
-    char id[24];
-    char title[48];
-    char state[16];        // one word: "testing", "building", "queued"
+    char title[121];
+    char state[16];        // the door's word: "working", "waiting", "needs you"
     Web4Tone tone;
-    char body[600];        // its full card, read on tap
+    char card[129];        // the handle of the waiting card about this job, or ""
+    char body[240];        // the demo's text for the row, read on tap (watch_sync carries none)
 };
 
-struct Web4Prompt {        // the menu the OS agent keeps, most likely first
-    char text[64];         // sent word for word when tapped
-    char hint[48];         // why it is here, e.g. "its tests are green"
+struct Web4Prompt {        // the menu the CEO keeps ("Say it for me"), in order
+    char label[29];        // what the button says
+    char hint[61];         // the line under it, may be ""
+    char text[301];        // sent word for word when tapped
 };
 
-struct Web4Line {          // the newest line: a phone notification or the OS agent
+struct Web4Line {          // the newest line: a phone notification, the OS agent (LINE) or the CEO (SYNC line)
     uint32_t seq;          // bump to show it (the screens buzz and open it once per seq)
     char from[24];
-    char text[240];
+    char text[440];        // watch_sync's line.text is at most 400, plus "The rest is on your phone."
     Web4Buzz buzz;
 };
 
-// Phone only unless the data says the watch may answer and gives both button words.
-inline bool web4CardPhoneOnly(const Web4Card &c) { return !c.watchAnswerable || !c.yes[0] || !c.no[0]; }
+// Phone only unless the door said the watch may answer (answer "here"). A "here" card shows its yes/no or its
+// options as buttons; one with neither is answered in words only.
+inline bool web4CardPhoneOnly(const Web4Card &c) { return !c.watchAnswerable; }
+
+enum Web4Why : uint8_t {   // why a send did not go (v1c read, should 5: say it)
+    WEB4_WHY_OK = 0,
+    WEB4_WHY_REFUSED,      // ACK 1: Web4OS refused it (the phone also sends the door's own words as a LINE)
+    WEB4_WHY_UNREACHED,    // ACK 2: the phone could not reach Web4OS
+    WEB4_WHY_NO_ANSWER,    // no ACK within 10 s: the phone app did not answer
+    WEB4_WHY_NO_LINK,      // nothing went: no link to the phone
+};
 
 struct Web4Result {        // the phone's answer to one send: bumped once per send, in order
     uint32_t seq;
     uint8_t kind;          // the Web4ActKind that was sent
     bool ok;               // true only when the phone acknowledged delivery
+    uint8_t why;           // when not ok: the Web4Why below
 };
 
 struct Web4Store {
@@ -89,6 +105,12 @@ struct Web4Store {
     Web4Prompt prompts[WEB4_MAX_PROMPTS];
     uint8_t nPrompts;
     Web4Line line;
+    uint32_t waiting;      // "N need you" (watch_sync waiting: may be more than nCards)
+    char zone[41];         // the account's zone, IANA ("America/Denver"); "" = none yet (main.cpp's clock)
+    bool synced;           // a SYNC has been taken since start
+    bool stale;            // the link is gone or SYNC is overdue: the lists show "as of <asOf>"
+    bool overdue;          // linked, but no SYNC for 3 x nextPollSec: Home says "Open the phone app"
+    char asOf[8];          // the watch's clock when the last SYNC was taken
     Web4Conn conn;
     char heard[512];       // words heard so far while listening (live), then the final words
     bool demo;             // true while the fake fills the store: the screens say "demo"
@@ -103,7 +125,7 @@ struct Web4Store {
     uint32_t version;
 };
 
-extern Web4Store web4Store;
+extern Web4Store &web4Store;  // in PSRAM on the watch (web4_backend.cpp)
 
 inline void web4Touch() { web4Store.version++; }
 
@@ -118,7 +140,7 @@ template <size_t N> inline void web4Copy(char (&dst)[N], const char *src)
 
 // What the screens send. Every action goes to the OS agent through the backend.
 enum Web4ActKind : uint8_t {  // numbers are on the wire too (PIPE.md ACT kind)
-    WEB4_ACT_CARD_ANSWER = 1,  // id = card, text = the button's words (card.yes or card.no)
+    WEB4_ACT_CARD_ANSWER = 1,  // id = card handle, text = the choice: "yes", "no", or the option's number "1".."3"
     WEB4_ACT_CARD_PHONE,       // id = card: put this card on his phone
     WEB4_ACT_PROMPT,           // text = the prompt, word for word
     WEB4_ACT_RECORD_START,     // id = the card being read, or "" (start listening)
@@ -135,6 +157,9 @@ struct Web4Action {
 
 // Provided by main.cpp (the watch) or host/render.cpp (pictures): one line to the serial log.
 void web4HwLog(const char *line);
+// ... and the saved buzz memory (NVS on the watch), so a restart does not buzz again for what was seen.
+bool web4HwLoadSeen(void *buf, size_t len);  // false: nothing saved (or another size)
+void web4HwSaveSeen(const void *buf, size_t len);
 
 // The backend: these three, in one file.
 void web4BackendBegin();                  // fill the store once
@@ -148,6 +173,7 @@ bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *tex
 void web4OnAck(uint16_t seq, uint8_t result);                                         // PIPE.md ACK
 void web4OnLine(uint8_t buzz, const char *from, const char *text);                    // PIPE.md LINE (UTF-8)
 void web4OnNotification(const char *app, const char *title, const char *line, Web4Buzz buzz);  // ANCS (UTF-8)
+int web4OnSync(uint16_t seq, const uint8_t *data, size_t len);  // PIPE.md SYNC piece: -1 no answer yet, else the ACK byte
 void web4DemoSet(bool on);  // serial "demo on" / "demo off"
 
 // The made-up rows (web4_fake.cpp), used by the backend only while demo is on.

@@ -22,7 +22,8 @@ if command -v g++ >/dev/null; then CXX=g++; else
     "$W/venv/bin/python" -c "import ziglang" 2>/dev/null || pipi ziglang
     CXX="$W/venv/bin/python -m ziglang c++"
 fi
-$CXX -std=c++17 -I src test/logic_test.cpp -o "$W/logic_test" && "$W/logic_test"
+# ArduinoJson (header only) as PlatformIO fetched it, for the SYNC checks.
+$CXX -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/logic_test.cpp -o "$W/logic_test" && "$W/logic_test"
 
 IMG=.pio/build/twatchs3_sx1262/firmware.factory.bin  # merged 0x0 image, written by the platform
 "$W/venv/bin/python" - "$IMG" <<'EOF'

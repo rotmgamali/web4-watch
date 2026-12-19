@@ -7,7 +7,8 @@
 #include <string.h>
 
 enum PipeType : uint8_t { PIPE_OPEN = 1, PIPE_DATA = 2, PIPE_CLOSE = 3, PIPE_CREDIT = 4, PIPE_PING = 5, PIPE_PONG = 6,
-                          PIPE_ACT = 7, PIPE_ACK = 8, PIPE_LINE = 9 };  // 7-9: v1c additions, PIPE.md "Additions (v1c)"
+                          PIPE_ACT = 7, PIPE_ACK = 8, PIPE_LINE = 9,   // 7-9: v1c additions, PIPE.md "Additions (v1c)"
+                          PIPE_SYNC = 10 };                            // v1d, PIPE.md "Additions (v1d)"
 static const size_t PIPE_HDR = 4;
 static const uint8_t PIPE_STREAMS = 2;        // streams 0 and 1
 static const uint8_t PIPE_PING_STREAM = 0xFF; // PING and PONG travel here and only here
@@ -30,8 +31,8 @@ inline bool web4PipeParse(const uint8_t *b, size_t n, PipeFrame &f)
     f.seq = (uint16_t)((b[2] << 8) | b[3]);
     f.data = b + PIPE_HDR;
     f.len = n - PIPE_HDR;
-    if (f.type < PIPE_OPEN || f.type > PIPE_LINE) return false;
-    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE travel on the link stream only
+    if (f.type < PIPE_OPEN || f.type > PIPE_SYNC) return false;
+    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC travel on the link stream only
     return link ? f.stream == PIPE_PING_STREAM : f.stream < PIPE_STREAMS;
 }
 
@@ -134,3 +135,54 @@ inline bool web4PipeLine(const PipeFrame &f, uint8_t &buzz, char *from, size_t f
     text[b] = 0;
     return true;
 }
+
+// ---------- v1d addition (PIPE.md "Additions (v1d)") ----------
+// SYNC, phone to watch, on the link stream: payload part(1) json-piece. part counts from 0, bit 7 set on the
+// last piece; every piece of one SYNC has the same seq. The pieces joined are watch_sync's result object,
+// at most 24,000 bytes. The watch answers once per SYNC with an ACK (same seq): 0 taken, 1 not.
+static const size_t PIPE_SYNC_MAX = 24000;
+enum PipeSyncFeed { PIPE_SYNC_MORE = 0, PIPE_SYNC_DONE = 1, PIPE_SYNC_FAILED = -1, PIPE_SYNC_IGNORED = -2 };
+struct PipeSyncAsm {
+    char *buf = nullptr;  // PIPE_SYNC_MAX + 1 bytes, given by the owner (PSRAM on the watch)
+    size_t len = 0;
+    uint16_t seq = 0, failedSeq = 0;
+    uint8_t next = 0;     // the piece index expected next: 0..127 (a part 0 always starts anew, so no wrap)
+    bool active = false, failed = false;
+    // DONE: buf holds len bytes and a 0. FAILED (answer ACK 1, once per seq): too big, a piece missing, or more
+    // than 128 pieces.
+    // IGNORED: the rest of a SYNC that already failed, or a piece with no start. A new seq or a part 0 drops a
+    // half-built one.
+    int feed(uint16_t s, const uint8_t *p, size_t n)
+    {
+        if (!buf || !p || n < 1) return PIPE_SYNC_IGNORED;
+        uint8_t part = p[0] & 0x7F;
+        bool last = p[0] & 0x80;
+        if (part == 0) {
+            active = true;
+            failed = false;
+            seq = s;
+            len = 0;
+            next = 0;
+        } else if (!active || s != seq) {
+            active = false;
+            if (failed && s == failedSeq) return PIPE_SYNC_IGNORED;
+            return fail(s);  // a piece of a SYNC whose start was lost
+        }
+        if (part != next || len + (n - 1) > PIPE_SYNC_MAX) return fail(s);
+        if (!last && part == 0x7F) return fail(s);  // a 129th piece would be part 0 again
+        memcpy(buf + len, p + 1, n - 1);
+        len += n - 1;
+        next++;
+        if (!last) return PIPE_SYNC_MORE;
+        buf[len] = 0;
+        active = false;
+        return PIPE_SYNC_DONE;
+    }
+    int fail(uint16_t s)
+    {
+        active = false;
+        failed = true;
+        failedSeq = s;
+        return PIPE_SYNC_FAILED;
+    }
+};
