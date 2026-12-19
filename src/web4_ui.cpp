@@ -35,7 +35,7 @@ static bool heldFail = false;  // a send failed while an undo bar was up: said w
 // home
 static lv_obj_t *homeDot, *homeConn, *homeBatt, *homeTime, *homeDate, *homeStrip, *homeStripTxt, *homeLine;
 // lists
-static lv_obj_t *needsTitle, *needsList, *nowList, *promptList;
+static lv_obj_t *needsTitle, *needsList, *nowList, *promptList, *asOfLbl[3];  // "as of" on Needs you, Now, Say it
 // card
 static lv_obj_t *cardScroll;
 static Web4Card openCard;     // a copy: the store may change while he reads
@@ -45,10 +45,10 @@ static lv_obj_t *repliesTitle, *repliesList;
 static lv_obj_t *listenTime, *listenWords, *listenDemo, *bars[13], *saidWords, *saidSend;
 static uint32_t listenStartMs = 0;
 static bool listening = false;
-static char listenContext[24];
+static char listenContext[sizeof(Web4Card::id)];
 static lv_timer_t *listenTimer;
 // notice, locked, no link
-static lv_obj_t *noticeFrom, *noticeText, *lockTime, *lockDots[4], *lockHint, *nolinkText;
+static lv_obj_t *noticeFrom, *noticeText, *noticeScroll, *lockTime, *lockDots[4], *lockHint, *nolinkText;
 static char pin[5];
 // undo bar
 static lv_obj_t *toast, *toastTxt;
@@ -56,7 +56,7 @@ static lv_timer_t *toastTimer;
 static bool toastUndo = false;
 static struct {
     Web4ActKind kind;
-    char id[24];
+    char id[sizeof(Web4Card::id)];
     char text[512];
     Web4Screen after;
 } pending;
@@ -358,15 +358,42 @@ static void goTile(lv_event_t *e) { show((Web4Screen)(intptr_t)lv_event_get_user
 static void goBackOverlay(lv_event_t *) { show(overlayBack, true); }
 
 // ---------- the full card ----------
+// The choice goes back as the door wants it (watch_card_answer): "yes", "no", or the option's number.
+// user data: 1 yes, 2 no, 11..13 option 1..3.
 static void onAnswer(lv_event_t *e)
 {
-    if (openIsNow || web4CardPhoneOnly(openCard)) return;  // no answer from the watch unless the data allows it
-    bool yes = lv_event_get_user_data(e) != NULL;
-    const char *words = yes ? openCard.yes : openCard.no;
-    char what[40];
-    snprintf(what, sizeof(what), "%s", yes ? "Approved" : "Declined");
-    if (strcmp(openCard.yes, "Approve") != 0 || strcmp(openCard.no, "Decline") != 0) snprintf(what, sizeof(what), "\"%s\"", words);
-    sendWithUndo(WEB4_ACT_CARD_ANSWER, openCard.id, words, what, WEB4_SCR_NEEDS);
+    if (openIsNow || web4CardPhoneOnly(openCard) || !openCard.id[0]) return;  // only what the door allows
+    int c = (int)(intptr_t)lv_event_get_user_data(e);
+    const char *words = c == 1 ? openCard.yes : c == 2 ? openCard.no : c >= 11 && c < 11 + openCard.nOptions ? openCard.options[c - 11] : "";
+    if (!words[0]) return;
+    char choice[4], what[48];
+    if (c <= 2) snprintf(choice, sizeof(choice), "%s", c == 1 ? "yes" : "no");
+    else snprintf(choice, sizeof(choice), "%d", c - 10);
+    if (c == 1 && !strcmp(words, "Approve")) snprintf(what, sizeof(what), "Approved");
+    else if (c == 2 && !strcmp(words, "Decline")) snprintf(what, sizeof(what), "Declined");
+    else snprintf(what, sizeof(what), "\"%s\"", words);
+    sendWithUndo(WEB4_ACT_CARD_ANSWER, openCard.id, choice, what, cardBack);
+}
+
+// A full-width button whose words may wrap (the door's button words run to 40 characters, options to 60).
+static lv_obj_t *wideButton(lv_obj_t *parent, const char *text, bool gold, int choice)
+{
+    lv_obj_t *b = button(parent, text, gold, onAnswer, (void *)(intptr_t)choice);
+    lv_obj_set_width(b, 206);
+    lv_obj_set_height(b, LV_SIZE_CONTENT);
+    lv_obj_set_style_min_height(b, 44, 0);
+    lv_obj_set_style_pad_ver(b, 10, 0);
+    lv_obj_set_flex_flow(b, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(b, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_t *l = lv_obj_get_child(b, 0);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_set_width(l, 186);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    if (!gold) {
+        lv_obj_set_style_border_color(b, C_GOLD, 0);
+        lv_obj_set_style_border_width(b, 1, 0);
+    }
+    return b;
 }
 
 static void onOpenOnPhone(lv_event_t *)
@@ -401,18 +428,32 @@ static void fillCard()
     lv_obj_t *b = wrapLabel(cardScroll, &lv_font_montserrat_14, C_TEXT, openCard.body, 206);
     lv_obj_set_style_text_line_space(b, 3, 0);
     lv_obj_set_style_pad_top(b, 6, 0);
+    if (openCard.more) wrapLabel(cardScroll, &lv_font_montserrat_14, C_SEC, "The rest is on your phone.", 206);
     if (openIsNow) return;
-    if (web4CardPhoneOnly(openCard)) {
-        lv_obj_t *n = wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Too big for a wrist: answer it on your phone.", 206);
+    if (!openCard.id[0]) {  // the door gave no usable handle: nothing can be sent about it
+        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Answer it on your phone.", 206);
+        return;
+    }
+    if (web4CardPhoneOnly(openCard)) {  // the door's "phone": one button and no other
+        lv_obj_t *n = wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Answer it on your phone.", 206);
         lv_obj_set_style_pad_top(n, 6, 0);
         lv_obj_t *p = button(cardScroll, "Open on phone", true, onOpenOnPhone, NULL);
         lv_obj_set_width(p, 206);
         return;
     }
-    lv_obj_t *row = buttonRow(cardScroll);
-    lv_obj_set_width(row, 206);
-    lv_obj_set_flex_grow(button(row, openCard.no, false, onAnswer, NULL), 1);
-    lv_obj_set_flex_grow(button(row, openCard.yes, true, onAnswer, (void *)1), 1);
+    if (openCard.nOptions) {
+        for (int i = 0; i < openCard.nOptions; i++) wideButton(cardScroll, openCard.options[i], false, 11 + i);
+    } else if (openCard.yes[0] && strlen(openCard.yes) <= 9 && strlen(openCard.no) <= 9) {  // short words: side by side
+        lv_obj_t *row = buttonRow(cardScroll);
+        lv_obj_set_width(row, 206);
+        if (openCard.no[0]) lv_obj_set_flex_grow(button(row, openCard.no, false, onAnswer, (void *)2), 1);
+        lv_obj_set_flex_grow(button(row, openCard.yes, true, onAnswer, (void *)1), 1);
+    } else if (openCard.yes[0]) {
+        wideButton(cardScroll, openCard.yes, true, 1);
+        if (openCard.no[0]) wideButton(cardScroll, openCard.no, false, 2);
+    } else {
+        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Press the button twice to answer in words.", 206);
+    }
     if (openCard.replies[0][0]) {
         lv_obj_t *r = button(cardScroll, "Reply", false, onReplies, NULL);
         lv_obj_set_width(r, 206);
@@ -486,7 +527,7 @@ static void showHeard()
     size_t n = strlen(h);
     char tail[120];
     if (n > 100) snprintf(tail, sizeof(tail), "...%s", h + n - 97);  // the newest words; the rest is on "You said"
-    else snprintf(tail, sizeof(tail), "%s", n ? h : "Speak now");
+    else snprintf(tail, sizeof(tail), "%s", n ? h : web4Store.demo ? "Speak now" : "No sound is recorded yet.");  // v1c read, should 5
     setText(listenWords, tail);
     lv_obj_set_style_text_color(listenWords, n ? C_TEXT : C_MUT, 0);
     setText(saidWords, n ? h : "Nothing was heard.");
@@ -587,6 +628,7 @@ static void fillNotice()
         if (*p >= 'a' && *p <= 'z') *p -= 32;
     setText(noticeFrom, from);
     setText(noticeText, web4Store.line.text);
+    lv_obj_scroll_to_y(noticeScroll, 0, LV_ANIM_OFF);
 }
 
 // ---------- building the screens ----------
@@ -716,9 +758,13 @@ static void buildOverlays(lv_obj_t *scr)
     // a notification
     o = buildOverlay(scr, WEB4_SCR_NOTICE, WEB4_ART_CARD);
     noticeFrom = smallTitle(o, "");
-    noticeText = wrapLabel(o, &lv_font_montserrat_18, C_TEXT, "", 208);
+    noticeScroll = plain(o);  // the CEO's line runs to 400 characters: it scrolls above OK
+    lv_obj_add_flag(noticeScroll, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(noticeScroll, LV_DIR_VER);
+    lv_obj_set_pos(noticeScroll, 16, 40);
+    lv_obj_set_size(noticeScroll, 212, 138);
+    noticeText = wrapLabel(noticeScroll, &lv_font_montserrat_18, C_TEXT, "", 206);
     lv_obj_set_style_text_line_space(noticeText, 3, 0);
-    lv_obj_set_pos(noticeText, 16, 44);
     lv_obj_t *ok = button(o, "OK", false, goBackOverlay, NULL);
     lv_obj_set_size(ok, 208, 44);
     lv_obj_set_pos(ok, 16, 184);
@@ -807,6 +853,10 @@ void web4UiBegin()
     lv_obj_add_event_cb(tv, onTileChanged, LV_EVENT_VALUE_CHANGED, NULL);
     buildHome(lv_obj_get_child(tiles[0], 0));
     needsTitle = smallTitle(lv_obj_get_child(tiles[1], 0), "NEEDS YOU");
+    for (int i = 0; i < 3; i++) {  // what was last known, never shown as if fresh
+        asOfLbl[i] = label(lv_obj_get_child(tiles[1 + i], 0), &lv_font_montserrat_12, C_SEC, "");
+        lv_obj_align(asOfLbl[i], LV_ALIGN_TOP_RIGHT, -16, 12);
+    }
     needsList = list(lv_obj_get_child(tiles[1], 0), 34, 190);
     smallTitle(lv_obj_get_child(tiles[2], 0), "NOW");
     nowList = list(lv_obj_get_child(tiles[2], 0), 34, 190);
@@ -866,9 +916,11 @@ static void rebuild()
     char t[96];
 
     // home
-    lv_color_t dc = s.conn == WEB4_LINKED ? C_GREEN : s.conn == WEB4_NO_APP ? C_GOLDL : C_RED;
+    // linked but no SYNC for a long while: the app is not forwarding, so say so (the link alone is not news)
+    Web4Conn hc = s.conn == WEB4_LINKED && s.overdue ? WEB4_NO_APP : s.conn;
+    lv_color_t dc = hc == WEB4_LINKED ? C_GREEN : hc == WEB4_NO_APP ? C_GOLDL : C_RED;
     lv_obj_set_style_text_color(homeDot, dc, 0);
-    snprintf(t, sizeof(t), "%s%s", s.conn == WEB4_LINKED ? "Linked" : s.conn == WEB4_NO_APP ? "Open the phone app" : "No connection",
+    snprintf(t, sizeof(t), "%s%s", hc == WEB4_LINKED ? "Linked" : hc == WEB4_NO_APP ? "Open the phone app" : "No connection",
              s.demo ? "  demo" : "");
     setText(homeConn, t);
     if (s.battery >= 0) snprintf(t, sizeof(t), "%s%d%%", s.charging ? LV_SYMBOL_CHARGE " " : "", s.battery);
@@ -876,8 +928,8 @@ static void rebuild()
     setText(homeBatt, t);
     setText(homeTime, s.clock[0] ? s.clock : "--:--");
     setText(homeDate, s.date);
-    bool need = s.nCards > 0;
-    if (need) snprintf(t, sizeof(t), "%u need%s you", (unsigned)s.nCards, s.nCards == 1 ? "s" : "");
+    bool need = s.waiting > 0;  // the door's count: the same number her Home and Inbox show
+    if (need) snprintf(t, sizeof(t), "%u need%s you", (unsigned)s.waiting, s.waiting == 1 ? "s" : "");
     else snprintf(t, sizeof(t), "Nothing needs you");
     setText(homeStripTxt, t);
     lv_obj_set_style_bg_color(homeStrip, need ? lv_color_hex(0x3A3326) : C_SURF, 0);
@@ -889,8 +941,15 @@ static void rebuild()
         if (s.now[i].tone == WEB4_TONE_WORK) work++;
         else wait++;
     }
-    snprintf(t, sizeof(t), "%d working%s%d waiting", work, SEP, wait);
+    if (s.stale) snprintf(t, sizeof(t), "as of %s", s.asOf);
+    else snprintf(t, sizeof(t), "%d working%s%d waiting", work, SEP, wait);
     setText(homeLine, t);
+    snprintf(t, sizeof(t), "as of %s", s.asOf);
+    for (int i = 0; i < 3; i++) {
+        setText(asOfLbl[i], t);
+        if (s.stale) lv_obj_remove_flag(asOfLbl[i], LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(asOfLbl[i], LV_OBJ_FLAG_HIDDEN);
+    }
 
     setText(watchText, s.sys);
 
@@ -899,6 +958,7 @@ static void rebuild()
     auto mix = [&h](const void *p, size_t n) {
         for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
     };
+    mix(&s.waiting, sizeof(s.waiting));
     mix(&s.nCards, 1);
     mix(s.cards, sizeof(Web4Card) * s.nCards);
     mix(&s.nNow, 1);
@@ -923,7 +983,12 @@ static void rebuild()
             label(ch, &lv_font_montserrat_12, phone ? C_VIOLET : C_GOLDL, phone ? "Open on phone" : "Tap to read");
             lv_obj_add_event_cb(ch, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         }
-        if (!s.nCards) label(needsList, &lv_font_montserrat_16, C_SEC, "Nothing needs you.");
+        if (s.waiting > s.nCards) {  // questions and items with no card are answered on the phone
+            snprintf(t, sizeof(t), s.nCards ? "+%u more on your phone" : "%u wait on your phone.", (unsigned)(s.waiting - s.nCards));
+            label(needsList, &lv_font_montserrat_14, C_SEC, t);
+        } else if (!s.nCards) {
+            label(needsList, &lv_font_montserrat_16, C_SEC, "Nothing needs you.");
+        }
 
         // now
         lv_obj_clean(nowList);
@@ -955,7 +1020,7 @@ static void rebuild()
 
         // prompts
         lv_obj_clean(promptList);
-        for (int i = 0; i < s.nPrompts; i++) promptChip(promptList, s.prompts[i].text, s.prompts[i].hint, onPrompt, i);
+        for (int i = 0; i < s.nPrompts; i++) promptChip(promptList, s.prompts[i].label, s.prompts[i].hint, onPrompt, i);
         if (!s.nPrompts) label(promptList, &lv_font_montserrat_16, C_SEC, "No prompts yet.");
         orSpeak(promptList);
     }
@@ -979,7 +1044,9 @@ void web4UiLoop()
         if (toastUndo) {
             if (!r.ok) heldFail = true;  // said when the undo bar closes, never hidden
         } else if (!r.ok) {
-            toastInfo("Not sent");
+            static const char *const WHY[] = {"Not sent", "Not sent: Web4OS said no", "Not sent: Web4OS not reached",
+                                              "Not sent: the phone app did not answer", "Not sent: no link to the phone"};
+            toastInfo(WHY[r.why <= WEB4_WHY_NO_LINK ? r.why : 0]);
         } else if (r.kind == WEB4_ACT_CARD_PHONE) {
             lv_timer_pause(toastTimer);
             lv_obj_add_flag(toast, LV_OBJ_FLAG_HIDDEN);
@@ -1049,11 +1116,18 @@ void web4UiShow(Web4Screen s, int item)
             int i = item - 100;
             if (i < 0 || i >= web4Store.nNow) return;
             const Web4Now &n = web4Store.now[i];
-            memset(&openCard, 0, sizeof(openCard));
-            web4Copy(openCard.id, n.id);
-            web4Copy(openCard.title, n.title);
-            web4Copy(openCard.who, n.state);
-            web4Copy(openCard.body, n.body);
+            int k = -1;  // a row with a card opens that card
+            for (int j = 0; n.card[0] && j < web4Store.nCards && k < 0; j++)
+                if (!strcmp(web4Store.cards[j].id, n.card)) k = j;
+            if (k >= 0) {
+                openIsNow = false;
+                openCard = web4Store.cards[k];
+            } else {
+                memset(&openCard, 0, sizeof(openCard));
+                web4Copy(openCard.title, n.title);
+                web4Copy(openCard.who, n.state);
+                web4Copy(openCard.body, n.body);
+            }
             cardBack = WEB4_SCR_NOW;
         } else {
             if (item < 0 || item >= web4Store.nCards) return;
@@ -1090,5 +1164,5 @@ void web4UiScrollCard(int y) { lv_obj_scroll_by_bounded(cardScroll, 0, -y, LV_AN
 
 void web4UiDemoUndo()
 {
-    sendWithUndo(WEB4_ACT_CARD_ANSWER, openCard.id, openCard.yes, "Approved", WEB4_SCR_NEEDS);
+    sendWithUndo(WEB4_ACT_CARD_ANSWER, openCard.id, "yes", "Approved", WEB4_SCR_NEEDS);
 }

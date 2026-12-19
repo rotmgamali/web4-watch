@@ -36,9 +36,7 @@ static void addCard(const char *id, const char *who, const char *when, const cha
 static void addNow(const char *title, const char *state, Web4Tone tone, const char *body)
 {
     if (web4Store.nNow >= WEB4_MAX_NOW) return;
-    Web4Now &n = web4Store.now[web4Store.nNow];
-    snprintf(n.id, sizeof(n.id), "n%u", (unsigned)web4Store.nNow);
-    web4Store.nNow++;
+    Web4Now &n = web4Store.now[web4Store.nNow++];
     web4Copy(n.title, title);
     web4Copy(n.state, state);
     n.tone = tone;
@@ -49,6 +47,7 @@ static void addPrompt(const char *text, const char *hint)
 {
     if (web4Store.nPrompts >= WEB4_MAX_PROMPTS) return;
     Web4Prompt &p = web4Store.prompts[web4Store.nPrompts++];
+    web4Copy(p.label, text);
     web4Copy(p.text, text);
     web4Copy(p.hint, hint);
 }
@@ -94,6 +93,7 @@ void web4DemoBegin()
     addPrompt("Send me today's summary", "ready at 5 pm");
     addPrompt("Pause all new work", "stops new jobs, not running ones");
     setLine("Your OS agent", "The March invoices are checked. Your yes sends them to drafts.", WEB4_BUZZ_NONE);
+    web4Store.waiting = web4Store.nCards;
     web4Touch();
 }
 
@@ -103,6 +103,7 @@ static void removeCard(const char *id)
         if (strcmp(web4Store.cards[i].id, id) != 0) continue;
         for (int j = i; j + 1 < web4Store.nCards; j++) web4Store.cards[j] = web4Store.cards[j + 1];
         web4Store.nCards--;
+        if (web4Store.waiting) web4Store.waiting--;
         return;
     }
 }

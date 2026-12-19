@@ -1,6 +1,6 @@
-// Web4 watch firmware v1c for the LILYGO T-Watch S3: v1b's screens (web4_ui.cpp) on v1a's link.
-// The screens read web4Store, filled by web4_backend.cpp from the Bluetooth pipe (PIPE.md) and the iPhone's
-// notifications (ANCS); this file keeps v1a's device side: pairing, updates with rollback, Wi-Fi setup,
+// Web4 watch firmware v1d for the LILYGO T-Watch S3: v1b's screens (web4_ui.cpp) on v1a's link, filled by
+// the watch door's answer (SYNC, v1d). The screens read web4Store, filled by web4_backend.cpp from the Bluetooth
+// pipe (PIPE.md) and the iPhone's notifications (ANCS); this file keeps v1a's device side: pairing, updates with rollback, Wi-Fi setup,
 // the battery log, the self-test and the serial lines. No microphone is opened: v1c streams no sound.
 #include <LilyGoLib.h>
 #include <LV_Helper.h>
@@ -65,7 +65,32 @@ static WebServer server(80);
 
 void web4HwLog(const char *line) { Serial.println(line); }
 
-static float battMv() { return instance.getBattVoltage(); }  // SensorLib gives mV
+// The buzz memory of SYNC (the card handles seen, the last line number) lives in NVS namespace web4sync, key
+// seen, so a restart does not buzz again. Hashes and a number only: no card text is stored.
+bool web4HwLoadSeen(void *buf, size_t len)
+{
+    Preferences p;
+    if (!p.begin("web4sync", true)) return false;
+    bool ok = p.getBytesLength("seen") == len && p.getBytes("seen", buf, len) == len;
+    p.end();
+    return ok;
+}
+
+void web4HwSaveSeen(const void *buf, size_t len)
+{
+    Preferences p;
+    if (!p.begin("web4sync", false)) return;
+    p.putBytes("seen", buf, len);
+    p.end();
+}
+
+// The power chip answered at start; if not (pmu_absent), every power-chip call is skipped and the watch is taken to
+// be on USB: no battery saver, no sleep, no soft power-off (v1c read, should 8).
+static bool pmuOk = false;
+static float battMv() { return pmuOk ? instance.getBattVoltage() : 0; }  // SensorLib gives mV
+static int battPct() { return pmuOk ? (int)instance.getBatteryPercent() : -1; }
+static bool usbIn() { return !pmuOk || instance.isUsbIn(); }
+static bool chargingNow() { return pmuOk && instance.isCharging(); }
 // The power chip reads 0 V with the battery switched off or absent: say so rather than "0%".
 static bool hasBattery() { return battMv() > 2500; }
 static const char *yn(bool b) { return b ? "yes" : "no"; }
@@ -405,10 +430,10 @@ static void runSelfTest()
     uint32_t probe = instance.getDeviceProbe();
     bool pmu = probe & HW_PMU_ONLINE;
     Serial.printf("SELFTEST pmu %s vbat_mv=%.0f pct=%.0f charging=%s usb=%s battery=%s batt_connect=%s\n", pmu ? "ok" : "fail",
-                  battMv(), instance.getBatteryPercent(), yn(instance.isCharging()), yn(instance.isUsbIn()),
+                  battMv(), (float)battPct(), yn(chargingNow()), yn(usbIn()),
                   hasBattery() ? "present" : "none (switch off or absent)", pmu ? yn(instance.pmic.isBatteryConnect()) : "?");
 
-    uint16_t ma = instance.getChargeCurrent();
+    uint16_t ma = pmuOk ? instance.getChargeCurrent() : 0;
     Serial.printf("SELFTEST charge_limit %s set_ma=%u read_ma=%u\n", (ma > 0 && ma <= CHARGE_LIMIT_MA) ? "ok" : "fail", CHARGE_LIMIT_MA, ma);
 
     // The display's read line is not wired, so the panel cannot be read back: ok means it was set up.
@@ -445,8 +470,10 @@ static void runSelfTest()
     Serial.printf("SELFTEST art %s bad_px=%d of 16\n", bad == 0 ? "ok" : "fail", bad);
     bleSelfTest();
     otaSelfTest();
-    Serial.printf("SELFTEST heap ok internal_free=%u internal_min=%u psram_free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
+    // largest_internal: the biggest single block left inside the chip (DMA and the radio need whole blocks)
+    Serial.printf("SELFTEST heap ok internal_free=%u internal_min=%u largest_internal=%u psram_free=%u\n",
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
     Serial.printf("SELFTEST done fw=%s seq=%u build=%s\n", WEB4_FW_VERSION, (unsigned)WEB4_FW_SEQ, WEB4_GIT_SHA);
 
     selftestSummary = String("Self-test: PMU ") + (pmu ? "ok" : "FAIL") + ", touch " + (instance.hasTouch() ? "ok" : "FAIL") +
@@ -459,28 +486,21 @@ void web4HwSelfTest() { runSelfTest(); }
 // ---------- the device half of the store ----------
 static void deviceToStore()
 {
-    static int lastMinute = -2, lastPct = -2;
+    static int lastPct = -2;
     static bool lastCharging = false;
-    time_t now = time(nullptr);
-    struct tm tm;
-    gmtime_r(&now, &tm);  // UTC, said on the date: the pipe does not carry his zone yet
-    int minute = tm.tm_year + 1900 >= 2025 ? tm.tm_hour * 60 + tm.tm_min : -1;
-    int pct = hasBattery() ? (int)instance.getBatteryPercent() : -1;
-    bool charging = instance.isCharging();
-    if (minute == lastMinute && pct == lastPct && charging == lastCharging) return;
-    lastMinute = minute;
+    static char lastClock[sizeof(web4Store.clock)], lastDate[sizeof(web4Store.date)];
+    // the account's zone from the last SYNC (web4_logic.h knows a few; any other is UTC and says so)
+    char clock[sizeof(web4Store.clock)], date[sizeof(web4Store.date)];
+    web4ClockText((int64_t)time(nullptr), web4Store.zone, clock, sizeof(clock), date, sizeof(date));
+    int pct = hasBattery() ? battPct() : -1;
+    bool charging = chargingNow();
+    if (!strcmp(clock, lastClock) && !strcmp(date, lastDate) && pct == lastPct && charging == lastCharging) return;
+    web4Copy(lastClock, clock);
+    web4Copy(lastDate, date);
     lastPct = pct;
     lastCharging = charging;
-    if (minute < 0) {
-        web4Copy(web4Store.clock, "--:--");
-        web4Copy(web4Store.date, "Clock not set");
-    } else {
-        static const char *DAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-        static const char *MONTHS[] = {"January", "February", "March", "April", "May", "June", "July",
-                                       "August", "September", "October", "November", "December"};
-        snprintf(web4Store.clock, sizeof(web4Store.clock), "%d:%02d", tm.tm_hour, tm.tm_min);
-        snprintf(web4Store.date, sizeof(web4Store.date), "%s %d %s UTC", DAYS[tm.tm_wday], tm.tm_mday, MONTHS[tm.tm_mon]);
-    }
+    web4Copy(web4Store.clock, clock);
+    web4Copy(web4Store.date, date);
     web4Store.battery = pct >= 0 && pct <= 100 ? pct : -1;
     web4Store.charging = charging;
     web4Touch();
@@ -489,11 +509,11 @@ static void deviceToStore()
 // The Watch screen's text: what v1a showed on its Home, Phone, Wi-Fi and Power pages.
 static void sysToStore()
 {
-    float pct = instance.getBatteryPercent();
+    float pct = battPct();
     String s = String("Version " WEB4_FW_VERSION " (") + WEB4_FW_SEQ + "), build " WEB4_GIT_SHA "\n" +
                (hasBattery() ? String("Battery ") + String((int)pct) + "%, " + String(battMv() / 1000.0f, 2) + " V"
                              : String("No battery (switch inside off?)")) +
-               (instance.isCharging() ? ", charging" : "") + "\n\nPhone: " + bleText() + "\n\nWi-Fi: " + wifiText() + "\n\n" +
+               (chargingNow() ? ", charging" : "") + "\n\nPhone: " + bleText() + "\n\nWi-Fi: " + wifiText() + "\n\n" +
                otaText() + "\n" + selftestSummary;
     char buf[sizeof(web4Store.sys)];
     web4Ascii(buf, sizeof(buf), s.c_str());
@@ -520,8 +540,8 @@ static void powerSample()
         powerMagic = POWER_MAGIC;
         powerCount = 0;
     }
-    PowerSample p = {millis() / 1000, (uint16_t)battMv(), (uint8_t)instance.getBatteryPercent(),
-                     (uint8_t)((instance.isUsbIn() ? 1 : 0) | (bleLinkHeld() ? 2 : 0) | (screenOff ? 4 : 0))};
+    PowerSample p = {millis() / 1000, (uint16_t)battMv(), (uint8_t)battPct(),
+                     (uint8_t)((usbIn() ? 1 : 0) | (bleLinkHeld() ? 2 : 0) | (screenOff ? 4 : 0))};
     powerLog[powerCount % POWER_N] = p;
     powerCount++;
     Serial.printf("POWER t=%u mv=%u pct=%u usb=%s link=%s screen=%s cpu=%u\n", (unsigned)p.s, p.mv, p.pct, yn(p.flags & 1),
@@ -671,7 +691,7 @@ static void sleepCheck()
     }
     // Light sleep stops the radio: the pen's ruling is that the link and the buzz come before battery life, so
     // never while a phone is linked, or bonded and gone less than 10 minutes. On USB never (rescue, serial).
-    if (!screenOff || idle < SLEEP_IDLE_MS || instance.isUsbIn() || wifiState == W_PORTAL || blePairPending()) return;
+    if (!screenOff || idle < SLEEP_IDLE_MS || usbIn() || wifiState == W_PORTAL || blePairPending()) return;
     int bonds = bleBonds();
     if (bleLinkHeld() || (bonds > 0 && millis() - linkSeenMs < LINK_GONE_MS)) return;
     Serial.printf("EVENT sleep reason=%s\n", bonds ? "link_gone_10min" : "no_phone_bonded");
@@ -703,7 +723,10 @@ static bool pmuReachable()
             digitalWrite(SCL, HIGH);
             delayMicroseconds(10);
         }
-        pinMode(SDA, OUTPUT_OPEN_DRAIN);  // a STOP: SDA rises while SCL is high
+        // a true STOP (v1c read, should 7): SCL low first, then SDA low, then SCL high, then SDA rises
+        digitalWrite(SCL, LOW);
+        delayMicroseconds(10);
+        pinMode(SDA, OUTPUT_OPEN_DRAIN);
         digitalWrite(SDA, LOW);
         delayMicroseconds(10);
         digitalWrite(SCL, HIGH);
@@ -731,7 +754,7 @@ void setup()
     opts.initFatfs = false;  // no USB drive: Wi-Fi settings live in NVS
     opts.initGps = false;    // not fitted on the plain T-Watch S3
     opts.initAudio = false;  // v1b read, must 4: no microphone driver unless the pipe streams sound (it does not)
-    bool pmuOk = pmuReachable();
+    pmuOk = pmuReachable();
     opts.initPmu = pmuOk;
     instance.begin(opts);    // before the serial wait, so the charge limit lands at once
     if (pmuOk) instance.setChargeCurrent(CHARGE_LIMIT_MA);
@@ -820,7 +843,7 @@ void loop()
         lastSecond = millis();
         deviceToStore();
         if (!screenOff) sysToStore();
-        bool usb = instance.isUsbIn();
+        bool usb = usbIn();
         saveBattery(screenOff && !usb && wifiState != W_PORTAL);  // also catches USB pulled out
         otaLoop(wifiState == W_JOINED, usb);
     }
