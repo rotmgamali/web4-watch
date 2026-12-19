@@ -176,15 +176,15 @@ struct TalkRules {
         phone = t;
         bool behind = t.state == TALK_PHONE_LIVE && t.heard > t.sent;
         if (!behind) behindMs = 0;
-        else if (!behindMs) behindMs = now | 1;
+        else if (!behindMs) behindMs = now ? now : 1;  // 0 means "not running"; never a time ahead of now
         bool unread = t.taken > 0 && t.sent > t.taken;  // taken 0: the fallback road, nobody confirms reading
         if (!unread) unreadMs = 0;
-        else if (!unreadMs) unreadMs = now | 1;
+        else if (!unreadMs) unreadMs = now ? now : 1;  // 0 means "not running"; never a time ahead of now
     }
     void onAccepted(uint32_t now) { acceptMs = now; }
     void onDropped(uint32_t totalDropped, uint32_t now)
     {
-        if (totalDropped != lastDropped) gapMs = now | 1;
+        if (totalDropped != lastDropped) gapMs = now ? now : 1;  // 0 means "not running"; never a time ahead of now
         lastDropped = totalDropped;
     }
     // The first rule that ends the talk, or TALK_GO. batteryPct < 0: no battery reading (on USB).

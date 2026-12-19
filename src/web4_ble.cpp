@@ -196,7 +196,7 @@ static void setBusy(bool b)
     busy = b;
     if (b) server->updateConnParams(conn, BUSY_MIN, BUSY_MAX, BUSY_LAT, busyTo);
     else server->updateConnParams(conn, IDLE_MIN, IDLE_MAX, IDLE_LAT, IDLE_TO);
-    busyAskedAt = millis() | 1;  // bleLoop prints what the phone granted 3 s later
+    busyAskedAt = millis() ? millis() : 1;  // bleLoop prints what the phone granted 3 s later
 }
 
 bool bleLinkHeld() { return conn != BLE_HS_CONN_HANDLE_NONE && encrypted; }
@@ -639,7 +639,7 @@ void bleLoop()
             if (busy && ci.getConnInterval() > BUSY_MAX && busyTo != BUSY_TO_6S) {  // refused: ask once more with 6 s
                 busyTo = BUSY_TO_6S;
                 server->updateConnParams(h, BUSY_MIN, BUSY_MAX, BUSY_LAT, busyTo);
-                busyAskedAt = millis() | 1;
+                busyAskedAt = millis() ? millis() : 1;
             }
         }
     }

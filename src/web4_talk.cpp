@@ -222,7 +222,7 @@ static void stopTalk(TalkStop why)
         web4HwBuzz(WEB4_BUZZ_YOU);  // two short: he stopped it
     } else {
         setBar(WEB4_TALK_STOPPED, line);
-        stoppedAt = millis() | 1;
+        stoppedAt = millis() ? millis() : 1;  // never a time ahead of now (0 = none)
         web4HwBuzz(WEB4_BUZZ_DOWN);  // one long: it stopped by itself
     }
 }
@@ -233,7 +233,7 @@ static void refuse(TalkStop why)
     web4TalkStopLine(why, rules, bleLinkHeld(), "", line, sizeof(line));
     Serial.printf("TALK refused why=%u\n", (unsigned)why);
     setBar(WEB4_TALK_STOPPED, line);
-    stoppedAt = millis() | 1;
+    stoppedAt = millis() ? millis() : 1;  // never a time ahead of now (0 = none)
     web4HwBuzz(WEB4_BUZZ_DOWN);
 }
 
@@ -372,7 +372,7 @@ void web4TalkTest()
         Serial.println("TALK test fail");
         return;
     }
-    testStart = millis() | 1;
+    testStart = millis() ? millis() : 1;
     Serial.println("TALK test start seconds=10");
 }
 
