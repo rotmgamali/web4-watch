@@ -486,7 +486,11 @@ static void ancsLoop()
         ancsCount--;
         uint8_t req[12];
         ancsReply.reset();
-        ancsBusy = ancsCp->writeValue(req, web4AncsRequest(req, ancsUid, TITLE_MAX, MSG_MAX), true);
+        // Sent without waiting: NimBLE's writeValue(..., true) holds the loop until the phone answers, with no time
+        // limit of its own (taskWait FOREVER; only the 30 s ATT timeout, which also drops the link). The answer is
+        // the Data Source reply below, or ANCS_REPLY_MS.
+        ancsBusy = ble_gattc_write_flat(conn, ancsCp->getHandle(), req, web4AncsRequest(req, ancsUid, TITLE_MAX, MSG_MAX), nullptr,
+                                        nullptr) == 0;
         ancsAt = millis();
         if (!ancsBusy) Serial.printf("ANCS request_fail uid=%u\n", (unsigned)ancsUid);
     }

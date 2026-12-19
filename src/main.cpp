@@ -13,6 +13,7 @@
 #include <HTTPClient.h>
 #include <esp_sntp.h>
 #include <esp_mac.h>
+#include <esp_task_wdt.h>
 #include <time.h>
 #include "web4_logic.h"
 #include "web4_roots.h"
@@ -63,6 +64,66 @@ static void *strip[2];          // LVGL's draw strips (STRIP_ROWS); both null: t
 static bool strips = false;
 static bool sysPairing = false;
 static String selftestSummary = "Self-test not run yet";
+
+// ---------- the freeze record (BRIEF-WATCH-FREEZE) ----------
+// The step of the loop now running and this boot's worst stall, in memory that survives a restart (not a power-off).
+// A loop stuck LOOP_WDT_MS restarts the watch (the task watchdog, panic); the next boot's BOOT line names the step.
+enum LoopStep : uint8_t { ST_DEVICE, ST_SERIAL, ST_BUTTON, ST_DARK_TOUCH, ST_BLE, ST_WIFI, ST_SECOND, ST_POWER, ST_BACKEND,
+                          ST_TALK, ST_UI, ST_LVGL, ST_SLEEP, ST_PERF, ST_N };
+static const char *const STEP_NAMES[ST_N] = {"device", "serial", "button", "dark_touch", "ble", "wifi", "second", "power",
+                                             "backend", "talk", "ui", "lvgl", "sleep", "perf"};
+static const uint32_t LOOP_WDT_MS = 30000, STALL_MS = 300, STEP_MAGIC = 0x57345354;  // "W4ST"
+RTC_NOINIT_ATTR static uint32_t stepMagic, stepBoots, stallMaxMs;
+RTC_NOINIT_ATTR static uint8_t stepNow, stallStep;
+static uint32_t stepAt;
+bool web4LoopWdtOn = false;  // web4_ota.cpp turns it off for a download
+static const char *stepName(uint8_t s) { return s < ST_N ? STEP_NAMES[s] : "none"; }
+
+// Ends the step running (a line if it held the loop STALL_MS or more) and starts the next.
+static void loopStep(LoopStep next)
+{
+    uint32_t now = millis(), ms = now - stepAt;
+    if (ms >= STALL_MS && stepNow < ST_N) {
+        Serial.printf("LOOP stall ms=%u step=%s\n", (unsigned)ms, STEP_NAMES[stepNow]);
+        if (ms > stallMaxMs) {
+            stallMaxMs = ms;
+            stallStep = stepNow;
+        }
+    }
+    stepNow = next;
+    stepAt = now;
+}
+
+// The last boot's record, then a fresh one. reason: esp_reset_reason (1 power-on, 3 software, 4 panic, 5 interrupt
+// watchdog, 6 task watchdog, 7 other watchdog, 9 brownout, 11 USB). boots counts restarts since the last power-on.
+static void bootRecord()
+{
+    bool kept = stepMagic == STEP_MAGIC;
+    stepBoots = kept ? stepBoots + 1 : 0;
+    Serial.printf("BOOT reason=%d boots=%u last_step=%s worst_stall_ms=%u worst_step=%s\n", (int)esp_reset_reason(),
+                  (unsigned)stepBoots, kept ? stepName(stepNow) : "none", kept ? (unsigned)stallMaxMs : 0u,
+                  kept ? stepName(stallStep) : "none");
+    stepMagic = STEP_MAGIC;
+    stepNow = stallStep = ST_N;
+    stallMaxMs = 0;
+}
+
+// The loop task on the task watchdog, LOOP_WDT_MS, panic: a stuck loop restarts rather than hangs for ever (on 19 Dec it
+// hung at least four minutes). Every wait the loop makes is bounded well under it; the update's download turns it off.
+static void loopWatchdog()
+{
+    esp_task_wdt_config_t c = {};
+    c.timeout_ms = LOOP_WDT_MS;
+    c.idle_core_mask = 0;  // the loop only
+    c.trigger_panic = true;
+    esp_err_t e = esp_task_wdt_reconfigure(&c);
+    if (e == ESP_ERR_INVALID_STATE) e = esp_task_wdt_init(&c);  // not started by the framework
+    if (e == ESP_OK) {
+        enableLoopWDT();
+        web4LoopWdtOn = true;
+    }
+    Serial.printf("WEB4 loop_watchdog s=%u on=%s\n", (unsigned)(LOOP_WDT_MS / 1000), web4LoopWdtOn ? "yes" : "no");
+}
 
 // ---------- frame timing (serial "speed on" / "speed off") ----------
 // While on, the display's own refresh events time every frame and one PERF line a second says what a frame cost:
@@ -171,7 +232,8 @@ static void wakeScreen(const char *source)
         lv_indev_enable(touchIn, true);
         lv_indev_wait_release(touchIn);  // the tap that woke the screen presses nothing
     }
-    instance.incrementalBrightness(255);
+    // At once: the maker's fade (incrementalBrightness) holds the loop 1.3 s, 255 steps of 5 ms, and loses the presses in it
+    instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
     Serial.printf("EVENT wake source=%s\n", source);
 }
 
@@ -383,6 +445,7 @@ static void healthCheck()
 {
     WiFiClientSecure client;
     client.setCACert(WEB4_ROOT_CAS);
+    client.setHandshakeTimeout(10);  // seconds; the framework's default is 120, on the loop
     HTTPClient http;
     http.setConnectTimeout(8000);
     http.setTimeout(8000);
@@ -437,9 +500,11 @@ static void wifiLoop()
             instance.rtc.hwClockWrite();  // keep the watch's clock chip right
             rtcWritten = true;
         }
-        if (healthPending && (timeSynced || millis() - joinedMs > 15000)) {
+        if (healthPending && (timeSynced || millis() - joinedMs > 15000) && web4NetQuiet(usbIn(), screenOff, web4TalkLive())) {
             healthPending = false;
+            if (web4LoopWdtOn) disableLoopWDT();  // its name lookup, connect, handshake and read can add up past 30 s
             healthCheck();
+            if (web4LoopWdtOn) enableLoopWDT();
         }
         break;
     case W_PORTAL:
@@ -465,7 +530,8 @@ static void wifiLoop()
         }
         break;
     default:  // W_OFF; never during a talk (the design: Wi-Fi off for the whole talk, the radio and memory to Bluetooth)
-        if (!batterySaving && !web4TalkLive() && savedCount && millis() - lastRetryMs > RETRY_MS) wifiStart();
+        // wifiStart's scan holds the loop 2 to 4 s: on the charger with the screen dark only (BRIEF-WATCH-FREEZE)
+        if (savedCount && millis() - lastRetryMs > RETRY_MS && web4NetQuiet(usbIn(), screenOff, web4TalkLive())) wifiStart();
         break;
     }
 }
@@ -550,6 +616,8 @@ static void runSelfTest()
     Serial.printf("SELFTEST heap ok internal_free=%u internal_min=%u largest_internal=%u psram_free=%u\n",
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
+    Serial.printf("SELFTEST loop worst_stall_ms=%u step=%s watchdog=%s boots=%u\n", (unsigned)stallMaxMs, stepName(stallStep),
+                  yn(web4LoopWdtOn), (unsigned)stepBoots);
     Serial.printf("SELFTEST done fw=%s seq=%u build=%s\n", WEB4_FW_VERSION, (unsigned)WEB4_FW_SEQ, WEB4_GIT_SHA);
 
     selftestSummary = String("Self-test: PMU ") + (pmu ? "ok" : "FAIL") + ", touch " + (instance.hasTouch() ? "ok" : "FAIL") +
@@ -773,7 +841,7 @@ static void sleepCheck()
     if (!screenOff && idle >= SCREEN_IDLE_MS) {
         screenOff = true;
         if (touchIn) lv_indev_enable(touchIn, false);
-        instance.decrementBrightness(0);
+        instance.setBrightness(0);  // at once, as the wake (the fade held the loop 1.3 s)
         Serial.println("EVENT screen_off");
     }
     // Light sleep stops the radio: the pen's ruling is that the link and the buzz come before battery life, so
@@ -782,7 +850,10 @@ static void sleepCheck()
     int bonds = bleBonds();
     if (bleLinkHeld() || (bonds > 0 && millis() - linkSeenMs < LINK_GONE_MS)) return;
     Serial.printf("EVENT sleep reason=%s\n", bonds ? "link_gone_10min" : "no_phone_bonded");
+    if (web4LoopWdtOn) disableLoopWDT();  // asleep for hours by design: not a stall
     instance.lightSleep((WakeupSource_t)(WAKEUP_SRC_TOUCH_PANEL | WAKEUP_SRC_POWER_KEY));
+    if (web4LoopWdtOn) enableLoopWDT();
+    stepAt = millis();
     uint64_t pins = esp_sleep_get_ext1_wakeup_status();
     instance.getPoint(nullptr, nullptr, 0);  // drop the touch that woke us
     bool byButton = pins & (1ULL << PMU_INT);
@@ -799,27 +870,32 @@ static void sleepCheck()
 // fails to find the power chip and aborts (seen on his watch, LilyGoWatchS3.cpp:215, 19 Dec). Clock the bus
 // free and look for the power chip ourselves first; if it still does not answer, start without it rather
 // than abort (an abort on a new image's first boot is a rollback).
+static void i2cFree(int sda, int scl)
+{
+    pinMode(sda, INPUT_PULLUP);
+    pinMode(scl, OUTPUT_OPEN_DRAIN);
+    for (int i = 0; i < 16 && digitalRead(sda) == LOW; i++) {  // up to 16 clocks until the slave lets go
+        digitalWrite(scl, LOW);
+        delayMicroseconds(10);
+        digitalWrite(scl, HIGH);
+        delayMicroseconds(10);
+    }
+    // a true STOP (v1c read, should 7): SCL low first, then SDA low, then SCL high, then SDA rises
+    digitalWrite(scl, LOW);
+    delayMicroseconds(10);
+    pinMode(sda, OUTPUT_OPEN_DRAIN);
+    digitalWrite(sda, LOW);
+    delayMicroseconds(10);
+    digitalWrite(scl, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(sda, HIGH);
+    delayMicroseconds(10);
+}
+
 static bool pmuReachable()
 {
     for (int attempt = 0; attempt < 5; attempt++) {
-        pinMode(SDA, INPUT_PULLUP);
-        pinMode(SCL, OUTPUT_OPEN_DRAIN);
-        for (int i = 0; i < 16 && digitalRead(SDA) == LOW; i++) {  // up to 16 clocks until the slave lets go
-            digitalWrite(SCL, LOW);
-            delayMicroseconds(10);
-            digitalWrite(SCL, HIGH);
-            delayMicroseconds(10);
-        }
-        // a true STOP (v1c read, should 7): SCL low first, then SDA low, then SCL high, then SDA rises
-        digitalWrite(SCL, LOW);
-        delayMicroseconds(10);
-        pinMode(SDA, OUTPUT_OPEN_DRAIN);
-        digitalWrite(SDA, LOW);
-        delayMicroseconds(10);
-        digitalWrite(SCL, HIGH);
-        delayMicroseconds(10);
-        digitalWrite(SDA, HIGH);
-        delayMicroseconds(10);
+        i2cFree(SDA, SCL);
         Wire.begin(SDA, SCL);
         Wire.beginTransmission(0x34);  // AXP2101
         bool ok = Wire.endTransmission() == 0;
@@ -852,6 +928,7 @@ void setup()
 
     Serial.begin(115200);
     web4TalkBoot();  // a crash with the microphone on: its core dump is erased before anything else runs
+    bootRecord();
     otaBegin();  // first: a new image that never gets healthy hands the watch back to the old one
     LilyGoDeviceInitOptions opts = instance.getDefaultInitOptions();
     opts.initFatfs = false;  // no USB drive: Wi-Fi settings live in NVS
@@ -859,6 +936,8 @@ void setup()
     opts.initAudio = false;  // v1b read, must 4: no microphone driver unless the pipe streams sound (it does not)
     pmuOk = pmuReachable();
     opts.initPmu = pmuOk;
+    // The touch chip has its own bus and the same trap: after the 19 Dec freeze's restart it did not answer (touch fail).
+    i2cFree(TP_SDA, TP_SCL);
     instance.begin(opts);    // before the serial wait, so the charge limit lands at once
     if (pmuOk) instance.setChargeCurrent(CHARGE_LIMIT_MA);
     for (uint32_t t0 = millis(); !Serial && millis() - t0 < 1500;) delay(10);
@@ -908,18 +987,23 @@ void setup()
     lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
 
     instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
-    wifiStart();
+    loadCreds();
+    if (usbIn()) wifiStart();  // on the wrist Wi-Fi stays off (web4NetQuiet); a restart there must not scan
     linkSeenMs = millis();
     lv_timer_handler();
     runSelfTest();
     sysToStore();
+    loopWatchdog();
+    stepAt = millis();
 }
 
 void loop()
 {
     static uint32_t lastSecond = 0, lastPower = 0;
     static String line;
+    loopStep(ST_DEVICE);
     instance.loop();
+    loopStep(ST_SERIAL);
     // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds); lines ending in a
     // newline: "ota ...", "demo on", "demo off", "speed on", "speed off", "talk test". Nothing typed is ever echoed back.
     while (Serial.available()) {
@@ -942,10 +1026,14 @@ void loop()
             line += ch;
         }
     }
+    loopStep(ST_BUTTON);
     buttonLoop();
+    loopStep(ST_DARK_TOUCH);
     darkTouchLoop();
+    loopStep(ST_BLE);
     bleLoop();
     if (bleLinkHeld()) linkSeenMs = millis();
+    loopStep(ST_WIFI);
     wifiLoop();
 #ifdef WEB4_OTA_TEST_CRASH
     // Test image only (env ota_test_crash): restarts before it is healthy, so the bootloader must roll back.
@@ -957,26 +1045,35 @@ void loop()
 #else
     if (bleAlive()) otaHealthy();  // the screens were built in setup(); Bluetooth now advertises or holds a link
 #endif
+    loopStep(ST_SECOND);
     if (millis() - lastSecond > 1000) {
         lastSecond = millis();
         deviceToStore();
         if (!screenOff) sysToStore();
         bool usb = usbIn();
         saveBattery(screenOff && !usb && wifiState != W_PORTAL);  // also catches USB pulled out
-        otaLoop(wifiState == W_JOINED, usb);
+        if (!usb && (wifiState == W_JOINING || wifiState == W_JOINED)) wifiOff();  // off the charger: no Wi-Fi (web4NetQuiet)
+        otaLoop(wifiState == W_JOINED && web4NetQuiet(usb, screenOff, web4TalkLive()), usb);
     }
+    loopStep(ST_POWER);
     if (millis() - lastPower > POWER_EVERY_MS) {
         lastPower = millis();
         powerSample();
     }
+    loopStep(ST_BACKEND);
     web4BackendLoop(millis());
+    loopStep(ST_TALK);
     web4TalkLoop();  // sound goes out on every pass, sliding or not
     // A page sliding or settling: only the two pages redraw (the store's news is put on the screens when it stops),
     // and the loop waits 1 ms, not 5, so each 16 ms frame starts on time. At rest the loop is as before.
     bool moving = !screenOff && (lv_anim_count_running() || (touchIn && lv_indev_get_scroll_obj(touchIn)));
+    loopStep(ST_UI);
     if (!moving) web4UiLoop();
+    loopStep(ST_LVGL);
     lv_timer_handler();
+    loopStep(ST_SLEEP);
     sleepCheck();
+    loopStep(ST_PERF);
     perfLoop();
     delay(screenOff ? 20 : moving ? 1 : 5);
 }

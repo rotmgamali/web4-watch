@@ -175,6 +175,11 @@ int main()
     assert(!web4UpdateWanted(2, 1, 0, 0x300001, 0x300000, "https://x/a.bin"));  // too big for the slot
     assert(!web4UpdateWanted(2, 1, 0, 1900000, 0x300000, "http://x/a.bin"));    // not https
     assert(!web4UpdateWanted(2, 1, 0, 0, 0x300000, "https://x/a.bin"));
+    // network work only on the charger, screen dark, no talk (BRIEF-WATCH-FREEZE)
+    assert(web4NetQuiet(true, true, false));
+    assert(!web4NetQuiet(false, true, false));  // on the wrist: never
+    assert(!web4NetQuiet(true, false, false));  // he is looking at the screen
+    assert(!web4NetQuiet(true, true, true));    // a talk is live
     // room before a download: v1c's numbers (69 KB inside after the manifest) refuse with TLS inside, pass with it in PSRAM
     assert(web4OtaNoRoom(69000, 30000, 0, 0, false) != nullptr);
     assert(web4OtaNoRoom(69000, 30000, 7000000, 4000000, true) == nullptr);

@@ -127,6 +127,10 @@ inline bool web4UpdateWanted(uint32_t seq, uint32_t running, uint32_t badSeq, ui
     return seq > running && seq != badSeq && size > 0 && size <= slot && url && strncmp(url, "https://", 8) == 0;
 }
 
+// Network work (a Wi-Fi scan, the Web4 check, the update check) runs on the screen's loop and stops it for seconds:
+// only on the charger, with the screen dark and no talk (BRIEF-WATCH-FREEZE). On the wrist Wi-Fi stays off.
+inline bool web4NetQuiet(bool usb, bool screenOff, bool talkLive) { return usb && screenOff && !talkLive; }
+
 // Never start a download that cannot finish (v1c could not open the image's connection after the manifest's):
 // nullptr when there is room, else why not, in words for the log. One secure connection needs about 48 KB with two whole ~16.7 KB
 // buffers (the framework's mbedTLS has a fixed 16 KB record size and no variable buffers, so they cannot be made

@@ -40,6 +40,8 @@ static const uint32_t HOLD_MAGIC = 0x57344F48;  // "W4OH"
 RTC_NOINIT_ATTR static uint32_t holdMagic, holdSeq;
 RTC_NOINIT_ATTR static char holdWhy[64];
 
+extern bool web4LoopWdtOn;  // main.cpp: the loop task is on the task watchdog
+
 // Keep the image ourselves, so the Arduino core does not mark it good before we know (esp32-hal-misc.c).
 extern "C" bool verifyRollbackLater() { return true; }
 
@@ -116,6 +118,7 @@ void otaHealthy()
 static void attach(WiFiClientSecure &c)
 {
     c.setCACert(ca.length() ? ca.c_str() : WEB4_ROOT_CAS);  // a saved certificate (tonight's Mac) or the public ISRG roots
+    c.setHandshakeTimeout(10);  // seconds; the framework's default is 120, and this runs on the screen's loop
 }
 
 static int get(HTTPClient &http, WiFiClientSecure &c, const String &u)
@@ -359,7 +362,11 @@ void otaLoop(bool wifiJoined, bool onCharger)
         return;
     }
     checkNow = false;
+    // The download runs inside this one pass for minutes: the loop's watchdog (main.cpp) is off for it; the
+    // connection's own timeouts bound it, and a stuck download already restarts under the hold.
+    if (web4LoopWdtOn) disableLoopWDT();
     check();
+    if (web4LoopWdtOn) enableLoopWDT();
 }
 
 void otaCommand(const String &args)
