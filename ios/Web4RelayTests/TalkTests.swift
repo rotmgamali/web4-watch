@@ -502,10 +502,9 @@ final class TalkSenderTests: XCTestCase {
         door.ok(taken: 0)
         s.phrase("still here", view: [:])
         let first = str(door.last, "talk")
-        door.answer(.refused("closed"), #"{"ok":false,"error":{"code":"talk_closed","message":"closed"}}"#)
-        XCTAssertEqual(door.calls.count, 2, "a backoff first")
-        clock += 3
-        s.tick()
+        // the door's word for a talk it closed after 10 quiet minutes
+        door.answer(.refused("That talk was closed. Start a new talk."),
+                    #"{"ok":false,"error":{"code":"out_of_order","message":"That talk was closed. Start a new talk.","expected":0}}"#)
         XCTAssertEqual(str(door.last, "op"), "start")
         XCTAssertNotEqual(str(door.last, "talk"), first)
         door.ok(taken: 0)

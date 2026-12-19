@@ -155,11 +155,13 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
     `expected` (if the door holds less than the phone thought, the phone starts a new `talk` and sends what it still holds);
   - 501, or `not_implemented`, `unknown_command` or `machine_scope`: the door has no `watch_talk` for this watch; the app
     takes the fallback road for the rest of the talk.
-  - `talk_closed` or `unknown_talk` (**assumed codes**, to be squared with `pen/go-1215/STATE-WATCH-DOOR-TALK.md` when it
-    exists): the server closed the talk (its quiet close is **10 minutes**, the pen's ruling) or lost it; the phone starts
-    a new `talk` and resends the phrase, after its backoff. On an `end` it is simply done.
-  - `rate_limited` (or a 429): the phone waits (60 s, or the `Retry-After`) and keeps the phrase.
-  - Any other refusal of a phrase drops that phrase and counts it as not delivered; of a `start`, the fallback road.
+  - `out_of_order` with **`expected: 0`** is the door's word for a talk it closed (10 quiet minutes, the pen's ruling;
+    the 60-minute cap; a newer `start`) or that is not on this account: the phone starts a new `talk` and resends what it
+    still holds. (Squared with the door's wire, `pen/go-1215/STATE-WATCH-DOOR-TALK.md` §1.)
+  - `rate_limited` on a phrase or an `end` (40 phrases a minute, 1,500 an hour), or a 429: the phone waits (60 s, or the
+    `Retry-After`) and resends the same `seq`. On a `start` (30 an hour) it takes the fallback road.
+  - Any other refusal (`invalid_input`, `seq_conflict`) of a phrase drops that phrase and counts it as not delivered; of a
+    `start`, the fallback road.
 - **Fallback road:** one `watch_say {text, nonce[, cardHandle]}` per thought: phrases are joined until 4 s with no new
   phrase or 30 s from the thought's first phrase, inside `watch_say`'s 60 an hour (the phone holds a thought rather than
   pass the 60th).

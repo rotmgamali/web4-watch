@@ -13,9 +13,6 @@ final class TalkSender {
     enum Road: Equatable { case talk, say }
     static let keep: TimeInterval = 600, quiet: TimeInterval = 4, thoughtMax: TimeInterval = 30, sayPerHour = 60
     static let noTalkDoor: Set<String> = ["not_implemented", "unknown_command", "machine_scope"]
-    /// The door closed or does not know this talk (its quiet close is 10 minutes): a new talk carries the phrase.
-    // shortcut: these codes are assumed until pen/go-1215/STATE-WATCH-DOOR-TALK.md exists; square them with it then
-    static let talkGone: Set<String> = ["talk_closed", "unknown_talk"]
     /// The watch's CLOSE reason on a talk stream (PIPE.md) as the door's `why`.
     static let whyFor: [UInt8: String] = [0: "pressed", 4: "silence", 5: "limit", 6: "lost", 7: "battery"]
 
@@ -137,17 +134,15 @@ final class TalkSender {
             delivered()
         case .refused where error.code == "out_of_order":
             // the next number: our last try landed after all; anything else: the door holds less (or more) than we
-            // think, and what we no longer hold cannot be resent, so a new talk carries what we still have
+            // think, and what we no longer hold cannot be resent, so a new talk carries what we still have. `expected`
+            // 0 is the door's word for a talk closed (10 quiet minutes, the 60-minute cap) or not on this account.
             if let e = error.expected, let seq = item.seq, e == seq + 1 { delivered() } else { restart() }
         case .switchedOff:
             fallBack()
         case .refused where TalkSender.noTalkDoor.contains(error.code ?? ""):
             fallBack()
-        case .refused(let m) where error.code == "rate_limited":
-            retryAt = now().addingTimeInterval(60)   // wait and keep the phrase
-            note = m
-        case .refused(let m) where TalkSender.talkGone.contains(error.code ?? "") && item.op != "start":
-            if item.op == "end" { queue.removeFirst() } else { restart(); retry() }   // retry's backoff: no hot loop
+        case .refused(let m) where error.code == "rate_limited" && item.op != "start":
+            retryAt = now().addingTimeInterval(60)   // the door's bound is a minute's: wait and keep the phrase
             note = m
         case .refused(let m):
             note = m
