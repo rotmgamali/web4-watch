@@ -2,6 +2,9 @@
 // and set flags; everything else (replies, discovery, the screen) runs in loop() through bleLoop().
 #include "web4_ble.h"
 #include <NimBLEDevice.h>
+#include <esp_heap_caps.h>
+#include <esp_random.h>
+#include <freertos/idf_additions.h>  // xQueueCreateWithCaps
 #include "web4_ancs.h"
 #include "web4_pipe.h"
 
@@ -40,7 +43,7 @@ static NimBLEServer *server;
 static NimBLECharacteristic *upChr;
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile uint16_t mtu = 23;
-static volatile bool encrypted, upWanted, restartAdv = true, authDone, authOk, authBonded, pairPending;
+static volatile bool encrypted, upWanted, restartAdv = true, authDone, authOk, authBonded, authJustWorks, pairPending;
 static volatile uint32_t pairPin;
 static volatile uint16_t pairConn, authConn;
 static uint32_t rxDropped;  // counted from both tasks; a lost count is harmless
@@ -66,6 +69,8 @@ static uint8_t ancsHead, ancsCount;
 static uint32_t ancsUid, ancsAt;
 static bool ancsBusy;
 static AncsReply ancsReply;
+static volatile bool ancsTaskRunning;
+static volatile uint32_t linkGen;  // +1 each time the link is reset: a late ANCS start for an old link is dropped
 
 static void push(QueueHandle_t q, const uint8_t *b, size_t n)
 {
@@ -97,6 +102,9 @@ class ServerCb : public NimBLEServerCallbacks {
         Serial.printf("BLE disconnected reason=%d\n", reason);
     }
     void onMTUChange(uint16_t m, NimBLEConnInfo &) override { mtu = m; }
+    // Must 1 of the v1c read: a KeyboardOnly peer gets passkey entry with the watch as the displaying side, and
+    // NimBLE's default passkey is 123456. A random one that is never shown makes that pairing always fail.
+    uint32_t onPassKeyDisplay() override { return esp_random() % 1000000; }
     void onConfirmPassKey(NimBLEConnInfo &ci, uint32_t pin) override
     {
         pairConn = ci.getConnHandle();
@@ -111,6 +119,7 @@ class ServerCb : public NimBLEServerCallbacks {
         // Must 2 of the v1a read: encrypted is not enough (NimBLE does not enforce MITM, so a Just Works peer
         // would pass): only a bond made with the six digits confirmed on both sides counts.
         authOk = ci.isEncrypted() && ci.isAuthenticated() && ci.isBonded();
+        authJustWorks = ci.isEncrypted() && !ci.isAuthenticated();  // a bond made with no digits: never kept
         authDone = true;
     }
 };
@@ -132,8 +141,9 @@ class UpCb : public NimBLECharacteristicCallbacks {
     {
         // Remember what the phone asked; the watch sends on UP only once the link is held (bleLinkHeld), so a
         // subscription written before the pairing finished (iOS does that) still counts afterwards.
+        // No second startSecurity here (v1c read, should 3): onConnect asked once; a surplus request timed out
+        // after 30 s and came back as a second auth event.
         upWanted = sub & 1;
-        if ((sub & 1) && !ci.isEncrypted()) NimBLEDevice::startSecurity(ci.getConnHandle());
     }
 };
 
@@ -273,6 +283,14 @@ static void onFrame(const uint8_t *b, size_t n)
         }
         break;
     }
+    case PIPE_SYNC: {  // v1d: watch_sync's answer in pieces; one ACK per SYNC, same seq
+        int a = web4OnSync(f.seq, f.data, f.len);
+        if (a >= 0) {
+            uint8_t r = (uint8_t)a;
+            sendFrame(PIPE_PING_STREAM, PIPE_ACK, f.seq, &r, 1);
+        }
+        break;
+    }
     case PIPE_ACT:  // only the watch sends ACT
         Serial.println("PIPE act_from_phone ignored");
         break;
@@ -325,6 +343,17 @@ static void ancsStart()
     ancsOn = true;
     ancsState = "on";
     Serial.println("ANCS on");
+}
+
+static void ancsTask(void *arg)
+{
+    ancsStart();
+    if ((uint32_t)(uintptr_t)arg != linkGen) {  // the link was reset meanwhile: this start belongs to no one
+        ancsOn = false;
+        ancsCp = nullptr;
+    }
+    ancsTaskRunning = false;
+    vTaskDelete(NULL);
 }
 
 static void ancsLoop()
@@ -382,13 +411,16 @@ static void ancsLoop()
 // ---------- public ----------
 void bleBegin()
 {
-    rxQ = xQueueCreate(16, sizeof(Chunk));
+    // A SYNC is up to ~100 frames in a burst: room for them in PSRAM, so a slow screen redraw drops none.
+    rxQ = xQueueCreateWithCaps(128, sizeof(Chunk), MALLOC_CAP_SPIRAM);
+    if (!rxQ) rxQ = xQueueCreate(16, sizeof(Chunk));
     nsQ = xQueueCreate(8, sizeof(Chunk));
     dsQ = xQueueCreate(16, sizeof(Chunk));
     bleUp = NimBLEDevice::init("Web4 Watch");
     NimBLEDevice::setMTU(247);
     NimBLEDevice::setSecurityAuth(true, true, true);         // bond, MITM, secure connections
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_YESNO); // numeric comparison: six digits on both screens
+    NimBLEDevice::setSecurityPasskey(esp_random() % 1000000); // never 123456, never shown (v1c read, must 1)
 
     server = NimBLEDevice::createServer();
     server->setCallbacks(&serverCb);
@@ -427,6 +459,7 @@ void bleLoop()
         xQueueReset(rxQ);
         burstLeft = 0;
         busy = false;
+        linkGen++;
         ancsOn = false;
         ancsCp = nullptr;
         ancsState = "waiting for a paired phone";
@@ -456,23 +489,40 @@ void bleLoop()
 
     if (authDone) {
         authDone = false;
-        encrypted = authOk;
-        Serial.printf("BLE auth encrypted=%s bonded=%s mtu=%u\n", authOk ? "yes" : "no", authBonded ? "yes" : "no", (unsigned)mtu);
-        if (authOk) {
+        bool live = conn != BLE_HS_CONN_HANDLE_NONE && conn == authConn;
+        Serial.printf("BLE auth encrypted=%s bonded=%s mtu=%u live=%s\n", authOk ? "yes" : "no", authBonded ? "yes" : "no", (unsigned)mtu,
+                      live ? "yes" : "no");
+        if (live && authOk && encrypted) {
+            // the same link again (NimBLE's 30 s security timer, a key refresh): nothing to redo
+        } else if (!live) {
+            // Must 2 of the v1c read: the link is already gone (a drop with security pending, or a timer): never
+            // touch a bond for it; the disconnect path re-advertises.
+        } else if (authOk) {
+            encrypted = true;
             authFails = 0;
             pingAt = millis() - PING_EVERY_MS;  // ask the app at once
             setBusy(false);
             server->updateConnParams(conn, IDLE_MIN, IDLE_MAX, IDLE_LAT, IDLE_TO);
             ancsWanted = true;
         } else {
-            // A phone that forgot us, or a pairing refused: forget its bond (if we hold one) so a fresh pairing can start.
-            if (NimBLEDevice::isBonded(authAddr)) NimBLEDevice::deleteBond(authAddr);
+            // A pairing refused or timed out on a live link. Only a Just Works bond (encrypted, no digits) is
+            // deleted: an authenticated bond (his phone's) is never deleted by a failed or dropped attempt.
+            encrypted = false;
+            if (authJustWorks && NimBLEDevice::isBonded(authAddr)) NimBLEDevice::deleteBond(authAddr);
             server->disconnect(authConn);
             if (authFails < 5) authFails++;
             advHoldUntil = millis() + (authFails < 5 ? 1000u << authFails : 30000u);
         }
     }
-    if (ancsWanted && bleLinkHeld()) ancsStart();
+    if (ancsWanted && bleLinkHeld() && !ancsTaskRunning) {
+        // Discovery takes 12-30 s on an iPhone (v1c read, should 4): it runs in its own task, the loop goes on.
+        ancsWanted = false;
+        ancsTaskRunning = true;
+        if (xTaskCreate(ancsTask, "ancs", 8192, (void *)(uintptr_t)linkGen, 1, NULL) != pdPASS) {
+            ancsTaskRunning = false;
+            ancsStart();
+        }
+    }
 
     Chunk c;
     while (xQueueReceive(rxQ, &c, 0) == pdTRUE) onFrame(c.b, c.len);
