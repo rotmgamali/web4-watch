@@ -4,6 +4,7 @@
 #include <LilyGoLib.h>
 #include <LV_Helper.h>
 #include <time.h>
+#include "web4_art.h"
 #include "web4_logic.h"
 #include "web4_store.h"
 #include "web4_ui.h"
@@ -159,6 +160,11 @@ static void selfTest()
     Serial.printf("SELFTEST rtc %s\n", (probe & HW_RTC_ONLINE) ? "ok" : "fail");
     Serial.printf("SELFTEST psram %s free=%u\n", ESP.getPsramSize() ? "ok" : "fail", ESP.getFreePsram());
     Serial.printf("SELFTEST app size=%u\n", ESP.getSketchSize());
+    // card art at (8,230) is the plain page colour #16161F: proves the PNG decode and the dither on this chip
+    const lv_image_dsc_t *art = web4Art(WEB4_ART_CARD);
+    uint16_t px = art ? ((const uint16_t *)art->data)[230 * 240 + 8] : 0;
+    Serial.printf("SELFTEST art %s px=%04x want=%04x\n", px == web4To565(8, 230, 0x16, 0x16, 0x1F) ? "ok" : "fail", px,
+                  web4To565(8, 230, 0x16, 0x16, 0x1F));
     Serial.printf("SELFTEST done fw=%s build=%s mic=off radio=off\n", WEB4_FW_VERSION, WEB4_GIT_SHA);
 }
 

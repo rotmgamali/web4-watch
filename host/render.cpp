@@ -6,6 +6,8 @@
 #include <string.h>
 #include "../src/web4_store.h"
 #include "../src/web4_ui.h"
+#include "../src/web4_art.h"
+#include "../src/web4_logic.h"
 
 static uint16_t fb[240 * 240];
 static uint8_t drawBuf[240 * 240 * 2] __attribute__((aligned(4)));
@@ -74,6 +76,13 @@ int main(int argc, char **argv)
     web4Touch();
     web4UiBegin();
     advance(200);
+    // the same check the watch's self-test makes: card art at (8,230) is the plain page colour
+    const uint16_t *card = (const uint16_t *)web4Art(WEB4_ART_CARD)->data;
+    if (card[230 * 240 + 8] != web4To565(8, 230, 0x16, 0x16, 0x1F)) {
+        fprintf(stderr, "ART CHECK fail px=%04x\n", card[230 * 240 + 8]);
+        return 1;
+    }
+    puts("ART CHECK ok");
 
     snap("home");
     web4UiShow(WEB4_SCR_NEEDS);
