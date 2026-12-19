@@ -47,6 +47,9 @@ static volatile uint16_t mtu = 23;
 static volatile bool encrypted, upReady, restartAdv = true, authDone, authOk, authBonded, authJustWorks, pairPending;
 static volatile uint32_t pairPin;
 static volatile uint16_t pairConn, authConn;
+// v1d read, must 1: the link a pairing ran on (NimBLE asked for a passkey or a yes/no), and the link his press
+// confirmed. A bond made on a link is kept only if his press confirmed that same link.
+static volatile uint16_t pairedOn = BLE_HS_CONN_HANDLE_NONE, confirmedOn = BLE_HS_CONN_HANDLE_NONE;
 static uint32_t rxDropped;  // counted from both tasks; a lost count is harmless
 static NimBLEAddress authAddr;
 static volatile uint32_t connAt;
@@ -102,6 +105,7 @@ class ServerCb : public NimBLEServerCallbacks {
         conn = BLE_HS_CONN_HANDLE_NONE;
         encrypted = false;
         pairPending = false;
+        pairedOn = confirmedOn = BLE_HS_CONN_HANDLE_NONE;
         restartAdv = true;
         Serial.printf("BLE disconnected reason=%d\n", reason);
     }
@@ -110,11 +114,17 @@ class ServerCb : public NimBLEServerCallbacks {
         mtu = m;
         mtuChanged = true;  // bleLoop pings again at once: the first PING may have gone before the app listened
     }
-    // Must 1 of the v1c read: a KeyboardOnly peer gets passkey entry with the watch as the displaying side, and
-    // NimBLE's default passkey is 123456. A random one that is never shown makes that pairing always fail.
-    uint32_t onPassKeyDisplay() override { return esp_random() % 1000000; }
+    // Must 1 of the v1c and v1d reads: a KeyboardOnly peer gets passkey entry with the watch as the displaying side.
+    // No static passkey is set, so NimBLE asks here on every attempt: a fresh random one, never shown, so a wrong
+    // guess teaches nothing for the next try. Such a bond is refused anyway (no press on the watch).
+    uint32_t onPassKeyDisplay() override
+    {
+        pairedOn = conn;  // one link at a time: the pairing is on it
+        return esp_random() % 1000000;
+    }
     void onConfirmPassKey(NimBLEConnInfo &ci, uint32_t pin) override
     {
+        pairedOn = ci.getConnHandle();
         pairConn = ci.getConnHandle();
         pairPin = pin;
         pairPending = true;
@@ -210,6 +220,7 @@ void bleConfirm(bool yes)
 {
     if (!pairPending) return;
     pairPending = false;
+    if (yes) confirmedOn = pairConn;
     NimBLEDevice::injectConfirmPasskey(server->getPeerInfoByHandle(pairConn), yes);
     Serial.printf("BLE pair_confirm %s\n", yes ? "yes" : "no");
     web4OnPairPrompt(0);
@@ -471,7 +482,6 @@ void bleBegin()
     NimBLEDevice::setMTU(247);
     NimBLEDevice::setSecurityAuth(true, true, true);         // bond, MITM, secure connections
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_YESNO); // numeric comparison: six digits on both screens
-    NimBLEDevice::setSecurityPasskey(esp_random() % 1000000); // never 123456, never shown (v1c read, must 1)
 
     server = NimBLEDevice::createServer();
     server->setCallbacks(&serverCb);
@@ -541,14 +551,16 @@ void bleLoop()
     if (authDone) {
         authDone = false;
         bool live = conn != BLE_HS_CONN_HANDLE_NONE && conn == authConn;
-        Serial.printf("BLE auth encrypted=%s bonded=%s mtu=%u live=%s\n", authOk ? "yes" : "no", authBonded ? "yes" : "no", (unsigned)mtu,
-                      live ? "yes" : "no");
-        if (live && authOk && encrypted) {
+        bool paired = pairedOn == authConn, pressed = confirmedOn == authConn;  // a new bond here, his press here
+        bool keep = web4KeepBond(authOk, paired, pressed);
+        Serial.printf("BLE auth encrypted=%s bonded=%s mtu=%u live=%s new_bond=%s pressed=%s\n", authOk ? "yes" : "no",
+                      authBonded ? "yes" : "no", (unsigned)mtu, live ? "yes" : "no", paired ? "yes" : "no", pressed ? "yes" : "no");
+        if (live && keep && encrypted) {
             // the same link again (NimBLE's 30 s security timer, a key refresh): nothing to redo
         } else if (!live) {
             // Must 2 of the v1c read: the link is already gone (a drop with security pending, or a timer): never
             // touch a bond for it; the disconnect path re-advertises.
-        } else if (authOk) {
+        } else if (keep) {
             encrypted = true;
             authFails = 0;
             pingAt = millis() - PING_EVERY_MS;  // ask the app at once
@@ -556,10 +568,11 @@ void bleLoop()
             server->updateConnParams(conn, IDLE_MIN, IDLE_MAX, IDLE_LAT, IDLE_TO);
             ancsWanted = true;
         } else {
-            // A pairing refused or timed out on a live link. Only a Just Works bond (encrypted, no digits) is
-            // deleted: an authenticated bond (his phone's) is never deleted by a failed or dropped attempt.
+            // A pairing refused or timed out on a live link. Only a bond made with no press on the watch is deleted
+            // (Just Works, or one made on this link that his press did not confirm): his phone's bond is never
+            // deleted by a failed or dropped attempt.
             encrypted = false;
-            if (authJustWorks && NimBLEDevice::isBonded(authAddr)) NimBLEDevice::deleteBond(authAddr);
+            if ((authJustWorks || (authOk && paired)) && NimBLEDevice::isBonded(authAddr)) NimBLEDevice::deleteBond(authAddr);
             server->disconnect(authConn);
             if (authFails < 5) authFails++;
             advHoldUntil = millis() + (authFails < 5 ? 1000u << authFails : 30000u);
@@ -576,12 +589,15 @@ void bleLoop()
     }
 
     Chunk c;
-    while (xQueueReceive(rxQ, &c, 0) == pdTRUE) onFrame(c.b, c.len);
+    while (xQueueReceive(rxQ, &c, 0) == pdTRUE)
+        if (bleLinkHeld()) onFrame(c.b, c.len);  // v1d read, should 1: a link not held (not yet, or no more) is dropped
+        else rxDropped++;
     burstPump();
     if (ancsOn) ancsLoop();
     if (busy && !burstLeft && (int32_t)(millis() - busyUntil) > 0) setBusy(false);
     if (mtuChanged) {
         mtuChanged = false;
+        Serial.printf("BLE mtu=%u\n", (unsigned)mtu);  // v1d read, should 2: does iOS raise it past 23?
         pingAt = millis() - PING_EVERY_MS;
     }
     if (bleLinkHeld() && millis() - pingAt >= PING_EVERY_MS) {
