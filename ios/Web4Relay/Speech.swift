@@ -74,6 +74,16 @@ extension Recognizer {
 
 /// The failure an on-device recogniser reports when Apple's model is not on the phone yet (live talk does not wait).
 let speechModelMissing = "model-missing"
+/// The failure the iOS 26 road reports when more than 30 s of sound waits for the analyzer (it runs slower than speech).
+let speechBehind = "behind"
+
+/// Seconds of sound handed to the analyzer and not yet taken by it, across both of its queues. Read and written from
+/// the main queue and from the analyzer's own, hence the lock.
+final class Backlog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var seconds = 0.0
+    func add(_ s: Double) -> Double { lock.lock(); defer { lock.unlock() }; seconds += s; return seconds }
+}
 
 /// The newest on-device recogniser the SDK has, else the older buffer API, on-device only.
 func onDeviceRecognizer() -> Recognizer {
@@ -212,10 +222,15 @@ final class AnalyzerRecognizer: Recognizer {
     private var fed = 0.0
     private var raw: AsyncStream<AVAudioPCMBuffer>.Continuation?
     private var task: Task<Void, Never>?
+    static let maxBacklog = 30.0
+    private let backlog = Backlog()
+    private var behind: (() -> Void)?
 
     func start(onWords: @escaping (String) -> Void, onDone: @escaping (String) -> Void, onFailed: @escaping (String) -> Void) {
         let (rawStream, raw) = AsyncStream<AVAudioPCMBuffer>.makeStream()
         self.raw = raw
+        behind = { onFailed(speechBehind) }
+        let backlog = backlog
         task = Task { @MainActor [weak self] in
             do {
                 let transcriber = SpeechTranscriber(locale: Locale(identifier: "en-US"), transcriptionOptions: [],
@@ -234,7 +249,11 @@ final class AnalyzerRecognizer: Recognizer {
                 }
                 let analyzer = SpeechAnalyzer(modules: [transcriber])
                 let (input, feed) = AsyncStream<AnalyzerInput>.makeStream()
-                try await analyzer.start(inputSequence: input)
+                // what the analyzer takes leaves the backlog
+                try await analyzer.start(inputSequence: input.map { i in
+                    _ = backlog.add(-Double(i.buffer.frameLength) / i.buffer.format.sampleRate)
+                    return i
+                })
                 let results = Task { @MainActor () async throws -> String in
                     var done = ""
                     for try await r in transcriber.results {
@@ -250,7 +269,10 @@ final class AnalyzerRecognizer: Recognizer {
                     self?.fed += Double(pcm.frameLength) / pcm.format.sampleRate
                     if pcm.format == format { feed.yield(AnalyzerInput(buffer: pcm)); continue }
                     if converter == nil { converter = AVAudioConverter(from: pcm.format, to: format) }
-                    guard let converter, let out = Self.convert(pcm, converter, format) else { continue }
+                    guard let converter, let out = Self.convert(pcm, converter, format) else {
+                        _ = backlog.add(-Double(pcm.frameLength) / pcm.format.sampleRate)
+                        continue
+                    }
                     self?.copies.append(out)
                     self?.copyEnds.append(self?.fed ?? 0)
                     feed.yield(AnalyzerInput(buffer: out))
@@ -264,7 +286,20 @@ final class AnalyzerRecognizer: Recognizer {
         }
     }
 
-    func append(_ pcm: AVAudioPCMBuffer) { raw?.yield(pcm) }
+    /// Past 30 s of sound waiting (the analyzer slower than speech, e.g. throttled or locked) the queues stop growing
+    /// and the talk stops with why 8.
+    func append(_ pcm: AVAudioPCMBuffer) {
+        guard let raw else { return }
+        guard backlog.add(Double(pcm.frameLength) / pcm.format.sampleRate) <= Self.maxBacklog else {
+            _ = backlog.add(-Double(pcm.frameLength) / pcm.format.sampleRate)
+            raw.finish()
+            self.raw = nil
+            behind?()
+            behind = nil
+            return
+        }
+        raw.yield(pcm)
+    }
     func finish() { raw?.finish() }
     func cancel() { raw?.finish(); task?.cancel() }
 

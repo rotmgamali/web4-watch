@@ -47,6 +47,7 @@ func silence(_ frames: Int) -> AVAudioPCMBuffer? {
 
 /// One talk DATA payload (`lost(1)` then the sound) to PCM buffers: the silence for dropped frames, then the frame.
 final class TalkSound {
+    static let maxSilentFrames = 50
     private let format: UInt8
     private var opus: OpusDecoder?
     private(set) var lost = 0   // frames the watch dropped (its `lost` bytes)
@@ -75,6 +76,7 @@ final class TalkSound {
                 packets.append(Data(p[(i + 1)..<(i + 1 + n)]))
                 i += 1 + n
             }
+            if packets.count > 3 { packets = [] }   // PIPE.md: 1 to 3 packets; more is unreadable
             sound = packets.compactMap { opus?.decode($0) }
             length = packets.count * 320
         } else if let samples = ImaAdpcm.decode(Array(p.dropFirst())), let b = AVAudioPCMBuffer(pcmFormat: OpusDecoder.pcmFormat, frameCapacity: AVAudioFrameCount(samples.count)) {
@@ -85,7 +87,8 @@ final class TalkSound {
         }
         if sound.isEmpty { bad += 1; length = 960 }
         lost += Int(dropped)
-        return [silence(Int(dropped) * length)].compactMap { $0 } + (sound.isEmpty ? [silence(960)].compactMap { $0 } : sound)
+        // at most 50 frames (about 3 s) of silence for one frame: a corrupt `lost` byte must not make megabytes
+        return [silence(min(Int(dropped), TalkSound.maxSilentFrames) * length)].compactMap { $0 } + (sound.isEmpty ? [silence(960)].compactMap { $0 } : sound)
     }
 }
 
@@ -137,6 +140,10 @@ func phrases(_ words: [String], max: Int = 400) -> [String] {
 /// the doubled word dropped. Everything on the main queue.
 final class LiveTalk {
     static let cutAt = 50.0, overlap = 0.3, keepAtMost: TimeInterval = 60, endWait: TimeInterval = 10
+    /// A recogniser that hears this much sound above the pause level and makes no word has gone quiet: stop.
+    static let deafAfter = 20.0
+    /// The phone's own limit on a talk (the watch and the door cap it at 60 minutes): TALK state 2, why 10.
+    static let backstop: TimeInterval = 62 * 60
 
     var onPartial: ((String) -> Void)?   // the words now forming
     var onPhrase: ((String) -> Void)?    // one final phrase, in order
@@ -161,6 +168,8 @@ final class LiveTalk {
     private var failures = 0
     private var finishing: (() -> Void)?
     private var stopped = false
+    private var started: Date?
+    private var loudSinceWords = 0.0       // seconds of sound above the pause level since the last word
     private(set) var frames = 0, fps = 0
     private var framesAtTick = 0
 
@@ -193,8 +202,8 @@ final class LiveTalk {
     /// nil when on-device speech can run; else the TALK why: 2 not allowed, 3 no on-device recogniser.
     static func speechReadiness(chained: Bool) -> UInt8? {
         switch SFSpeechRecognizer.authorizationStatus() {
-        case .denied, .restricted: return 2
-        case .notDetermined where chained: return 2
+        // not yet asked: "allow speech" on both roads (the app asks when it opens; iOS cannot ask from a pocket)
+        case .denied, .restricted, .notDetermined: return 2
         default: break
         }
         guard chained else { return nil }   // iOS 26 reports a missing model when it starts
@@ -205,6 +214,7 @@ final class LiveTalk {
     /// nil when started; else the TALK why.
     func start() -> UInt8? {
         if let why = readiness() { stopped = true; return why }
+        started = now()
         newSegment(overlap: [])
         return nil
     }
@@ -254,8 +264,11 @@ final class LiveTalk {
         fed += secs
         held.append(Held(buffer: pcm, segment: segments[i].id, at: now(), end: fed))
         segments[i].r.append(pcm)
-        guard chained else { return }
         meter.add(pcm)
+        loudSinceWords += meter.quiet == 0 ? secs : 0
+        // a recogniser that goes silent with no error (a likely way for "locked" to fail) stops rather than pretend
+        if loudSinceWords >= LiveTalk.deafAfter { return stop(isLocked() ? 1 : 8) }
+        guard chained else { return }
         segmentSound += secs
         if (!segments[i].partial.isEmpty && meter.quiet >= PauseMeter.pause) || segmentSound >= LiveTalk.cutAt { cut() }
     }
@@ -300,6 +313,7 @@ final class LiveTalk {
     private func words(_ id: Int, _ text: String) {
         guard let i = index(id) else { return }
         segments[i].partial = text
+        if !text.isEmpty { loudSinceWords = 0 }
         if i == segments.count - 1, finishing == nil { onPartial?(text) }
     }
 
@@ -319,7 +333,7 @@ final class LiveTalk {
         guard let i = index(id), !stopped else { return }
         if !chained {
             if finishing != nil { return complete() }
-            return stop(why == speechModelMissing ? 4 : isLocked() ? 1 : 8)
+            return stop(why == speechModelMissing ? 4 : why == speechBehind ? 8 : isLocked() ? 1 : 8)
         }
         if segments[i].ended {   // e.g. "no speech detected" after a silent stretch: what it had is the phrase
             segments[i].finalText = segments[i].partial
@@ -336,6 +350,8 @@ final class LiveTalk {
 
     /// iOS 26: one final piece of the whole talk's session; the sound up to `end` is finalised past.
     private func finalPiece(_ text: String, through end: Double) {
+        guard !stopped else { return }   // the talk was completed or cancelled: its words were already handed on
+        if !text.isEmpty { loudSinceWords = 0 }
         emit(text, segment: segments.first?.id ?? 0, joinCheck: false)
         let n = held.prefix { $0.end <= end }.count
         held.prefix(n).forEach { wipe($0.buffer) }
@@ -368,7 +384,8 @@ final class LiveTalk {
     private func complete() {
         guard let done = finishing else { return }
         finishing = nil
-        for s in segments where chained { emit(s.finalText ?? s.partial, segment: s.id, joinCheck: s.overlap) }
+        // the words still forming are kept, on both roads (iOS 26: the volatile words the 10 s wait cut short)
+        for s in segments { emit(s.finalText ?? s.partial, segment: s.id, joinCheck: s.overlap) }
         segments.forEach { $0.r.cancel() }
         wipeAll()
         segments = []
@@ -386,10 +403,13 @@ final class LiveTalk {
         held.removeAll { $0.segment == id }
     }
 
-    /// The 60 s rule: no sound is kept longer, whatever the recogniser has done.
+    /// The 60 s rule, by the clock and by the sound: no sound is kept longer, whatever the recogniser has done.
+    /// Also the phone's own 62-minute backstop (it runs on every frame and every tick).
     private func sweep() {
-        let cutoff = now().addingTimeInterval(-LiveTalk.keepAtMost)
-        let n = held.prefix { $0.at < cutoff }.count
+        if !stopped, let s = started, now().timeIntervalSince(s) >= LiveTalk.backstop { return stop(10) }
+        let cutoff = now().addingTimeInterval(-LiveTalk.keepAtMost), soundCutoff = fed - LiveTalk.keepAtMost
+        // by its start, so the sound held is 60 s at most, not 60 s plus one buffer
+        let n = held.prefix { $0.at < cutoff || $0.end - Double($0.buffer.frameLength) / 16000 < soundCutoff }.count
         guard n > 0 else { return }
         let through = held[n - 1].end
         held.prefix(n).forEach { wipe($0.buffer) }

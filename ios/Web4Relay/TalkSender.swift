@@ -13,6 +13,9 @@ final class TalkSender {
     enum Road: Equatable { case talk, say }
     static let keep: TimeInterval = 600, quiet: TimeInterval = 4, thoughtMax: TimeInterval = 30, sayPerHour = 60
     static let noTalkDoor: Set<String> = ["not_implemented", "unknown_command", "machine_scope"]
+    /// The door closed or does not know this talk (its quiet close is 10 minutes): a new talk carries the phrase.
+    // shortcut: these codes are assumed until pen/go-1215/STATE-WATCH-DOOR-TALK.md exists; square them with it then
+    static let talkGone: Set<String> = ["talk_closed", "unknown_talk"]
     /// The watch's CLOSE reason on a talk stream (PIPE.md) as the door's `why`.
     static let whyFor: [UInt8: String] = [0: "pressed", 4: "silence", 5: "limit", 6: "lost", 7: "battery"]
 
@@ -140,9 +143,15 @@ final class TalkSender {
             fallBack()
         case .refused where TalkSender.noTalkDoor.contains(error.code ?? ""):
             fallBack()
+        case .refused(let m) where error.code == "rate_limited":
+            retryAt = now().addingTimeInterval(60)   // wait and keep the phrase
+            note = m
+        case .refused(let m) where TalkSender.talkGone.contains(error.code ?? "") && item.op != "start":
+            if item.op == "end" { queue.removeFirst() } else { restart(); retry() }   // retry's backoff: no hot loop
+            note = m
         case .refused(let m):
             note = m
-            if item.op == "start" { fallBack() } else { dropped += queue.removeFirst().phrases }   // words still reach the team
+            if item.op == "start" { fallBack() } else { dropped += queue.removeFirst().phrases }
         case .busy(let wait, let m):
             retryAt = now().addingTimeInterval(wait)
             note = m
@@ -184,7 +193,8 @@ final class TalkSender {
 
     private func fallBack() {
         road = .say
-        note = "The live road is not on for this account yet: one message per thought"
+        taken = 0   // no reader confirms watch_say words: the watch shows "sent", never "taken"
+        note = "Words go as one message per pause for this account for now"
         let waiting = queue.filter { $0.op == "phrase" }
         queue = []
         for p in waiting { think(p.text, view: p.view ?? [:], at: p.made) }
@@ -234,7 +244,6 @@ final class TalkSender {
         switch outcome {
         case .ok:
             sent += queue.removeFirst().phrases
-            taken = sent   // watch_say has no reader count: each message is a turn in his chat
             says.append(now())
             backoff = 2
             note = nil

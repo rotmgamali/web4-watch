@@ -77,13 +77,16 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
   arrival). When the watch's unused credit plus the frames not yet passed on falls to **16** or less, the phone grants
   enough to bring the sum back to 32. A `DATA` beyond its credit, or a `seq` gap, closes the stream with reason 3 (as for
   every stream).
-- **`DATA`, format 1 (Opus):** `lost(1)` then 1 to 3 of `len(1) packet`. Each packet is one raw Opus packet (no Ogg),
+- **`DATA`, format 1 (Opus):** `lost(1)` then 1 to 3 of `len(1) packet`. **More than 3 packets is unreadable**: the phone
+  counts the frame as dropped (60 ms of silence), never decodes it. Each packet is one raw Opus packet (no Ogg),
   16 kHz mono, 20 ms, speech mode, CBR 24 kbit/s (60 bytes), no DTX, no FEC. Three packets a frame (184 bytes) every 60 ms.
 - **`DATA`, format 2 (IMA-ADPCM, 16 kHz mono):** `lost(1)` then one block in the WAV (Microsoft IMA) layout:
   `sample0(2, int16 little-endian) index(1, 0..88) 0(1)` then 4-bit codes, low nibble first; the block holds
   1 + 2 x (bytes - 4) samples, sample0 first. Suggested: a 164-byte block (321 samples, about 20 ms) per frame.
 - **`lost`**: frames the watch dropped from its ring since the previous `DATA` of this stream (0 to 255, saturating). The
-  phone feeds `lost` times this frame's length of silence before the frame, so the recogniser's timing holds. A frame the
+  phone feeds `lost` times this frame's length of silence before the frame, so the recogniser's timing holds, **but at
+  most 50 frames of silence (about 3 s) for one `DATA`**; it still counts the full `lost`. The phone also never holds more
+  than 60 s of sound, by the clock and by the sound's own length. A frame the
   phone cannot read (a `len` past the end, a block under 5 bytes) is counted as dropped and fed as 60 ms of silence.
 - An empty `DATA` is ignored (a talk has no utterance end; phrases are found by the phone).
 - **`CLOSE` from the watch** on a talk stream ends the talk; its reason byte says why the microphone stopped:
@@ -115,9 +118,14 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 | 7 | 2 | "Stopped: the phone cannot read the watch's sound" |
 | 8 | 2 | "Stopped: speech failed on your phone" |
 | 9 | 2 | "Stopped: live talk is off in Web4 Relay" |
+| 10 | 2 | "Stopped: an hour is the most for one talk" (the phone's own backstop at 62 minutes, for a watch that missed its 60) |
 
 - **heard**: phrases the phone made into words. **sent**: phrases the door answered ok. **taken**: phrases the OS agent's
-  reader has read (from the door's `taken`; on the fallback road, below, taken equals sent).
+  reader has read (from the door's `taken`). **On the fallback road, below, taken is 0**: nobody confirms reading
+  `watch_say` words, so the watch shows "sent", never "taken".
+- The phone stops a talk itself (state 2) when its recogniser goes silent: about 20 s of sound above the pause level with
+  no word (why 1 if the phone is locked, else 8); when the iOS 26 analyzer falls 30 s behind (why 8); and at 62 minutes
+  (why 10).
 - **text**, UTF-8, not folded (fold it as for `LINE`): in states 1 and 3 the last 24 characters at most of the words now
   forming, or of the last phrase when none is forming, cut on whole characters; in state 2 the plain sentence above,
   which the watch may show as it is (and must, for a why it does not know).
@@ -147,6 +155,11 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
     `expected` (if the door holds less than the phone thought, the phone starts a new `talk` and sends what it still holds);
   - 501, or `not_implemented`, `unknown_command` or `machine_scope`: the door has no `watch_talk` for this watch; the app
     takes the fallback road for the rest of the talk.
+  - `talk_closed` or `unknown_talk` (**assumed codes**, to be squared with `pen/go-1215/STATE-WATCH-DOOR-TALK.md` when it
+    exists): the server closed the talk (its quiet close is **10 minutes**, the pen's ruling) or lost it; the phone starts
+    a new `talk` and resends the phrase, after its backoff. On an `end` it is simply done.
+  - `rate_limited` (or a 429): the phone waits (60 s, or the `Retry-After`) and keeps the phrase.
+  - Any other refusal of a phrase drops that phrase and counts it as not delivered; of a `start`, the fallback road.
 - **Fallback road:** one `watch_say {text, nonce[, cardHandle]}` per thought: phrases are joined until 4 s with no new
   phrase or 30 s from the thought's first phrase, inside `watch_say`'s 60 an hour (the phone holds a thought rather than
   pass the 60th).

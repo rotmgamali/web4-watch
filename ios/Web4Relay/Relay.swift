@@ -31,7 +31,8 @@ final class Relay: NSObject, ObservableObject {
         6: "Words stay on your phone: the watch is switched off for this account",
         7: "Stopped: the phone cannot read the watch's sound",
         8: "Stopped: speech failed on your phone",
-        9: "Stopped: live talk is off in Web4 Relay"]
+        9: "Stopped: live talk is off in Web4 Relay",
+        10: "Stopped: an hour is the most for one talk"]
     static let endWords: [String: String] = ["pressed": "You stopped it on the watch", "silence": "Quiet for 10 minutes",
                                              "limit": "60 minutes reached", "lost": "The watch and the phone lost each other",
                                              "battery": "The watch's battery is low or it is warm"]
@@ -556,7 +557,7 @@ extension Relay {
         senders.append(sender)
         lastPhrase = ""
         formingView = nil
-        talk = TalkScreen(on: true, road: "Live, phrase by phrase", lastStop: talk.lastStop)
+        talk = TalkScreen(on: true, road: "As you speak", lastStop: talk.lastStop)
         sender.start(view: doorView())
         perform(router.talkReady(s))
         if talkTimer == nil {
@@ -577,7 +578,7 @@ extension Relay {
         guard let s = liveStream else { return }
         live = nil
         liveStream = nil
-        senders.last?.end(why: "lost")
+        senders.last?.end(why: why == 10 ? "limit" : "lost")
         talk.on = false
         talk.words = ""
         talk.lastStop = Relay.talkWords[why] ?? "Stopped"
@@ -634,7 +635,7 @@ extension Relay {
             talk.taken = sender.taken
             talk.waiting = sender.waiting
             talk.dropped = sender.dropped
-            talk.road = sender.road == .talk ? "Live, phrase by phrase" : "One message per thought (the live road is not on yet)"
+            talk.road = sender.road == .talk ? "As you speak" : "One message per pause"
             talk.note = sender.note
         }
         if let live {

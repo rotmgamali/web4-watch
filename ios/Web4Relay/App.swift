@@ -96,7 +96,7 @@ struct LiveTalkSection: View {
             if t.waiting > 0 { LabeledContent("Waiting on the phone", value: "\(t.waiting)") }
             if t.dropped > 0 { LabeledContent("Not delivered", value: "\(t.dropped)") }
             LabeledContent("Sound from the watch", value: "\(t.fps) a second, \(t.lost) lost")
-            LabeledContent("Road", value: t.road)
+            LabeledContent("How words go", value: t.road)
             if let note = t.note { Text(note).font(.footnote) }
             LabeledContent("Last stop", value: t.lastStop)
         } header: {
