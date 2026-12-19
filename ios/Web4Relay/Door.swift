@@ -11,6 +11,7 @@ enum DoorOutcome: Equatable {
     case switchedOff                                // 501: the door is off for this account
     case unreached                                  // no answer, a redirect, a timeout, or not the contract's shape
     case late                                       // no answer by the caller's deadline; the call may still land
+    case held                                       // never made: a pause began while it waited for room in the 60
 
     /// A 501 on a watch door: the business is not on the watch's switch (or nobody is). The pairing is kept.
     static let offLine = "Web4 has not turned the watch on for this account yet"
@@ -42,7 +43,7 @@ enum DoorOutcome: Equatable {
         case .refused(let m), .busy(_, let m): return (1, m)
         case .unpaired: return (1, "Unpaired. Pair Web4 Relay with your account on your phone.")
         case .switchedOff: return (1, DoorOutcome.offLine)
-        case .unreached: return (2, nil)
+        case .unreached, .held: return (2, nil)
         case .late: return (2, "Web4 did not answer in time. It may still have gone through.")
         }
     }
@@ -90,6 +91,8 @@ enum DoorStep: Equatable {
     static let onPhone = "Answer this on your phone."
     /// A tap on a menu the door no longer has: the phone syncs again, so the watch draws the new menu.
     static let menuChanged = "That prompt is no longer on the menu. Your watch has the new menu now."
+    /// Two prompts with different words that the watch draws alike: the phone cannot tell which he tapped.
+    static let lookAlike = "Two prompts look the same on your watch. Say it instead."
 
     static func step(for a: WatchAction, cards: [String: CardButtons], menu: PromptMenu = PromptMenu(),
                      nonces: inout NonceBook) -> DoorStep {
@@ -109,9 +112,11 @@ enum DoorStep: Equatable {
         case 3:
             // The watch sends the prompt's words as it drew them (folded, cut to its 300 bytes). The door gets only the
             // prompt's place on that menu and the menu's version, never words: a changed menu is refused, not re-pointed.
-            guard let i = menu.texts.firstIndex(where: { !$0.isEmpty && watchASCII($0, cap: 300) == a.text }) else {
-                return .refuse(menuChanged)
-            }
+            let hits = menu.texts.indices.filter { !menu.texts[$0].isEmpty && watchASCII(menu.texts[$0], cap: 300) == a.text }
+            guard let i = hits.first else { return .refuse(menuChanged) }
+            // the fold makes "€" and "£" (an accent, an emoji) the same "?": never send another entry's words.
+            // Exact duplicates send the same words, so the first is fine.
+            guard Set(hits.map { menu.texts[$0] }).count == 1 else { return .refuse(lookAlike) }
             let key = "3|\(menu.version ?? "")|\(i)"
             var args: [String: AnyHashable] = ["fromMenu": i, "nonce": nonces.nonce(for: key)]
             if let v = menu.version { args["promptsVersion"] = v }
@@ -210,11 +215,19 @@ struct SyncGate {
 /// When the phone may call the watch's doors again, and the line a press gets until then.
 struct DoorPause {
     static let firstOff: TimeInterval = 600, mostOff: TimeInterval = 3600
-    private(set) var until = Date.distantPast
-    private(set) var line = ""
+    private(set) var busyUntil = Date.distantPast   // a 429's Retry-After
+    private(set) var offUntil = Date.distantPast    // a 501: the watch not switched on for this account
+    private var busyLine = ""
     private var offWait = DoorPause.firstOff
+    var until: Date { max(busyUntil, offUntil) }
+    var line: String { offUntil > busyUntil ? DoorOutcome.offLine : busyLine }
 
     func open(at t: Date) -> Bool { t >= until }
+    func off(at t: Date) -> Bool { t < offUntil }
+
+    /// He opened the app, or paired again: Web4 may have turned the watch on. Clears the 501's wait (not its doubling,
+    /// so another 501 waits longer still) and never a 429's.
+    mutating func tryNow() { offUntil = .distantPast }
 
     /// Notes one door answer. A 429 waits its Retry-After. A 501 (the watch not switched on for this account) stops every
     /// call for 10 minutes, doubling to an hour while it lasts; an ok starts over. True only for a 401: forget the credential.
@@ -223,11 +236,10 @@ struct DoorPause {
         case .ok:
             offWait = DoorPause.firstOff
         case .busy(let wait, let m):
-            until = max(until, t.addingTimeInterval(wait))
-            line = m
+            busyUntil = max(busyUntil, t.addingTimeInterval(wait))
+            busyLine = m
         case .switchedOff:
-            until = max(until, t.addingTimeInterval(offWait))
-            line = DoorOutcome.offLine
+            offUntil = max(offUntil, t.addingTimeInterval(offWait))
             offWait = min(offWait * 2, DoorPause.mostOff)
         case .unpaired:
             return true
@@ -238,10 +250,13 @@ struct DoorPause {
     }
 }
 
-/// The dispatcher allows a watch 60 calls a minute. Calls the phone makes by itself (sync, talk) use at most 50 of any
-/// 60 s, so his presses always find room; a press past 60 is not made.
+/// The dispatcher allows a watch 60 calls a minute; the phone keeps a margin of 2 for network jitter at the door. Calls
+/// the phone makes by itself (sync, talk) use at most 48 of any 60 s, so his presses always find room; a press past 58
+/// is not made.
 struct CallBudget {
-    static let perMinute = 60, background = 50
+    static let perMinute = 58, background = 48
+    /// A press with no room: answered on the phone, a refusal (never `.busy`), so it pauses no other call.
+    static let full = DoorOutcome.refused("The watch has used its calls for this minute. Try again soon.")
     private var stamps: [Date] = []
 
     /// nil: the call goes now and is counted. Else the seconds until it may.

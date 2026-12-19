@@ -61,17 +61,25 @@ All on stream `0xFF`, no credit, no stream state.
   `watch_sync` has no `promptsVersion` key gets `fromMenu` alone. Words not on that menu, or the door's `invalid_input`
   ("That prompt is no longer on the menu."), get `ACK 1` and the `LINE` "That prompt is no longer on the menu. Your watch
   has the new menu now.", and the phone sends a fresh `SYNC` at once. `prompts[].text` is for drawing only.
+  **Two prompts the watch draws alike** (texts that differ only where the watch folds to `?`: "€" and "£", an accent, an
+  emoji) are never sent as either: `ACK 1` and the `LINE` "Two prompts look the same on your watch. Say it instead.",
+  no door call (FIX1). Two entries with exactly the same text send the first's place (the same words).
 - **A card with `answer` other than `"here"`** is answered on the phone: a kind 1 on it gets `ACK 1` and "Answer this on
   your phone." with no door call. The door's `approve_on_phone`, `change_on_phone` and `open_on_phone` refusals get `ACK 1`
   and the door's own line. The phone never retries a refused `ACT`; the watch must not either.
 - The phone answers each `ACT` once, within the watch's 10 s; on a refusal it also sends the door's plain `message` as a
   `LINE` (buzz 1). An answer that comes too late gets no `ACK`.
-- **Calls and pauses (piece 6):** a watch may make 60 door calls a minute. The phone's own calls (sync, live talk) use at
-  most 50 of any 60 s and wait for room; a press that finds none gets `ACK 1` and a plain line. A 429 waits its
-  `Retry-After` (every call). A 501 on `watch_sync`, `watch_say` or `watch_card_answer` (the account is not on the watch's
-  switch, or nobody is) shows "Web4 has not turned the watch on for this account yet", keeps the pairing, and stops every
-  call for 10 minutes, then 20, 40, and at most an hour while it lasts; an ok starts over. A press in that time gets
-  `ACK 1` and that line with no call. (A 501 on `watch_talk` alone means only the talk switch: the fallback road.)
+- **Calls and pauses (piece 6, FIX1):** a watch may make 60 door calls a minute; the phone keeps a margin of 2 for
+  network jitter. The phone's own calls (sync, live talk) use at most 48 of any 60 s and wait for room; a press finds
+  room up to 58, and one that finds none gets `ACK 1` and a plain line and pauses nothing else. A call that waited for
+  room is checked against the pause again when it goes: a pause that began meanwhile holds it (never made). A 429 waits
+  its `Retry-After` (every call). A 501 on `watch_sync`, `watch_say` or `watch_card_answer` (the account is not on the
+  watch's switch, or nobody is) shows "Web4 has not turned the watch on for this account yet", keeps the pairing, and
+  stops every call for 10 minutes, then 20, 40, and at most an hour while it lasts; an ok starts over. A press in that
+  time gets `ACK 1` and that line with no call. **Opening the app, or a new pairing, asks again at once** (the wait is
+  cleared, its doubling kept), so "open the app" is all it takes once Web4 turns the watch on. On a 501 the phone keeps
+  no words: what waits is dropped and a live talk stops (`TALK` state 2, why 12, below); a talk opened during the wait
+  is refused the same way. (A 501 on `watch_talk` alone means only the talk switch: the fallback road.)
 - The phone sends a `SYNC` when the link comes up (the watch's first `PING`), after every delivered `ACT`, and when
   `nextPollSec` has passed, judged at each `PING`; never the same bytes twice (a hash of the last sent).
 
@@ -122,7 +130,7 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 | 0 | no talk |
 | 1 | live: the phone is making words and sending them to Web4 |
 | 2 | **stopped by the phone: switch the microphone off now** and show why (the watch never restarts it by itself) |
-| 3 | live, but the words stay on the phone (why 5 or 6): the watch shows it and does **not** apply its 30 s "Web4 not reached" stop |
+| 3 | live, but the words stay on the phone (why 5 or 11): the watch shows it and does **not** apply its 30 s "Web4 not reached" stop |
 
 | why | with state | the watch may say |
 |---|---|---|
@@ -132,11 +140,14 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 | 3 | 2 | "Stopped: speech is not available on your phone" (no on-device recogniser for English) |
 | 4 | 2 | "Stopped: your phone is setting up speech. Try again in a minute." (Apple's model is being fetched) |
 | 5 | 3 | "Words stay on your phone: pair Web4 Relay with your account" |
-| 6 | 3 | "Words stay on your phone: the watch is switched off for this account" |
+| 6 | 3 | "Words stay on your phone: the watch is switched off for this account" (no longer sent since FIX1: a 501 is why 12) |
 | 7 | 2 | "Stopped: the phone cannot read the watch's sound" |
 | 8 | 2 | "Stopped: speech failed on your phone" |
 | 9 | 2 | "Stopped: live talk is off in Web4 Relay" |
 | 10 | 2 | "Stopped: an hour is the most for one talk" (the phone's own backstop at 62 minutes, for a watch that missed its 60) |
+| 11 | 3 | "Words wait on your phone until Web4 is ready" (FIX1: held by a 429, the door's rate limit, the 60 messages an hour or the phone's 60 calls a minute; they go when it ends, 10 minutes at most) |
+| 12 | 2 | "Stopped: Web4 has not turned the watch on for this account. Unsent words are dropped." (FIX1: a 501; true, the phone keeps none) |
+| 13 | 2 | "Stopped: a newer talk took over. Its words went as messages." (FIX1: `closed: "lost"`, sent before the `CLOSE`) |
 
 - **heard**: phrases the phone made into words. **sent**: phrases the door answered ok. **taken**: phrases the OS agent's
   reader has read (from the door's `taken`). **On the fallback road, below, taken is 0**: nobody confirms reading
@@ -176,11 +187,15 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
   - `out_of_order` with **`expected: 0`** is the door's word for a talk it closed or that is not on this account; its
     `closed` says which (`pen/go-1215/STATE-WATCH-DOOR-TALK.md` §1, FIX1):
     - **`closed: "lost"`**: a newer `start` took over. The phone never starts or reopens that talk (two talks would close
-      each other): what it holds goes by the fallback road. If it is the talk the watch is in now, the phone also sends
-      **`CLOSE` reason 0** on the talk stream (the watch's own line, why 9: "Stopped: the phone ended the talk"), and the
-      app's screen says "A newer talk took over from this one".
+      each other): what it holds goes by the fallback road. If it is the talk the watch is in now, the phone sends
+      **`TALK` state 2, why 13** ("Stopped: a newer talk took over. Its words went as messages.", which the watch shows)
+      and then **`CLOSE` reason 0** on the talk stream; the app's screen says the same.
     - `silence`, `limit`, `pressed`, `battery`, `unknown`: the phone starts a new `talk` and resends what it still holds,
       **unless a newer talk has started on this phone since**: an older talk never starts again; it takes the fallback road.
+  - **An older talk whose `start` has not landed** (not reached and waiting to retry, or held by a pause) when a newer
+    talk starts on this phone never sends it (it would close the newer talk): its words take the fallback road (FIX1). A
+    `start` already out when the newer talk begins can still land second; the door then closes the newer talk once, and
+    its words go as messages.
   - `rate_limited` on a phrase or an `end` (40 phrases a minute, 1,500 an hour): the phone waits 60 s and resends the same
     `seq`. A 429 waits its `Retry-After`. On a `start` (30 an hour) `rate_limited` takes the fallback road.
   - Any other refusal (`invalid_input`, including "does not read as words", `seq_conflict`) of a phrase drops that phrase
@@ -190,7 +205,7 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 - **Fallback road:** one `watch_say {text, nonce[, cardHandle]}` per thought: phrases are joined until 4 s with no new
   phrase or 30 s from the thought's first phrase, inside `watch_say`'s 60 an hour (the phone holds a thought rather than
   pass the 60th).
-- Phrases not yet sent are kept in memory 10 minutes at most, then dropped and counted.
+- Phrases not yet sent are kept in memory 10 minutes at most, then dropped and counted; on a 501 at once (why 12).
 - During a talk the phone holds `watch_sync {waitMs: 8000, after: <last line.n>}` open back to back, so a reply reaches
   the watch as a `SYNC` within about a second. Never two at once: one sync is out at a time. The door holds one wait a
   watch; when a held sync answers at once with no new line (another call holds the wait), the next waits 15 s.

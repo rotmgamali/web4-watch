@@ -70,6 +70,18 @@ final class TalkFrameTests: XCTestCase {
         XCTAssertEqual(String(decoding: small.payload.suffix(3), as: UTF8.self), "fgh")
     }
 
+    /// FIX1 should 4 and 7: the new lines are plain ASCII and fit the watch's 99-byte TALK text whole, so a state 2
+    /// (why 12, 13) is shown as the phone wrote it.
+    func testNewTalkLinesFitTheWatch() {
+        for why: UInt8 in [11, 12, 13] {
+            let line = Relay.talkWords[why]!
+            XCTAssertTrue(line.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value < 0x7F }, line)
+            XCTAssertLessThanOrEqual(line.utf8.count, 99, line)
+            let f = Frame.talk(seq: 1, TalkStatus(state: 2, why: why, text: line), maxPayload: 182)
+            XCTAssertEqual(String(decoding: f.payload.dropFirst(8), as: UTF8.self), line, "whole at MTU 185")
+        }
+    }
+
     func testViewFromTheWatchAndHarmlessUnknowns() {
         let r = PipeRouter()
         XCTAssertEqual(r.receive(frame(0xFF, .view, 9, [5, 101, 3] + Array("e_1".utf8))), [.view(WatchView(page: 5, row: 101, id: "e_1"))])
@@ -595,6 +607,81 @@ final class TalkSenderTests: XCTestCase {
         c.phrase("x", view: [:])
         door.answer(.refused("closed"), #"{"ok":false,"error":{"code":"out_of_order","message":"closed","expected":0,"closed":"silence"}}"#)
         XCTAssertEqual(str(door.last, "op"), "start")
+    }
+
+    /// FIX1 should 1: an older talk whose start has not landed (unreached, backing off) never sends it once a newer talk
+    /// began: it would close the newer one. Its words go as messages.
+    func testSupersededStartThatHasNotLandedNeverGoes() {
+        let a = sender()
+        a.start(view: [:])
+        door.answer(.unreached)        // talk A's start: not landed
+        a.phrase("words from talk A", view: [:])
+        a.superseded = true            // he started talk B
+        clock += 3
+        a.tick()
+        a.end(why: "pressed")
+        XCTAssertEqual(door.calls.filter { str($0.args, "op") == "start" }.count, 1, "the start is never sent again")
+        XCTAssertEqual(a.road, .say)
+        XCTAssertEqual(door.calls.last?.command, "watch_say")
+        XCTAssertEqual(str(door.last, "text"), "words from talk A")
+    }
+
+    /// FIX1 should 4: words held by a 429 or the door's rate limit are `held` (the watch is told they wait); a door not
+    /// reached is not (the watch's own 30 s stop tells him that).
+    func testHeldWhileTheDoorAsksToWaitNotWhenUnreached() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("one", view: [:])
+        door.answer(.busy(retryAfter: 42, "Slow down."))
+        XCTAssertTrue(s.held)
+        clock += 42
+        XCTAssertFalse(s.held)
+        s.tick()
+        door.answer(.refused("slow down"), #"{"ok":false,"error":{"code":"rate_limited","message":"slow down"}}"#)
+        XCTAssertTrue(s.held)
+        clock += 60
+        s.tick()
+        door.answer(.unreached)
+        XCTAssertFalse(s.held)
+    }
+
+    /// FIX1 should 4 on a 501: nothing waiting is ever sent, so the watch's "Unsent words are dropped" is true.
+    func testDropSendsNothingMore() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("one", view: [:])
+        s.phrase("two", view: [:])
+        s.drop()                        // "one" is out; it may land, counted dropped all the same
+        door.ok(taken: 1)
+        s.phrase("three", view: [:])    // a late phrase is not taken on
+        clock += 700
+        s.tick()
+        XCTAssertEqual(door.calls.count, 2, "nothing after the drop")
+        XCTAssertTrue((s.waiting, s.dropped, s.heard) == (0, 2, 2))
+        XCTAssertTrue(s.idle)
+    }
+
+    /// FIX1 should 5: a call held back by a pause was never made: the same phrase and seq go when the pause ends, with no
+    /// "not reached" note and no backoff.
+    func testHeldCallGoesAgainWithTheSameSeq() {
+        let s = sender()
+        var open = true
+        s.canSend = { open }
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("wait", view: [:])
+        open = false
+        door.answer(.held)
+        XCTAssertNil(s.note)
+        s.tick()
+        XCTAssertEqual(door.calls.count, 2, "nothing while the pause lasts")
+        open = true
+        s.tick()
+        XCTAssertEqual(door.calls.count, 3)
+        XCTAssertEqual(int(door.last, "seq"), 1)
+        XCTAssertEqual(str(door.last, "text"), "wait")
     }
 
     func testA429WaitsItsRetryAfter() {

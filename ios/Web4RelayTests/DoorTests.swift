@@ -116,6 +116,26 @@ final class MappingTests: XCTestCase {
         XCTAssertNil(old["text"])
     }
 
+    /// FIX1 must 1: two prompts whose words differ only where the watch folds to "?" are refused on the phone, never sent
+    /// as the other entry; exact duplicates send the same words, so either place is fine.
+    func testLookAlikePromptsAreRefusedNeverSentAsTheOther() {
+        var n = NonceBook()
+        for (a, b, tapped) in [("Send the \u{20AC} report", "Send the \u{A3} report", "Send the ? report"),
+                               ("Call Ren\u{E9}e", "Call Ren\u{E8}e", "Call Ren?e"),
+                               ("Done \u{1F44D}", "Done \u{1F44E}", "Done ?")] {
+            XCTAssertEqual(watchASCII(a, cap: 300), tapped)
+            XCTAssertEqual(watchASCII(b, cap: 300), tapped)
+            let menu = PromptMenu(texts: ["Where are we?", a, b], version: "0a1b2c3d4e5f")
+            XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 1, kind: 3, id: "", text: tapped), cards: [:], menu: menu, nonces: &n),
+                           .refuse(DoorStep.lookAlike), a)
+        }
+        let dup = PromptMenu(texts: ["Same words", "Other", "Same words"], version: "0a1b2c3d4e5f")
+        guard case .door(_, let args, _) = DoorStep.step(for: WatchAction(seq: 2, kind: 3, id: "", text: "Same words"),
+                                                         cards: [:], menu: dup, nonces: &n) else { return XCTFail() }
+        XCTAssertEqual(args["fromMenu"], AnyHashable(0))
+        XCTAssertNotEqual(DoorStep.lookAlike, DoorStep.menuChanged, "not the resync line: the menu did not change")
+    }
+
     func testMenuAndItsVersionFromTheSync() {
         let with = Data(#"{"prompts":[{"label":"A","hint":"","text":"Say A"},{"label":"B","hint":"","text":"Say B"}],"promptsVersion":"abc123abc123"}"#.utf8)
         XCTAssertEqual(PromptMenu.from(syncResult: with), PromptMenu(texts: ["Say A", "Say B"], version: "abc123abc123"))
@@ -178,9 +198,9 @@ final class PaceTests: XCTestCase {
             worst = max(worst, window.count)
             worstBackground = max(worstBackground, window.filter { !$0.pressed }.count)
         }
-        XCTAssertLessThanOrEqual(worst, 60, "never more than the dispatcher's 60 in any minute")
-        XCTAssertGreaterThan(worst, 50, "presses still go on top of a full background")
-        XCTAssertLessThanOrEqual(worstBackground, 50)
+        XCTAssertLessThanOrEqual(worst, 58, "never more than 58: a margin of 2 under the dispatcher's 60 (FIX1 should 6)")
+        XCTAssertGreaterThan(worst, 48, "presses still go on top of a full background")
+        XCTAssertLessThanOrEqual(worstBackground, 48)
         XCTAssertGreaterThanOrEqual(made.filter(\.pressed).count, 90, "his presses find about 10 a minute")
     }
 
@@ -222,6 +242,48 @@ final class PaceTests: XCTestCase {
         _ = p.note(off, at: t2)
         XCTAssertEqual(p.until.timeIntervalSince(t2), 600, accuracy: 0.001, "an ok starts over at 10 minutes")
         XCTAssertTrue(p.note(.unpaired, at: t2), "only a 401 forgets the credential")
+    }
+
+    /// FIX1 should 2: opening the app (or a new pairing) clears a 501's wait so the phone asks now; the doubling stays,
+    /// and a 429's wait is never cleared.
+    func testOpeningTheAppTriesNowInsideA501() {
+        var p = DoorPause()
+        let t = Date()
+        _ = p.note(.switchedOff, at: t)
+        XCTAssertTrue(p.off(at: t.addingTimeInterval(5)))
+        p.tryNow()
+        XCTAssertTrue(p.open(at: t.addingTimeInterval(5)))
+        XCTAssertFalse(p.off(at: t.addingTimeInterval(5)))
+        _ = p.note(.switchedOff, at: t.addingTimeInterval(5))
+        XCTAssertEqual(p.until.timeIntervalSince(t.addingTimeInterval(5)), 1200, accuracy: 0.001, "the doubling is kept")
+        var q = DoorPause()
+        _ = q.note(.busy(retryAfter: 42, "Slow down."), at: t)
+        _ = q.note(.switchedOff, at: t)
+        q.tryNow()
+        XCTAssertFalse(q.open(at: t.addingTimeInterval(41)), "a 429 still waits its Retry-After")
+        XCTAssertEqual(q.line, "Slow down.")
+        XCTAssertTrue(q.open(at: t.addingTimeInterval(42)))
+    }
+
+    /// FIX1 should 3: a press refused by the phone's own budget is answered alone; it pauses no other call.
+    func testAPressWithNoRoomPausesNothing() {
+        var p = DoorPause()
+        let t = Date()
+        XCTAssertFalse(p.note(CallBudget.full, at: t))
+        XCTAssertTrue(p.open(at: t), "sync and talk go on")
+        XCTAssertEqual(CallBudget.full.ack.code, 1)
+        XCTAssertEqual(CallBudget.full.ack.line, "The watch has used its calls for this minute. Try again soon.")
+        // the old answer, a made-up 429, paused every call
+        _ = p.note(.busy(retryAfter: 30, "x"), at: t)
+        XCTAssertFalse(p.open(at: t))
+    }
+
+    /// FIX1 should 5: a call that waited for room and found a pause is never made: `.held`, answered as not reached.
+    func testAHeldCallIsNeverMadeAndPausesNothing() {
+        var p = DoorPause()
+        XCTAssertFalse(p.note(.held, at: Date()))
+        XCTAssertTrue(p.open(at: Date()))
+        XCTAssertEqual(DoorOutcome.held.ack.code, 2)
     }
 }
 

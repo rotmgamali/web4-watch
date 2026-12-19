@@ -42,10 +42,12 @@ final class TalkSender {
     private(set) var road = Road.talk
     private(set) var heard = 0, sent = 0, taken = 0, dropped = 0
     private(set) var note: String?          // the door's last plain sentence, or why words wait
-    private(set) var switchedOff = false    // watch_say answered 501 too: the watch is off for this account
     private(set) var talk = TalkSender.newTalk()
     var waiting: Int { queue.reduce(0) { $0 + $1.phrases } + (thought?.phrases ?? 0) }
     var idle: Bool { ended && queue.isEmpty && thought == nil && !busy }
+    /// Words wait because the door asked the phone to (a 429, its rate limit, the 60 an hour), not because it is unreached.
+    var held: Bool { now() < heldUntil }
+    private var heldUntil = Date.distantPast
 
     private var nextSeq = 0
     private var queue: [Item] = []
@@ -74,6 +76,7 @@ final class TalkSender {
     }
 
     func phrase(_ text: String, view: [String: String]) {
+        guard !ended else { return }   // after `end` or `drop` no word is taken on (the watch was told they are not sent)
         heard += 1
         if road == .talk {
             queue.append(Item(op: "phrase", text: text, view: view, made: now(), last: now(), phrases: 1))
@@ -88,6 +91,16 @@ final class TalkSender {
         ended = true
         if road == .talk { queue.append(Item(op: "end", why: why, made: now(), last: now())) } else { closeThought() }
         pump()
+    }
+
+    /// The watch is off for this account (a 501): nothing waiting is ever sent, so the watch's "not sent" stays true.
+    /// Counted as dropped; this sender is done. A call already out may still land: counted dropped all the same.
+    func drop() {
+        dropped += waiting
+        queue = []
+        thought = nil
+        ended = true
+        onChange?()
     }
 
     /// Once a second: close a quiet thought, drop phrases older than 10 minutes, retry when due.
@@ -115,6 +128,10 @@ final class TalkSender {
     private func pump() {
         defer { onChange?() }
         guard !busy, now() >= retryAt, canSend(), !queue.isEmpty else { return }
+        if road == .talk, superseded, queue[0].op == "start" {   // not landed yet: going now would close the newer talk
+            fallBack()
+            guard !queue.isEmpty else { return }
+        }
         if road == .say { return pumpSay() }
         if queue[0].seq == nil { queue[0].seq = nextSeq }
         let item = queue[0]
@@ -154,20 +171,26 @@ final class TalkSender {
         case .refused where TalkSender.noTalkDoor.contains(error.code ?? ""):
             fallBack()
         case .refused(let m) where error.code == "rate_limited" && item.op != "start":
-            retryAt = now().addingTimeInterval(60)   // the door's bound is a minute's: wait and keep the phrase
-            note = m
+            hold(60, m)   // the door's bound is a minute's: wait and keep the phrase
         case .refused(let m):
             note = m
             if item.op == "start" { fallBack() } else { dropped += queue.removeFirst().phrases }
         case .busy(let wait, let m):
-            retryAt = now().addingTimeInterval(wait)
-            note = m
+            hold(wait, m)
         case .unreached, .late:
             retry()
+        case .held:
+            break   // never made: it goes when the pause ends (canSend)
         case .unpaired:
             note = "Not paired with your account"
         }
         pump()
+    }
+
+    private func hold(_ wait: TimeInterval, _ m: String) {
+        retryAt = now().addingTimeInterval(wait)
+        heldUntil = retryAt
+        note = m
     }
 
     private func delivered() {
@@ -234,9 +257,7 @@ final class TalkSender {
         let t = now()
         says.removeAll { t.timeIntervalSince($0) >= 3600 }
         guard says.count < TalkSender.sayPerHour else {
-            retryAt = says[0].addingTimeInterval(3600)
-            note = "60 messages from the watch this hour: words wait on the phone"
-            return
+            return hold(says[0].addingTimeInterval(3600).timeIntervalSince(t), "60 messages from the watch this hour: words wait on the phone")
         }
         if queue[0].nonce == nil { queue[0].nonce = UUID().uuidString }   // a retry is the same message
         var args: [String: AnyHashable] = ["text": queue[0].text, "nonce": queue[0].nonce!]
@@ -255,24 +276,22 @@ final class TalkSender {
             says.append(now())
             backoff = 2
             note = nil
-            switchedOff = false
         case .refused where code == "unknown_card":
             queue[0].view?["cardHandle"] = nil   // the card is gone; the words still go
         case .refused(let m) where code == "rate_limited":
-            retryAt = now().addingTimeInterval(300)
-            note = m
+            hold(300, m)
         case .refused(let m):
             dropped += queue.removeFirst().phrases
             note = m
         case .busy(let wait, let m):
-            retryAt = now().addingTimeInterval(wait)
-            note = m
-        case .switchedOff:
-            switchedOff = true
+            hold(wait, m)
+        case .switchedOff:   // the phone drops what waits and stops the talk (Relay.settle): nothing more is sent
             retryAt = now().addingTimeInterval(60)
             note = DoorOutcome.offLine
         case .unreached, .late:
             retry()
+        case .held:
+            break
         case .unpaired:
             note = "Not paired with your account"
         }

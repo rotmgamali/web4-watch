@@ -32,7 +32,10 @@ final class Relay: NSObject, ObservableObject {
         7: "Stopped: the phone cannot read the watch's sound",
         8: "Stopped: speech failed on your phone",
         9: "Stopped: live talk is off in Web4 Relay",
-        10: "Stopped: an hour is the most for one talk"]
+        10: "Stopped: an hour is the most for one talk",
+        11: "Words wait on your phone until Web4 is ready",
+        12: "Stopped: Web4 has not turned the watch on for this account. Unsent words are dropped.",
+        13: "Stopped: a newer talk took over. Its words went as messages."]
     static let endWords: [String: String] = ["pressed": "You stopped it on the watch", "silence": "Quiet for 10 minutes",
                                              "limit": "60 minutes reached", "lost": "The watch and the phone lost each other",
                                              "battery": "The watch's battery is low or it is warm"]
@@ -114,6 +117,7 @@ final class Relay: NSObject, ObservableObject {
     private var nextSyncAt = Date.distantPast
     private var pause = DoorPause()      // a 429's wait, or the watch not switched on for this account
     private var budget = CallBudget()    // 60 calls a minute a watch, the dispatcher's bound
+    private var budgetUntil = Date.distantPast   // a call of the phone's own waits for room until then
     private var menu = PromptMenu()      // the prompt menu the watch was last sent, with its version
     private var linkSeq: UInt16 = 0   // SYNC and LINE frames
 
@@ -133,6 +137,9 @@ final class Relay: NSObject, ObservableObject {
         }
         nc.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
             self?.speech.note("phone unlocked")
+        }
+        nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.tryNow()
         }
         // The restore identifier lets iOS keep the link and relaunch the app for it.
         central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: "web4.relay.central"])
@@ -351,11 +358,12 @@ extension Relay {
                 self.credential = cred
                 self.account = .paired(name)
                 self.pairingNote = nil
+                self.pause.tryNow()   // a new pairing tries now, even inside a 501's wait
                 self.nextSyncAt = .distantPast
                 if self.link == .paired { self.gate.reset(); self.sync() }
             case .refused(let m), .busy(_, let m): self.pairingNote = m
             case .switchedOff: self.pairingNote = DoorOutcome.offLine
-            case .unpaired, .unreached, .late: self.pairingNote = "Web4 could not be reached. Try again."
+            case .unpaired, .unreached, .late, .held: self.pairingNote = "Web4 could not be reached. Try again."
             }
         }
     }
@@ -377,6 +385,14 @@ extension Relay {
             nextSyncAt = .distantPast
         }
         if Date() >= nextSyncAt { sync() }
+    }
+
+    /// He opened the app: if the watch is off for this account, ask once now (Web4 may have turned it on since).
+    private func tryNow() {
+        guard account == .switchedOff else { return }
+        pause.tryNow()
+        nextSyncAt = .distantPast
+        sync()
     }
 
     private func sync() {
@@ -521,7 +537,19 @@ extension Relay {
         if case .switchedOff = outcome {   // not on the watch's switch: say so, keep the pairing, call again only later
             account = .switchedOff
             nextSyncAt = pause.until
+            dropWords()
         }
+    }
+
+    /// The watch is off for this account: no word waits to be sent later (the app may be ended, the switch may stay off),
+    /// so the watch's line can say they are not sent and be true. A live talk stops with that line (why 12).
+    private func dropWords() {
+        senders.forEach { $0.drop() }
+        finishing.forEach { $0.cancel() }
+        finishing = []
+        guard liveStream != nil else { return }
+        live?.cancel()
+        stopTalk(12)
     }
 
     /// Every call runs inside background time, so the Bluetooth event that woke the app can finish it. A watch's call
@@ -529,9 +557,13 @@ extension Relay {
     private func callDoor(_ command: String, _ args: [String: AnyHashable], credential: String?, deadline: TimeInterval? = nil,
                           pressed: Bool = false, done: @escaping (DoorOutcome, Data?) -> Void) {
         if credential != nil, let wait = budget.take(at: Date(), pressed: pressed) {
-            if pressed { return done(.busy(retryAfter: wait, "The watch has used its calls for this minute. Try again soon."), nil) }
+            if pressed { return done(CallBudget.full, nil) }   // answers this press; pauses no other call
+            budgetUntil = max(budgetUntil, Date().addingTimeInterval(wait))
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-                self?.callDoor(command, args, credential: credential, deadline: deadline, done: done)
+                guard let self else { return }
+                // a 429 or a 501 that came while it waited holds it too: never made, its caller waits for the pause
+                guard self.pause.open(at: Date()) else { return done(.held, nil) }
+                self.callDoor(command, args, credential: credential, deadline: deadline, done: done)
             }
             return
         }
@@ -548,6 +580,7 @@ extension Relay {
 extension Relay {
     private func openTalk(_ s: UInt8, _ format: UInt8) {
         guard talkAllowed else { return refuseTalk(s, 9) }
+        guard !pause.off(at: Date()) else { return refuseTalk(s, 12) }   // the watch is off for this account: no words kept
         guard let live = LiveTalk.onDevice(format: format) else { return refuseTalk(s, 7) }
         let sender = TalkSender(call: { [weak self] command, args, done in
             guard let self else { return }
@@ -639,7 +672,7 @@ extension Relay {
         self.live = nil
         liveStream = nil
         talk.on = false
-        talk.lastStop = "A newer talk took over from this one. Its words went as messages."
+        talk.lastStop = Relay.talkWords[13]!
         finishing.append(live)
         let sender = senders.last
         live.end { [weak self, weak live] in
@@ -647,6 +680,11 @@ extension Relay {
             self?.finishing.removeAll { $0 === live }
             self?.talk.words = ""
         }
+        var st = status()   // the reason first (the watch shows a state 2's text), then the CLOSE
+        st.state = 2
+        st.why = 13
+        st.text = talk.lastStop
+        sendTalk(st, now: true)
         perform(router.talkStopped(s))
     }
 
@@ -667,8 +705,10 @@ extension Relay {
         let sender = senders.last
         var st = TalkStatus(state: 1, why: 0, heard: sender?.heard ?? 0, sent: sender?.sent ?? 0, taken: sender?.taken ?? 0,
                             text: String((talk.words.isEmpty ? lastPhrase : talk.words).suffix(24)))
+        // held by a 429, the door's rate limit or the 60 a minute: say the words wait (a 501 stops the talk: why 12)
+        let held = !pause.open(at: Date()) || Date() < budgetUntil || sender?.held == true
         if credential == nil { st.state = 3; st.why = 5 }
-        else if sender?.switchedOff == true || account == .switchedOff { st.state = 3; st.why = 6 }
+        else if held { st.state = 3; st.why = 11 }   // text stays his words (PIPE.md); the line is the why's
         return st
     }
 
