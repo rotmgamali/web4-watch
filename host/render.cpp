@@ -1,5 +1,7 @@
-// Off-device pictures: the watch's own screen code (src/web4_ui.cpp, the fake store, the art) drawn by
-// the same LVGL into a 240x240 RGB565 buffer, one raw file per screen. host/render.sh builds and runs it.
+// Off-device pictures: the watch's own screen code (src/web4_ui.cpp, the real backend web4_backend.cpp, the
+// demo rows, the art) drawn by the same LVGL into a 240x240 RGB565 buffer, one raw file per screen.
+// First every screen as it is with no watch door (empty), then the same screens after "demo on".
+// host/render.sh builds and runs it.
 #include <lvgl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +20,17 @@ static int shots = 0;
 
 void web4HwLog(const char *line) { fprintf(stderr, "%s\n", line); }
 void web4HwBuzz(Web4Buzz b) { fprintf(stderr, "BUZZ %d\n", (int)b); }
+void web4HwWifiSetup() { fprintf(stderr, "WIFI SETUP\n"); }
+void web4HwSelfTest() { fprintf(stderr, "SELFTEST\n"); }
+// The link, as the pictures need it: a linked phone whose app answers, and every ACT acknowledged at once.
+static Web4Conn hostConn = WEB4_LINKED;
+static int pendingAck = -1;
+Web4Conn web4LinkConn() { return hostConn; }
+bool web4LinkSendAct(uint16_t seq, uint8_t, const char *, const char *)
+{
+    pendingAck = seq;
+    return hostConn == WEB4_LINKED;
+}
 
 static uint32_t tick() { return fakeMs; }
 
@@ -32,6 +45,10 @@ static void advance(uint32_t ms)
 {
     for (uint32_t t = 0; t < ms; t += 10) {
         fakeMs += 10;
+        if (pendingAck >= 0 && t == 500) {  // the phone answers half a second later
+            web4OnAck((uint16_t)pendingAck, 0);
+            pendingAck = -1;
+        }
         web4BackendLoop(fakeMs);
         web4UiLoop();
         lv_timer_handler();
@@ -71,63 +88,94 @@ int main(int argc, char **argv)
 
     web4BackendBegin();
     web4Copy(web4Store.clock, "9:41");  // what main.cpp writes from the clock chip on the watch
-    web4Copy(web4Store.date, "Friday 18 December");
+    web4Copy(web4Store.date, "Friday 18 December UTC");
     web4Store.battery = 82;
+    web4Copy(web4Store.sys, "Version 0.3.0 (4), build 00000000\nBattery 82%, 4.02 V\n\nPhone: paired, Web4 Relay app answers. "
+                            "Pipe in 12 out 12, MTU 247. Notifications: on\n\nWi-Fi: none saved: tap Set up Wi-Fi\n\n"
+                            "Update: no check yet\nSelf-test: PMU ok, touch ok, haptic ok, accel BMA423, RTC ok, art ok, charge limit 125 mA");
     web4Touch();
     web4UiBegin();
     advance(200);
-    // the same check the watch's self-test makes: card art at (8,230) is the plain page colour
-    const uint16_t *card = (const uint16_t *)web4Art(WEB4_ART_CARD)->data;
-    if (card[230 * 240 + 8] != web4To565(8, 230, 0x16, 0x16, 0x1F)) {
-        fprintf(stderr, "ART CHECK fail px=%04x\n", card[230 * 240 + 8]);
+    int bad = web4ArtCheck();  // the same check the watch's self-test makes
+    if (bad) {
+        fprintf(stderr, "ART CHECK fail bad_px=%d of 16\n", bad);
         return 1;
     }
-    puts("ART CHECK ok");
+    puts("ART CHECK ok (16 px)");
 
-    snap("home");
+    // ---- empty: what the watch shows with a phone linked and no watch door yet ----
+    snap("empty-home");
     web4UiShow(WEB4_SCR_NEEDS);
-    snap("needs-you");
+    snap("empty-needs-you");
     web4UiShow(WEB4_SCR_NOW);
-    snap("now");
+    snap("empty-now");
     web4UiShow(WEB4_SCR_PROMPTS);
-    snap("prompts");
+    snap("empty-prompts");
+    web4UiShow(WEB4_SCR_WATCH);
+    snap("empty-watch");
+    web4UiShow(WEB4_SCR_HOME);
+    web4UiShow(WEB4_SCR_LISTEN);
+    advance(3000);
+    snap("empty-listening");
+    web4UiPressSingle();
+    snap("empty-you-said");
+    web4UiPressSingle();
+    web4OnNotification("com.apple.MobileSMS", "Sam", "Running 5 min late \xE2\x80\x94 sorry!", WEB4_BUZZ_KNOW);
+    advance(50);
+    snap("empty-notification");
+    web4UiShow(WEB4_SCR_HOME);
+    hostConn = WEB4_NO_APP;
+    advance(50);
+    snap("empty-home-open-the-app");
+    web4UiShow(WEB4_SCR_NOLINK);
+    snap("empty-no-connection-app");
+    hostConn = WEB4_NO_LINK;
+    advance(50);
+    web4UiShow(WEB4_SCR_HOME);
+    snap("empty-home-no-connection");
+    web4UiShow(WEB4_SCR_NOLINK);
+    snap("empty-no-connection");
+    hostConn = WEB4_LINKED;
+
+    // ---- demo: after the serial command "demo on" ----
+    web4DemoSet(true);
+    web4UiShow(WEB4_SCR_HOME);
+    snap("demo-home");
+    web4UiShow(WEB4_SCR_NEEDS);
+    snap("demo-needs-you");
+    web4UiShow(WEB4_SCR_NOW);
+    snap("demo-now");
+    web4UiShow(WEB4_SCR_PROMPTS);
+    snap("demo-prompts");
     web4UiShow(WEB4_SCR_CARD, 0);
-    snap("card");
+    snap("demo-card");
     web4UiScrollCard(150);
-    snap("card-scrolled");
+    snap("demo-card-scrolled");
     web4UiScrollCard(1000);
-    snap("card-end");
+    snap("demo-card-end");
     web4UiShow(WEB4_SCR_REPLIES, 0);
-    snap("card-replies");
+    snap("demo-card-replies");
     web4UiShow(WEB4_SCR_CARD, 0);
     web4UiDemoUndo();
     advance(600);  // the slide back to Needs you
-    snap("answer-undo");
-    advance(6000);  // let it send and the "Sent" bar go, so later pictures are not under it
+    snap("demo-answer-undo");
+    advance(2450);  // the undo window ends: it goes out; the demo acknowledges at once, so "Sent"
+    snap("demo-sent");
+    advance(6000);  // let the "Sent" bar go, so later pictures are not under it
     web4UiShow(WEB4_SCR_CARD, 1);  // card 0 was answered and left the list: card 1 is now the payment
-    snap("card-phone-only");
+    snap("demo-card-phone-only");
     web4UiShow(WEB4_SCR_PHONE);
-    snap("open-on-phone");
+    snap("demo-open-on-phone");
     web4UiShow(WEB4_SCR_CARD, 101);
-    snap("now-item");
+    snap("demo-now-item");
     web4UiShow(WEB4_SCR_HOME);
     web4UiShow(WEB4_SCR_LISTEN);
     advance(6000);
-    snap("listening");
+    snap("demo-listening");
     web4UiPressSingle();
-    snap("you-said");
+    snap("demo-you-said");
     web4UiPressSingle();  // back to Home, the words dropped
-    web4Copy(web4Store.line.from, "Calendar");
-    web4Copy(web4Store.line.text, "Team call in 10 minutes.");
-    web4UiShow(WEB4_SCR_NOTICE);
-    snap("notification");
     web4UiShow(WEB4_SCR_LOCKED);
-    snap("locked");
-    web4Store.conn = WEB4_NO_LINK;
-    web4Touch();
-    web4UiShow(WEB4_SCR_NOLINK);
-    snap("no-connection");
-    web4UiShow(WEB4_SCR_HOME);
-    snap("home-no-connection");
+    snap("demo-locked-never-called");
     return 0;
 }

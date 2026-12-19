@@ -48,7 +48,7 @@ if a.no_serve:
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 os.chdir(www)
-srv = http.server.ThreadingHTTPServer(("0.0.0.0", a.port), http.server.SimpleHTTPRequestHandler)
+srv = http.server.ThreadingHTTPServer((a.ip, a.port), http.server.SimpleHTTPRequestHandler)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 print("serving", www, "at", base, "(Ctrl-C stops)")
 srv.serve_forever()

@@ -1,5 +1,5 @@
-# The iPhone relay app, built UNSIGNED on GitHub's hosted Mac (AltServer signs it on Andrew's Mac).
-# Manual only: hosted Mac minutes are Andrew's money, so no push starts a run. Needs no secret.
+# The iPhone relay app, built UNSIGNED on GitHub's hosted Mac (AltServer signs it on the owner's Mac).
+# Manual only: hosted Mac minutes cost money, so no push starts a run. Needs no secret.
 name: ios-relay
 on:
   workflow_dispatch:
