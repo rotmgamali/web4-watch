@@ -830,6 +830,10 @@ static bool pmuReachable()
     return false;
 }
 
+// The update's download runs on this task and repaints its progress under check()'s frame: 8 KB overflowed on the
+// first paint (FAULTS 436). 16 KB, in internal memory like every task stack (flash writes switch the cache off).
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
 void setup()
 {
     otaTlsToPsram();  // before any secure connection; never changed afterwards
