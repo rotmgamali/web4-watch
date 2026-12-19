@@ -8,7 +8,6 @@
 #include <ESP_I2S.h>
 #include <esp_heap_caps.h>
 #include <esp_partition.h>
-#include <freertos/idf_additions.h>
 #include <opus.h>
 #include "web4_talk.h"
 #include "web4_ble.h"
@@ -23,6 +22,11 @@
 static const int16_t MIC_GAIN = 10;          // 20 dB, the maker's own figure for this microphone (LilyGoLib AudioDevice.h,
                                             // legacy path); `talk test` prints the peak and clipped counts to tune it
 static const size_t PCM_N = 320;             // 20 ms at 16 kHz
+// The encode task's stack (FAULTS 437). Need, from update 17's ELF: 11,648 bytes on its deepest path (silk_encode_frame_FIX
+// alone 9,504: two silk_nsq_state copies, fixed locals the pseudo-stack does not take), plus the task wrapper, a ROM
+// memcpy and an interrupt's frame: about 12.5 KB. 16 KB leaves about 3.8 KB; `talk_stack_min` prints what is left.
+// Internal memory, never PSRAM: a flash write (NVS: Bluetooth bonds, the seen list) switches the cache off.
+static const uint32_t TALK_STACK = 16384;
 static const uint32_t BAR_EVERY_MS = 250, LINE_EVERY_MS = 10000, STOPPED_SHOW_MS = 10000, TEST_MS = 10000;
 
 static I2SClass mic;
@@ -32,7 +36,7 @@ static uint8_t *ringBuf;                     // PSRAM, 2 s of frames
 static TalkRing ring;
 static SemaphoreHandle_t lock;               // the ring, between the encode task and the loop
 static TaskHandle_t task;
-static bool taskCaps;                        // made with ...WithCaps: deleted only with vTaskDeleteWithCaps (talk read, must 2)
+static uint32_t talkStackMin;                // the encode task's stack never used, bytes, read before it is deleted
 static volatile bool running, taskDone, micOn, testMode;
 static volatile uint32_t pkts, pktBytes, encErr, micShort, clipped, encUsSum, encUsMax;
 static volatile int16_t peak;
@@ -107,7 +111,7 @@ static void encodeTask(void *)
     memset(slot, 0, sizeof(slot));
     memset(pkt, 0, sizeof(pkt));
     taskDone = true;
-    vTaskSuspend(NULL);  // micAndEncoderOff deletes it: a task made WithCaps cannot free its own buffers (talk read, must 2)
+    vTaskSuspend(NULL);  // micAndEncoderOff deletes it once it is off both cores (talk read, must 2)
 }
 
 // ---------- start and stop ----------
@@ -119,9 +123,9 @@ static void micAndEncoderOff()
         for (uint32_t t0 = millis(); task && !(taskDone && eTaskGetState(task) == eSuspended) && millis() - t0 < 1000;) delay(5);
     }
     if (task) {
+        talkStackMin = uxTaskGetStackHighWaterMark(task);
         if (taskDone && eTaskGetState(task) == eSuspended) {
-            if (taskCaps) vTaskDeleteWithCaps(task);  // the control block (internal) and the PSRAM stack both freed
-            else vTaskDelete(task);
+            vTaskDelete(task);  // its control block and stack are freed
         } else {
             Serial.println("TALK task_stuck (not deleted)");  // never deleted mid-run: it may hold the ring's lock
         }
@@ -182,16 +186,10 @@ static bool micAndEncoderOn(bool test)
     testMode = test;
     running = true;
     taskDone = false;
-    // Core 0, beside NimBLE's host (higher priority) and away from the screen's loop on core 1. The stack is in PSRAM
-    // when the framework allows it (libopus works on its own pseudo-stack, malloc'd once, in PSRAM by the 4 KB rule).
+    // Core 0, beside NimBLE's host (higher priority) and away from the screen's loop on core 1. libopus's arrays are on
+    // its own pseudo-stack (malloc'd once, PSRAM by the 4 KB rule); its fixed locals are on this stack (FAULTS 437).
     task = nullptr;
-    BaseType_t ok = xTaskCreatePinnedToCoreWithCaps(encodeTask, "talk", 8192, NULL, 3, &task, 0, MALLOC_CAP_SPIRAM);
-    const char *stackIn = "psram";
-    taskCaps = ok == pdPASS;
-    if (ok != pdPASS) {
-        ok = xTaskCreatePinnedToCore(encodeTask, "talk", 8192, NULL, 3, &task, 0);
-        stackIn = "internal";
-    }
+    BaseType_t ok = xTaskCreatePinnedToCore(encodeTask, "talk", TALK_STACK, NULL, 3, &task, 0);
     if (ok != pdPASS) {
         running = false;
         taskDone = true;
@@ -200,7 +198,7 @@ static bool micAndEncoderOn(bool test)
         micAndEncoderOff();
         return false;
     }
-    Serial.printf("TALK mic on encoder=%d bytes stack=%s per_frame=%u ring=%u\n", sz, stackIn, perFrame, ring.cap);
+    Serial.printf("TALK mic on encoder=%d bytes stack=internal stack_bytes=%u per_frame=%u ring=%u\n", sz, (unsigned)TALK_STACK, perFrame, ring.cap);
     return true;
 }
 
@@ -218,11 +216,12 @@ static void setBar(Web4TalkMode m, const char *text)
 static void heapLine(const char *what)
 {
     // every caller is the loop task (the BLE frames are taken from a queue in bleLoop), so NULL is the loop's own stack
-    Serial.printf("TALK %s frames=%u lost=%u credit=%u pkts=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u\n",
+    Serial.printf("TALK %s frames=%u lost=%u credit=%u pkts=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u talk_stack_min=%u\n",
                   what, (unsigned)framesSent, (unsigned)ring.droppedTotal, (unsigned)bleTalkCredit(), (unsigned)pkts,
                   (unsigned)(pkts ? encUsSum / pkts : 0), (unsigned)encUsMax, (unsigned)micShort, (unsigned)encErr,
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                  (unsigned)(task ? uxTaskGetStackHighWaterMark(task) : talkStackMin));
 }
 
 static void stopTalk(TalkStop why)
@@ -344,10 +343,11 @@ void web4TalkLoop()
         micAndEncoderOff();
         setBar(WEB4_TALK_OFF, "");
         // internal_free here against the start line's: equal on a second run (the task's buffers are freed, must 2)
-        Serial.printf("TALK test frames=%u bytes=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u peak=%d clipped=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u\n",
+        Serial.printf("TALK test frames=%u bytes=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u peak=%d clipped=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u talk_stack_min=%u\n",
                       (unsigned)p, (unsigned)b, (unsigned)(p ? s / p : 0), (unsigned)mx, (unsigned)sh, (unsigned)er, pk, (unsigned)cl,
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
-                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                      (unsigned)talkStackMin);
         heap_caps_monitor_local_minimum_free_size_stop();
     }
     if (!live) {
