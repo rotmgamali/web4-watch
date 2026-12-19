@@ -8,7 +8,7 @@
 //   - text is plain ASCII (the watch's font has no curly quotes, dashes or accents);
 //   - copy text in with web4Copy() so it is always cut and terminated;
 //   - after any change, call web4Touch() so the screens redraw.
-// main.cpp writes only the device part (clock, battery). No sound is ever in the store.
+// main.cpp writes only the device part (clock, battery); web4_talk.cpp writes the talk bar. No sound is ever in the store.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -97,6 +97,20 @@ struct Web4Result {        // the phone's answer to one send: bumped once per se
     uint8_t why;           // when not ok: the Web4Why below
 };
 
+enum Web4TalkMode : uint8_t {  // the bar on every page while a talk is on (design section 4)
+    WEB4_TALK_OFF = 0,          // no bar
+    WEB4_TALK_LIVE,             // green: the microphone is on and the words are reaching the team
+    WEB4_TALK_AMBER,            // live, but the words are waiting somewhere (text says where)
+    WEB4_TALK_STOPPED,          // red, the microphone already off: text says why, for 10 s
+};
+
+struct Web4TalkBar {
+    Web4TalkMode mode;
+    uint8_t level;              // the microphone's own sound level 0-100 (no phone needed); updated without web4Touch
+    uint16_t heard, sent, taken;  // as the phone's TALK reports them
+    char text[100];             // his last words (ASCII), or where the words are, or why it stopped
+};
+
 struct Web4Store {
     // filled by the backend
     Web4Card cards[WEB4_MAX_CARDS];
@@ -113,7 +127,7 @@ struct Web4Store {
     bool overdue;          // linked, but no SYNC for 3 x nextPollSec: Home says "Open the phone app"
     char asOf[8];          // the watch's clock when the last SYNC was taken
     Web4Conn conn;
-    char heard[512];       // words heard so far while listening (live), then the final words
+    Web4TalkBar talk;      // web4_talk.cpp (the pictures: host/render.cpp)
     bool demo;             // true while the fake fills the store: the screens say "demo"
     Web4Result result;     // "Sent" is shown only from here, never on the tap
     // filled by main.cpp
@@ -144,10 +158,7 @@ enum Web4ActKind : uint8_t {  // numbers are on the wire too (PIPE.md ACT kind)
     WEB4_ACT_CARD_ANSWER = 1,  // id = card handle, text = the choice: "yes", "no", or the option's number "1".."3"
     WEB4_ACT_CARD_PHONE,       // id = card: put this card on his phone
     WEB4_ACT_PROMPT,           // text = the prompt, word for word
-    WEB4_ACT_RECORD_START,     // id = the card being read, or "" (start listening)
-    WEB4_ACT_RECORD_STOP,      // stop listening; the backend finishes web4Store.heard
-    WEB4_ACT_RECORD_CANCEL,    // drop what was heard, send nothing
-    WEB4_ACT_SAY,              // text = words he confirmed; id = the card they answer, or ""
+    WEB4_ACT_SAY = 7,          // text = words to say (a reply); id = the card they answer, or "" (4-6 were listening, gone)
 };
 
 struct Web4Action {

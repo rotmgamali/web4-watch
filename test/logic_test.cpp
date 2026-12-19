@@ -1,4 +1,4 @@
-// Host check of src/web4_logic.h, web4_pipe.h, web4_ancs.h and web4_sync.h. Run on a build box after the firmware build
+// Host check of src/web4_logic.h, web4_pipe.h, web4_ancs.h, web4_sync.h and web4_talk.h. Run on a build box after the firmware build
 // (for ArduinoJson): g++ -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/logic_test.cpp -o /tmp/lt && /tmp/lt
 #include <assert.h>
 #include <stdio.h>
@@ -9,6 +9,7 @@
 #include "web4_ancs.h"
 #include "web4_store.h"
 #include "web4_sync.h"
+#include "web4_talk.h"
 #include "sync_example.h"
 
 static Web4Store st, st2;  // big: kept off the stack
@@ -466,6 +467,161 @@ int main()
         assert(web4ZoneOffset("America/Phoenix", start, off) && off == -420);  // no daylight time there
         assert(web4ZoneOffset("Asia/Makassar", start, off) && off == 480 && !web4ZoneOffset("Asia/Tokyo", start, off) && off == 0);
         assert(web4DaysFromCivil(1970, 1, 1) == 0 && web4DaysFromCivil(2000, 3, 1) == 11017);
+    }
+
+    // ---------- live talk (PIPE.md "Target 4") ----------
+    {
+        // packets per DATA: 3 at MTU 247 (184 bytes), 2 at 185, none at 23 (should 2 of the v1d read: refuse the talk)
+        assert(web4TalkPerFrame(247) == 3 && web4TalkPerFrame(185) == 2 && web4TalkPerFrame(23) == 0);
+        assert(web4TalkPerFrame(7 + 1 + 61) == 1 && web4TalkPerFrame(7 + 1 + 60) == 0 && web4TalkPerFrame(512) == 3);
+        uint8_t slot[TALK_SLOT], pkt[TALK_PKT_MAX + 1];
+        size_t used = 0;
+        for (int i = 0; i < 3; i++) {
+            memset(pkt, 0x10 + i, sizeof(pkt));
+            assert(web4TalkAppend(slot, used, pkt, 60));
+        }
+        assert(used == 183 && slot[0] == 60 && slot[1] == 0x10 && slot[61] == 60 && slot[62] == 0x11 && slot[122] == 60);
+        assert(!web4TalkAppend(slot, used, pkt, 1));        // a 4th never fits: more than 3 is unreadable to the phone
+        size_t u2 = 0;
+        assert(!web4TalkAppend(slot, u2, pkt, 61) && !web4TalkAppend(slot, u2, pkt, 0) && u2 == 0);
+
+        // the ring: oldest dropped when full, lost = dropped since the last frame sent, saturating at 255 on the wire
+        static uint8_t rb[64 * TALK_SLOT];
+        TalkRing ring;
+        ring.begin(rb, 34);
+        uint8_t out[1 + TALK_SLOT], fr[247];
+        assert(ring.peek(out, sizeof(out)) == 0);
+        for (int i = 0; i < 36; i++) {  // 36 frames into 34 places: frames 0 and 1 dropped
+            uint8_t s3[3] = {1, (uint8_t)i, 0};
+            ring.push(s3, 3);
+        }
+        assert(ring.count == 34 && ring.droppedTotal == 2 && ring.droppedSince == 2);
+        size_t n2 = ring.peek(out, sizeof(out));
+        assert(n2 == 4 && out[0] == 2 && out[2] == 2);       // lost 2, then the oldest kept frame (frame 2)
+        ring.pop();
+        assert(ring.peek(out, sizeof(out)) == 4 && out[0] == 0 && out[2] == 3);  // lost resets once a frame went
+        for (int i = 0; i < 400; i++) {
+            uint8_t s3[3] = {1, 9, 9};
+            ring.push(s3, 3);
+        }
+        assert(ring.peek(out, sizeof(out)) == 4 && out[0] == 255 && ring.droppedSince > 255);  // saturates
+        // DATA as it goes on stream 1: one credit per DATA; none left means nothing is sent and the frame waits
+        PipeCredits cr;
+        cr.grant(32);
+        int sentN = 0;
+        while (ring.count && cr.take()) {
+            size_t m = ring.peek(out, sizeof(out));
+            size_t fl = web4PipeBuild(fr, sizeof(fr), 1, PIPE_DATA, (uint16_t)(1 + sentN), out, m);
+            assert(fl == 4 + m && fl <= 247 - 3 && fr[0] == 1 && fr[1] == PIPE_DATA);
+            ring.pop();
+            sentN++;
+        }
+        assert(sentN == 32 && ring.count == 2 && !cr.take());
+        // a whole Opus frame at MTU 247: header 4 + lost 1 + 3 x 61 = 188, inside the 244 a notification carries
+        used = 0;
+        for (int i = 0; i < 3; i++) assert(web4TalkAppend(slot, used, pkt, 60));
+        ring.wipe();
+        ring.push(slot, used);
+        assert(ring.peek(out, sizeof(out)) == 184 && web4PipeBuild(fr, sizeof(fr), 1, PIPE_DATA, 1, out, 184) == 188);
+        ring.pop();
+        bool zero = true;  // a sent frame's bytes are gone from the ring
+        for (size_t i = 0; i < sizeof(rb); i++) zero = zero && rb[i] == 0;
+        assert(zero);
+
+        // TALK = 11 and VIEW = 12 on the link stream
+        const uint8_t talk[] = {0xFF, PIPE_TALK, 0, 7, 1, 0, 0, 12, 0, 11, 0, 9, 'h', 'i'};
+        TalkState ts;
+        assert(web4PipeParse(talk, sizeof(talk), f) && web4PipeTalk(f, ts));
+        assert(ts.state == 1 && ts.heard == 12 && ts.sent == 11 && ts.taken == 9 && !strcmp(ts.text, "hi"));
+        const uint8_t talkShort[] = {0xFF, PIPE_TALK, 0, 0, 1, 0, 0, 1, 0, 1, 0}, talkOn1[] = {1, PIPE_TALK, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+        const uint8_t talkBadState[] = {0xFF, PIPE_TALK, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0};
+        assert(web4PipeParse(talkShort, sizeof(talkShort), f) && !web4PipeTalk(f, ts));
+        assert(!web4PipeParse(talkOn1, sizeof(talkOn1), f));
+        assert(web4PipeParse(talkBadState, sizeof(talkBadState), f) && !web4PipeTalk(f, ts));
+        size_t vn = web4PipeView(fr, sizeof(fr), 5, 1, "evt_1a2b");
+        assert(vn == 4 + 3 + 8 && fr[0] == 0xFF && fr[1] == PIPE_VIEW && fr[4] == 5 && fr[5] == 1 && fr[6] == 8 && !memcmp(fr + 7, "evt_1a2b", 8));
+        assert(web4PipeParse(fr, vn, f) && f.type == PIPE_VIEW);
+        assert(web4PipeView(fr, sizeof(fr), 0, 255, "") == 7 && fr[6] == 0);
+        assert(web4PipeView(fr, sizeof(fr), 5, 1, std::string(129, 'a').c_str()) == 0);
+
+        // the stop rules
+        TalkRules r;
+        r.begin(1000);
+        assert(r.check(1000, true, 80, false) == TALK_GO);
+        assert(r.check(1000, false, 80, false) == TALK_STOP_LINK);
+        assert(r.check(1000 + TALK_STALL_MS, true, 80, false) == TALK_STOP_GAVE_UP && !r.doorStop);  // no frame for 3 s
+        r.onAccepted(3500);
+        assert(r.check(4000, true, 80, false) == TALK_GO);
+        assert(r.check(4000, true, 10, false) == TALK_STOP_BATTERY && r.check(4000, true, 10, true) == TALK_GO);
+        assert(r.check(4000, true, -1, false) == TALK_GO);  // no battery reading: never stopped for it
+        TalkState t = {};
+        t.state = TALK_PHONE_LIVE;
+        t.heard = 3;
+        t.sent = 1;
+        r.onTalk(t, 4000);
+        char line[100];
+        assert(web4TalkBarWords(r, 4000, "my words", line, sizeof(line)) == false && !strcmp(line, "my words"));
+        assert(web4TalkBarWords(r, 9001, "", line, sizeof(line)) && !strcmp(line, "Phone holding 2"));  // 5 s behind
+        r.onAccepted(34000);
+        assert(r.check(34001, true, 80, false) == TALK_STOP_GAVE_UP && r.doorStop);  // 30 s heard but not sent
+        web4TalkStopLine(TALK_STOP_GAVE_UP, r, true, "", line, sizeof(line));
+        assert(!strcmp(line, "Stopped: Web4 not reached. 2 phrases waiting."));
+        t.state = TALK_PHONE_HELD;  // words stay on the phone: no "not reached" stop
+        t.why = 5;
+        r.onTalk(t, 34001);
+        assert(r.check(34001, true, 80, false) == TALK_GO);
+        assert(web4TalkBarWords(r, 34001, "", line, sizeof(line)) && !strncmp(line, "Words stay on your phone", 24));
+        // quiet: 10 minutes with no new word stops it; a word restarts the clock
+        TalkRules q;
+        q.begin(0);
+        for (uint32_t now = 0; now < TALK_QUIET_MS; now += 1000) q.onAccepted(now);
+        q.onAccepted(TALK_QUIET_MS);
+        assert(q.check(TALK_QUIET_MS - 1, true, 80, false) == TALK_GO && q.check(TALK_QUIET_MS, true, 80, false) == TALK_STOP_QUIET);
+        TalkState w = {};
+        w.state = TALK_PHONE_LIVE;
+        strcpy(w.text, "hello");
+        q.onTalk(w, TALK_QUIET_MS - 1);
+        assert(q.check(TALK_QUIET_MS, true, 80, false) == TALK_GO);
+        // the cap: 60 minutes on the watch itself
+        q.onAccepted(TALK_CAP_MS);
+        q.onTalk(w, TALK_CAP_MS);
+        strcpy(w.text, "more");
+        q.onTalk(w, TALK_CAP_MS);
+        assert(q.check(TALK_CAP_MS, true, 80, false) == TALK_STOP_CAP);
+        web4TalkStopLine(TALK_STOP_CAP, q, true, "", line, sizeof(line));
+        assert(!strcmp(line, "Stopped: 60 minutes. Double press to go on."));
+        // the phone stops it (state 2): its own sentence, else the table's
+        w.state = TALK_PHONE_STOP;
+        w.why = 1;
+        w.text[0] = 0;
+        q.onTalk(w, 10);
+        assert(q.check(10, true, 80, false) == TALK_STOP_PHONE);
+        web4TalkStopLine(TALK_STOP_PHONE, q, true, "", line, sizeof(line));
+        assert(!strcmp(line, "Stopped: unlock your phone"));
+        web4TalkStopLine(TALK_STOP_PHONE, q, true, "Stopped: something new", line, sizeof(line));
+        assert(!strcmp(line, "Stopped: something new"));
+        web4TalkStopLine(TALK_STOP_GAVE_UP, TalkRules(), false, "", line, sizeof(line));
+        assert(!strcmp(line, "Stopped: phone out of reach"));
+        // the CLOSE reason only for the watch's own stops
+        assert(web4TalkCloseReason(TALK_STOP_PRESSED) == 0 && web4TalkCloseReason(TALK_STOP_QUIET) == 4 && web4TalkCloseReason(TALK_STOP_CAP) == 5);
+        assert(web4TalkCloseReason(TALK_STOP_GAVE_UP) == 6 && web4TalkCloseReason(TALK_STOP_BATTERY) == 7);
+        assert(web4TalkCloseReason(TALK_STOP_PHONE) == -1 && web4TalkCloseReason(TALK_STOP_LINK) == -1 && web4TalkCloseReason(TALK_STOP_MTU) == -1);
+        // the fallback road: taken stays 0, so "team not reading" never shows
+        TalkRules fb;
+        fb.begin(0);
+        TalkState s0 = {};
+        s0.state = TALK_PHONE_LIVE;
+        s0.heard = s0.sent = 4;
+        fb.onTalk(s0, 0);
+        assert(!web4TalkBarWords(fb, 120000, "x", line, sizeof(line)));
+        s0.taken = 2;
+        fb.onTalk(s0, 120000);
+        assert(web4TalkBarWords(fb, 180000, "x", line, sizeof(line)) && !strcmp(line, "Sent, team not reading"));
+        fb.onDropped(3, 180000);
+        s0.taken = 4;
+        fb.onTalk(s0, 180000);
+        assert(web4TalkBarWords(fb, 185000, "x", line, sizeof(line)) && !strcmp(line, "Sound gaps"));
+        assert(!web4TalkBarWords(fb, 190001, "x", line, sizeof(line)));
     }
 
     puts("logic_test: all passed");

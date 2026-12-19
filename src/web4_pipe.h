@@ -8,7 +8,8 @@
 
 enum PipeType : uint8_t { PIPE_OPEN = 1, PIPE_DATA = 2, PIPE_CLOSE = 3, PIPE_CREDIT = 4, PIPE_PING = 5, PIPE_PONG = 6,
                           PIPE_ACT = 7, PIPE_ACK = 8, PIPE_LINE = 9,   // 7-9: v1c additions, PIPE.md "Additions (v1c)"
-                          PIPE_SYNC = 10 };                            // v1d, PIPE.md "Additions (v1d)"
+                          PIPE_SYNC = 10,                              // v1d, PIPE.md "Additions (v1d)"
+                          PIPE_TALK = 11, PIPE_VIEW = 12 };            // live talk, PIPE.md "Target 4"
 static const size_t PIPE_HDR = 4;
 static const uint8_t PIPE_STREAMS = 2;        // streams 0 and 1
 static const uint8_t PIPE_PING_STREAM = 0xFF; // PING and PONG travel here and only here
@@ -31,8 +32,8 @@ inline bool web4PipeParse(const uint8_t *b, size_t n, PipeFrame &f)
     f.seq = (uint16_t)((b[2] << 8) | b[3]);
     f.data = b + PIPE_HDR;
     f.len = n - PIPE_HDR;
-    if (f.type < PIPE_OPEN || f.type > PIPE_SYNC) return false;
-    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC travel on the link stream only
+    if (f.type < PIPE_OPEN || f.type > PIPE_VIEW) return false;
+    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC, TALK, VIEW travel on the link stream only
     return link ? f.stream == PIPE_PING_STREAM : f.stream < PIPE_STREAMS;
 }
 

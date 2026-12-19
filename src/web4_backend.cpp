@@ -3,7 +3,7 @@
 // the answer to each send (ACK) and, since v1d, the watch door's watch_sync answer (SYNC): the cards, the Now
 // list, the prompt menu, the CEO's line and the zone. Before the first SYNC the lists are empty and say so;
 // made-up rows appear only after "demo on" (web4_fake.cpp), and "demo off" brings the last SYNC back.
-// No sound: the watch opens no microphone and streams nothing; "heard" is filled only by the demo.
+// No sound here: live talk (web4_talk.cpp) streams the microphone to the phone on its own stream.
 #include <stdio.h>
 #include <stdlib.h>
 #include "web4_store.h"
@@ -184,7 +184,6 @@ void web4DemoSet(bool on)
     // Both ways start from an empty store: the made-up rows never mix with real ones.
     web4Store.nCards = web4Store.nNow = web4Store.nPrompts = 0;
     web4Store.waiting = 0;
-    web4Store.heard[0] = 0;
     web4Store.line.from[0] = web4Store.line.text[0] = 0;
     web4Store.line.buzz = WEB4_BUZZ_NONE;
     web4Store.demo = on;
@@ -255,11 +254,7 @@ void web4Emit(const Web4Action &a)
         if (isSend(a.kind)) postResult(a.kind, true, WEB4_WHY_OK);  // the demo's own made-up acknowledgement
         return;
     }
-    if (a.kind == WEB4_ACT_RECORD_CANCEL) {
-        web4Store.heard[0] = 0;
-        web4Touch();
-    }
-    if (!isSend(a.kind)) return;  // listening: no microphone in v1c, nothing to send
+    if (!isSend(a.kind)) return;
     uint16_t seq = ++actSeq;
     // Only to an app that answers: with it closed the owner hears "open the phone app" at once, not after 10 s.
     Web4Conn lc = web4LinkConn();

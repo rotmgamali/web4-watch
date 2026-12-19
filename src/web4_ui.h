@@ -12,9 +12,7 @@ enum Web4Screen {
     WEB4_SCR_PROMPTS,
     WEB4_SCR_WATCH,     // the watch itself: version, Bluetooth, Wi-Fi setup, self-test (the fifth swipe)
     WEB4_SCR_CARD,      // one card (or a Now item) read in full
-    WEB4_SCR_REPLIES,   // likely replies to the open card
-    WEB4_SCR_LISTEN,
-    WEB4_SCR_SAID,
+    WEB4_SCR_REPLIES,   // likely replies to the open card (0-6 are PIPE.md VIEW's page numbers; the rest are "Other")
     WEB4_SCR_NOTICE,
     WEB4_SCR_LOCKED,
     WEB4_SCR_PHONE,     // "Open on your phone"
@@ -22,14 +20,16 @@ enum Web4Screen {
     WEB4_SCR_COUNT
 };
 
-static const uint32_t WEB4_LISTEN_MAX_S = 60;  // listening stops by itself after this (a guess to tune)
-
 void web4UiBegin();        // build every screen; LVGL and its display must be up
 void web4UiLoop();         // redraw from the store when it changed
-void web4UiPressSingle();  // side button once: stop listening, else back to Home
-void web4UiPressDouble();  // side button twice: start listening, from any screen
+void web4UiPressSingle();  // side button once: back to Home (never stops a talk)
+void web4UiPressDouble();  // side button twice: start or stop live talk, from any screen but Locked
 void web4UiLock();         // show Locked. v1c never calls it: no code is stored and no unlock exists (never a trap)
 Web4Screen web4UiCurrent();
+// What he is looking at, for live talk's VIEW (PIPE.md): page, row (0-9 a card in Needs you, 100 + n the n-th Now
+// item, 255 none) and the open card's handle ("" when none).
+void web4UiView(uint8_t &page, uint8_t &row, const char *&id);
+void web4UiTalkLevel();    // every loop while a talk is on: the red dot follows web4Store.talk.level (no redraw of the rest)
 const char *web4UiName(Web4Screen s);  // for the serial lines: "home", "needs", ...
 
 // For the pictures: open a screen directly. item = card or Now index for WEB4_SCR_CARD
@@ -42,3 +42,4 @@ void web4UiDemoUndo();         // show the undo bar as after pressing Approve on
 void web4HwBuzz(Web4Buzz pattern);
 void web4HwWifiSetup();  // the Watch screen's "Set up Wi-Fi": open the setup network (a press on the watch)
 void web4HwSelfTest();   // the Watch screen's "Self-test"
+void web4HwTalk(bool start);  // the double press: start live talk (web4_talk.cpp), or stop it

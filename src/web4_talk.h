@@ -1,0 +1,295 @@
+// Live talk's pure parts (PIPE.md "Target 4: live talk"), so test/logic_test.cpp checks them on any computer:
+// how many Opus packets ride in one DATA, the ring of encoded frames with its `lost` count, the TALK and VIEW
+// frames, the stop rules and the words on the bar. The microphone, the encoder and the radio are in web4_talk.cpp.
+// Sound is never kept: a frame's bytes are zeroed when it is sent, dropped or the talk ends.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "web4_pipe.h"
+
+static const uint8_t PIPE_TARGET_TALK = 4, TALK_FORMAT_OPUS = 1;
+static const size_t TALK_PKT_MAX = 60;                     // 20 ms at a fixed 24 kbit/s
+static const uint8_t TALK_PKTS_MAX = 3;                    // PIPE.md: 1 to 3 packets per DATA, never more
+static const size_t TALK_SLOT = TALK_PKTS_MAX * (1 + TALK_PKT_MAX);  // one DATA's packets, without the lost byte
+static const uint32_t TALK_QUIET_MS = 600000;              // the pen's ruling: 10 minutes with no new word
+static const uint32_t TALK_CAP_MS = 3600000;               // the pen's ruling: 60 minutes a talk
+static const uint32_t TALK_STALL_MS = 3000;                // no frame accepted this long: the phone is not taking sound
+static const uint32_t TALK_DOOR_MS = 30000;                // heard but not sent this long (phone state 1): Web4 not reached
+static const int TALK_BATTERY_LOW = 10;                    // percent, on battery (a guess at the number, design §4)
+
+// CLOSE reasons the watch sends on a talk stream (PIPE.md).
+enum TalkClose : uint8_t { TALK_CLOSE_PRESSED = 0, TALK_CLOSE_QUIET = 4, TALK_CLOSE_CAP = 5, TALK_CLOSE_GAVE_UP = 6, TALK_CLOSE_BATTERY = 7 };
+
+// Packets per DATA at this ATT MTU; 0: no talk can start (MTU 23 gives 16 bytes, not one packet).
+inline uint8_t web4TalkPerFrame(uint16_t mtu)
+{
+    size_t room = web4PipeMaxPayload(mtu);
+    if (room < 1 + 1 + TALK_PKT_MAX) return 0;
+    size_t k = (room - 1) / (1 + TALK_PKT_MAX);
+    return k > TALK_PKTS_MAX ? TALK_PKTS_MAX : (uint8_t)k;
+}
+
+// Adds one packet as len(1) packet to a DATA being built; false if it does not fit or is not a packet.
+inline bool web4TalkAppend(uint8_t *slot, size_t &used, const uint8_t *pkt, size_t n)
+{
+    if (!slot || !pkt || n < 1 || n > TALK_PKT_MAX || used + 1 + n > TALK_SLOT) return false;
+    slot[used] = (uint8_t)n;
+    memcpy(slot + used + 1, pkt, n);
+    used += 1 + n;
+    return true;
+}
+
+// Encoded DATA frames waiting for credit. When full, the OLDEST is dropped and counted; `lost` is what was dropped
+// since the last frame sent (saturating at 255 on the wire). The caller holds a lock around each call.
+struct TalkRing {
+    uint8_t *buf = nullptr;    // cap * TALK_SLOT bytes, the owner's (PSRAM on the watch)
+    uint16_t len[64] = {};
+    uint8_t cap = 0, head = 0, count = 0;
+    uint32_t droppedSince = 0, droppedTotal = 0, pushed = 0;
+    void begin(uint8_t *b, uint8_t c)
+    {
+        buf = b;
+        cap = c > 64 ? 64 : c;
+        wipe();
+    }
+    void wipe()
+    {
+        if (buf) memset(buf, 0, (size_t)cap * TALK_SLOT);
+        memset(len, 0, sizeof(len));
+        head = count = 0;
+        droppedSince = droppedTotal = pushed = 0;
+    }
+    uint8_t *at(uint8_t i) { return buf + (size_t)((head + i) % cap) * TALK_SLOT; }
+    void push(const uint8_t *p, size_t n)
+    {
+        if (!buf || !cap || n > TALK_SLOT) return;
+        if (count == cap) {  // full: the oldest goes
+            memset(at(0), 0, TALK_SLOT);
+            head = (head + 1) % cap;
+            count--;
+            droppedSince++;
+            droppedTotal++;
+        }
+        uint8_t i = (head + count) % cap;
+        memcpy(buf + (size_t)i * TALK_SLOT, p, n);
+        len[i] = (uint16_t)n;
+        count++;
+        pushed++;
+    }
+    // The oldest frame as DATA's payload: lost(1) then its packets. 0 when the ring is empty or out is too small.
+    size_t peek(uint8_t *out, size_t cap2) const
+    {
+        if (!count || !out) return 0;
+        size_t n = len[head];
+        if (cap2 < 1 + n) return 0;
+        out[0] = droppedSince > 255 ? 255 : (uint8_t)droppedSince;
+        memcpy(out + 1, buf + (size_t)head * TALK_SLOT, n);
+        return 1 + n;
+    }
+    void pop()  // after the peeked frame was sent
+    {
+        if (!count) return;
+        memset(at(0), 0, TALK_SLOT);
+        len[head] = 0;
+        head = (head + 1) % cap;
+        count--;
+        droppedSince = 0;
+    }
+};
+
+// TALK = 11, phone to watch: state(1) why(1) heard(2) sent(2) taken(2) text (UTF-8, cut to fit).
+enum TalkPhone : uint8_t { TALK_PHONE_NONE = 0, TALK_PHONE_LIVE = 1, TALK_PHONE_STOP = 2, TALK_PHONE_HELD = 3 };
+struct TalkState {
+    uint8_t state, why;
+    uint16_t heard, sent, taken;
+    char text[100];
+};
+inline bool web4PipeTalk(const PipeFrame &f, TalkState &t)
+{
+    if (f.type != PIPE_TALK || f.len < 8 || f.data[0] > TALK_PHONE_HELD) return false;
+    t.state = f.data[0];
+    t.why = f.data[1];
+    t.heard = (uint16_t)((f.data[2] << 8) | f.data[3]);
+    t.sent = (uint16_t)((f.data[4] << 8) | f.data[5]);
+    t.taken = (uint16_t)((f.data[6] << 8) | f.data[7]);
+    size_t n = f.len - 8 < sizeof(t.text) - 1 ? f.len - 8 : sizeof(t.text) - 1;
+    memcpy(t.text, f.data + 8, n);
+    t.text[n] = 0;
+    return true;
+}
+
+// VIEW = 12, watch to phone: page(1) row(1) idlen(1) id; seq ignored. 0 when it cannot be built.
+inline size_t web4PipeView(uint8_t *out, size_t cap, uint8_t page, uint8_t row, const char *id)
+{
+    size_t idlen = id ? strlen(id) : 0;
+    if (idlen > 128 || !out || cap < PIPE_HDR + 3 + idlen) return 0;
+    uint8_t p[3 + 128] = {page, row, (uint8_t)idlen};
+    if (idlen) memcpy(p + 3, id, idlen);
+    return web4PipeBuild(out, cap, PIPE_PING_STREAM, PIPE_VIEW, 0, p, 3 + idlen);
+}
+
+// Why a talk ended, as the watch's own record and serial line (`TALK stop why=<n>`): the CLOSE reason when the
+// watch sent one (0, 4, 5, 6, 7), else 8 the phone stopped it (TALK state 2), 9 the phone closed the stream,
+// 10 the link dropped, 11 the microphone or encoder did not start, 12 the link is too small for sound.
+enum TalkStop : uint8_t {
+    TALK_GO = 255,
+    TALK_STOP_PRESSED = 0,
+    TALK_STOP_QUIET = 4,
+    TALK_STOP_CAP = 5,
+    TALK_STOP_GAVE_UP = 6,  // no frame accepted for 3 s, or Web4 not reached for 30 s
+    TALK_STOP_BATTERY = 7,
+    TALK_STOP_PHONE = 8,
+    TALK_STOP_PHONE_CLOSED = 9,
+    TALK_STOP_LINK = 10,
+    TALK_STOP_MIC = 11,
+    TALK_STOP_MTU = 12,
+};
+
+// The clocks of one talk. All times are the caller's milliseconds.
+struct TalkRules {
+    uint32_t startMs = 0, wordMs = 0, acceptMs = 0, behindMs = 0, unreadMs = 0, gapMs = 0;
+    bool doorStop = false;  // the last stop by the rules was "Web4 not reached" (both are close reason 6)
+    TalkState phone = {};
+    uint32_t textHash = 0, lastDropped = 0;
+    void begin(uint32_t now)
+    {
+        startMs = wordMs = acceptMs = now;
+        behindMs = unreadMs = gapMs = 0;
+        doorStop = false;
+        memset(&phone, 0, sizeof(phone));
+        textHash = 0;
+        lastDropped = 0;
+    }
+    static uint32_t hash(const char *s)
+    {
+        uint32_t h = 2166136261u;
+        for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u;
+        return h;
+    }
+    void onTalk(const TalkState &t, uint32_t now)  // a new word is a new phrase or changed words forming
+    {
+        uint32_t h = hash(t.text);
+        if (t.heard != phone.heard || (h != textHash && t.text[0])) wordMs = now;
+        textHash = h;
+        phone = t;
+        bool behind = t.state == TALK_PHONE_LIVE && t.heard > t.sent;
+        if (!behind) behindMs = 0;
+        else if (!behindMs) behindMs = now | 1;
+        bool unread = t.taken > 0 && t.sent > t.taken;  // taken 0: the fallback road, nobody confirms reading
+        if (!unread) unreadMs = 0;
+        else if (!unreadMs) unreadMs = now | 1;
+    }
+    void onAccepted(uint32_t now) { acceptMs = now; }
+    void onDropped(uint32_t totalDropped, uint32_t now)
+    {
+        if (totalDropped != lastDropped) gapMs = now | 1;
+        lastDropped = totalDropped;
+    }
+    // The first rule that ends the talk, or TALK_GO. batteryPct < 0: no battery reading (on USB).
+    TalkStop check(uint32_t now, bool linkHeld, int batteryPct, bool charging)
+    {
+        doorStop = false;
+        if (!linkHeld) return TALK_STOP_LINK;
+        if (phone.state == TALK_PHONE_STOP) return TALK_STOP_PHONE;
+        if (now - startMs >= TALK_CAP_MS) return TALK_STOP_CAP;
+        if (now - acceptMs >= TALK_STALL_MS) return TALK_STOP_GAVE_UP;
+        doorStop = behindMs && now - behindMs >= TALK_DOOR_MS;
+        if (doorStop) return TALK_STOP_GAVE_UP;
+        if (now - wordMs >= TALK_QUIET_MS) return TALK_STOP_QUIET;
+        if (batteryPct >= 0 && batteryPct <= TALK_BATTERY_LOW && !charging) return TALK_STOP_BATTERY;
+        return TALK_GO;
+    }
+};
+
+// The CLOSE reason the watch sends for a stop, or -1 when it sends none (the phone stopped it, or the link is gone).
+inline int web4TalkCloseReason(TalkStop s)
+{
+    return s == TALK_STOP_PRESSED || s == TALK_STOP_QUIET || s == TALK_STOP_CAP || s == TALK_STOP_GAVE_UP || s == TALK_STOP_BATTERY ? (int)s : -1;
+}
+
+// The phone's sentences for TALK state 2 and 3 (PIPE.md); the phone's own text is used for a why not listed.
+inline const char *web4TalkPhoneLine(uint8_t why)
+{
+    switch (why) {
+    case 1: return "Stopped: unlock your phone";
+    case 2: return "Stopped: allow speech in Web4 Relay";
+    case 3: return "Stopped: speech is not available on your phone";
+    case 4: return "Stopped: your phone is setting up speech. Try again in a minute.";
+    case 5: return "Words stay on your phone: pair Web4 Relay with your account";
+    case 6: return "Words stay on your phone: the watch is switched off for this account";
+    case 7: return "Stopped: the phone cannot read the watch's sound";
+    case 8: return "Stopped: speech failed on your phone";
+    case 9: return "Stopped: live talk is off in Web4 Relay";
+    case 10: return "Stopped: an hour is the most for one talk";
+    default: return nullptr;
+    }
+}
+
+// The plain line for a stop (none for his own press). phoneText is the phone's TALK text (already ASCII).
+inline void web4TalkStopLine(TalkStop s, const TalkRules &r, bool linkHeld, const char *phoneText, char *out, size_t cap)
+{
+    if (!out || !cap) return;
+    const char *t = "";
+    switch (s) {
+    case TALK_STOP_QUIET: t = "Stopped: quiet for 10 minutes"; break;
+    case TALK_STOP_CAP: t = "Stopped: 60 minutes. Double press to go on."; break;
+    case TALK_STOP_GAVE_UP:
+        if (r.doorStop) {
+            unsigned w = r.phone.heard > r.phone.sent ? r.phone.heard - r.phone.sent : 0;
+            snprintf(out, cap, "Stopped: Web4 not reached. %u phrase%s waiting.", w, w == 1 ? "" : "s");
+            return;
+        }
+        t = linkHeld ? "Stopped: open the phone app" : "Stopped: phone out of reach";
+        break;
+    case TALK_STOP_BATTERY: t = "Stopped: battery low"; break;
+    case TALK_STOP_PHONE: {
+        const char *l = web4TalkPhoneLine(r.phone.why);
+        t = phoneText && phoneText[0] ? phoneText : l ? l : "Stopped by your phone";
+        break;
+    }
+    case TALK_STOP_PHONE_CLOSED: t = "Stopped: the phone ended the talk"; break;
+    case TALK_STOP_LINK: t = "Stopped: phone out of reach"; break;
+    case TALK_STOP_MIC: t = "Stopped: the microphone did not start"; break;
+    case TALK_STOP_MTU: t = "Not started: the link to your phone is too small for sound. Open Web4 Relay and try again."; break;
+    default: break;
+    }
+    snprintf(out, cap, "%s", t);
+}
+
+// What the bar says while a talk is live: false green (text = his last words, or "Listening"), true amber (text =
+// where the words are). words is the phone's text, already ASCII.
+inline bool web4TalkBarWords(const TalkRules &r, uint32_t now, const char *words, char *out, size_t cap)
+{
+    if (!out || !cap) return false;
+    const TalkState &p = r.phone;
+    if (p.state == TALK_PHONE_HELD) {
+        const char *l = web4TalkPhoneLine(p.why);
+        snprintf(out, cap, "%s", l ? l : "Words stay on your phone");
+        return true;
+    }
+    if (r.behindMs && now - r.behindMs >= 5000) {
+        snprintf(out, cap, "Phone holding %u", (unsigned)(p.heard - p.sent));
+        return true;
+    }
+    if (r.unreadMs && now - r.unreadMs >= 60000) {
+        snprintf(out, cap, "Sent, team not reading");
+        return true;
+    }
+    if (r.gapMs && now - r.gapMs < 10000) {
+        snprintf(out, cap, "Sound gaps");
+        return true;
+    }
+    snprintf(out, cap, "%s", words && words[0] ? words : "Listening");
+    return false;
+}
+
+// ---------- the watch's side (web4_talk.cpp), called from main.cpp ----------
+void web4TalkLoop();      // every loop: frames out, VIEW, the stop rules, the bar
+bool web4TalkLive();      // a talk is on: Wi-Fi stays off, the screen never goes dark, no sleep
+void web4TalkTest();      // serial "talk test": 10 s of microphone through the encoder, no link, counts printed
+void web4TalkSelfTest();  // one SELFTEST line: the microphone driver and the talk flag
+// ... and provided by main.cpp:
+void web4HwTalkStarting();  // Wi-Fi off for the whole talk
+void web4HwTalkEnded();     // Wi-Fi may come back

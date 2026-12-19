@@ -4,14 +4,9 @@
 #include <stdio.h>
 #include "web4_store.h"
 
-static const char *DEMO_WORDS[] = {"Ask", "the", "team", "to", "finish", "the", "quarterly", "report", "by",
-                                   "Friday", "and", "send", "me", "the", "draft."};
-static const int DEMO_WORD_COUNT = sizeof(DEMO_WORDS) / sizeof(DEMO_WORDS[0]);
 static const uint32_t DEMO_NOTICE_AT_MS = 45000;  // one phone notification after boot, to feel the buzz
 
-static bool listening = false;
-static int wordsShown = 0;
-static uint32_t nextWordMs = 0, replyAtMs = 0, startedMs = 0, lastNowMs = 0;
+static uint32_t replyAtMs = 0, startedMs = 0, lastNowMs = 0;
 static bool noticeDone = false;
 static char replyText[96];
 
@@ -63,9 +58,7 @@ static void setLine(const char *from, const char *text, Web4Buzz buzz)
 void web4DemoBegin()
 {
     // the backend has cleared the store and set demo
-    listening = false;
     noticeDone = false;
-    wordsShown = 0;
     replyAtMs = startedMs = 0;
     web4Store.conn = WEB4_LINKED;
     addCard("c1", "Finance", "9:02 am", "Approve the March invoice run?",
@@ -112,12 +105,6 @@ void web4DemoLoop(uint32_t nowMs)
 {
     if (!startedMs) startedMs = nowMs ? nowMs : 1;
     lastNowMs = nowMs;
-    if (listening && wordsShown < DEMO_WORD_COUNT && (int32_t)(nowMs - nextWordMs) >= 0) {
-        size_t len = strlen(web4Store.heard);
-        snprintf(web4Store.heard + len, sizeof(web4Store.heard) - len, "%s%s", len ? " " : "", DEMO_WORDS[wordsShown++]);
-        nextWordMs = nowMs + 450;
-        web4Touch();
-    }
     if (replyAtMs && (int32_t)(nowMs - replyAtMs) >= 0) {
         replyAtMs = 0;
         setLine("Your OS agent", replyText, WEB4_BUZZ_KNOW);
@@ -149,18 +136,6 @@ void web4DemoEmit(const Web4Action &a)
     case WEB4_ACT_PROMPT:
     case WEB4_ACT_SAY:
         replyLater("Got it. On it now.");
-        break;
-    case WEB4_ACT_RECORD_START:  // demo: no microphone is opened; made-up words appear one by one
-        listening = true;
-        wordsShown = 0;
-        web4Store.heard[0] = 0;
-        break;
-    case WEB4_ACT_RECORD_STOP:
-        listening = false;
-        break;
-    case WEB4_ACT_RECORD_CANCEL:
-        listening = false;
-        web4Store.heard[0] = 0;
         break;
     }
     web4Touch();

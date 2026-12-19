@@ -16,6 +16,17 @@ void bleWake();                 // after a light sleep: advertise again
 String bleText();               // for the Watch screen
 void bleSelfTest();             // one SELFTEST line
 
+// Live talk's stream (PIPE.md "Target 4"), used by web4_talk.cpp. Sound goes only on the held (bonded) link.
+uint16_t bleMtu();
+bool bleTalkOpen(uint8_t format);             // OPEN target 4 on stream 1; false: nothing went
+bool bleTalkSend(const uint8_t *p, size_t n);  // one DATA (lost + packets), spends a credit; false: nothing sent or spent
+uint16_t bleTalkCredit();
+void bleTalkClose(uint8_t reason);            // the watch ends the talk (PIPE.md CLOSE reasons 0, 4, 5, 6, 7)
+bool bleSendView(uint8_t page, uint8_t row, const char *id);  // VIEW = 12
+struct TalkState;
+void web4OnTalk(const TalkState &t);          // TALK = 11 from the phone (web4_talk.cpp)
+void web4OnTalkClosed(uint8_t reason);        // the phone sent CLOSE on the talk stream (web4_talk.cpp)
+
 // Called by bleLoop, defined in main.cpp.
 void web4OnPairPrompt(uint32_t pin);  // 0 when the prompt is over
 // (the notification and the pipe's ACK and LINE go to the backend: web4_store.h)

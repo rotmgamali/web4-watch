@@ -8,6 +8,7 @@
 #include "nimble/nimble/host/include/host/ble_store.h"
 #include "web4_ancs.h"
 #include "web4_pipe.h"
+#include "web4_talk.h"
 
 // PIPE.md, the contract with the Web4 Relay app.
 static const char *PIPE_SVC = "4B4B4ECA-8488-452D-B702-5F123379ECD9";
@@ -25,7 +26,9 @@ static const uint16_t ADV_FAST = 32, ADV_SLOW = 1636;  // 20 ms, 1022.5 ms
 static const uint32_t ADV_FAST_MS = 30000;
 static const uint16_t IDLE_MIN = 240, IDLE_MAX = 252, IDLE_LAT = 4, IDLE_TO = 600;  // 300-315 ms, 6 s
 static const uint16_t BUSY_MIN = 12, BUSY_MAX = 24, BUSY_LAT = 0, BUSY_TO = 200;    // 15-30 ms, 2 s
+static const uint16_t BUSY_TO_6S = 600;  // the pen's ruling 3: if the 2 s timeout is refused, ask again with 6 s
 static const uint32_t BUSY_HOLD_MS = 10000;
+static const uint8_t TALK_STREAM = 1;    // live talk's stream (PIPE.md "Target 4"); stream 0 stays the test echo
 static const uint32_t PAIR_WAIT_MS = 30000;   // the Bluetooth pairing protocol's own 30 s limit (NimBLE enforces it): a longer wait cannot help
 static const uint32_t ANCS_REPLY_MS = 3000;
 static const uint16_t TITLE_MAX = 32, MSG_MAX = 100;
@@ -53,7 +56,9 @@ static volatile uint16_t pairedOn = BLE_HS_CONN_HANDLE_NONE, confirmedOn = BLE_H
 static uint32_t rxDropped;  // counted from both tasks; a lost count is harmless
 static NimBLEAddress authAddr;
 static volatile uint32_t connAt;
-static uint32_t pairAt, fastUntil, busyUntil, pingAt, pongAt, advHoldUntil;
+static uint32_t pairAt, fastUntil, busyUntil, pingAt, pongAt, advHoldUntil, busyAskedAt;
+static uint16_t busyTo = BUSY_TO;
+static bool talkStreamOpen, mtuAsked;
 static uint8_t authFails;
 static uint16_t pingSeq;
 static bool fastAdv, busy, bleUp, bleOffForUpdate;
@@ -187,8 +192,9 @@ static void setBusy(bool b)
     if (b) busyUntil = millis() + BUSY_HOLD_MS;
     if (b == busy || conn == BLE_HS_CONN_HANDLE_NONE) return;
     busy = b;
-    if (b) server->updateConnParams(conn, BUSY_MIN, BUSY_MAX, BUSY_LAT, BUSY_TO);
+    if (b) server->updateConnParams(conn, BUSY_MIN, BUSY_MAX, BUSY_LAT, busyTo);
     else server->updateConnParams(conn, IDLE_MIN, IDLE_MAX, IDLE_LAT, IDLE_TO);
+    busyAskedAt = millis() | 1;  // bleLoop prints what the phone granted 3 s later
 }
 
 bool bleLinkHeld() { return conn != BLE_HS_CONN_HANDLE_NONE && encrypted; }
@@ -283,6 +289,10 @@ static void onFrame(const uint8_t *b, size_t n)
         Serial.printf("PIPE credit stream=%u add=%u now=%u\n", f.stream, k, (unsigned)credits[f.stream].n);
         break;
     case PIPE_CLOSE:
+        if (f.stream == TALK_STREAM && talkStreamOpen) {  // the phone ended the talk (after a TALK state 2, or refused it)
+            talkStreamOpen = false;
+            web4OnTalkClosed(f.len ? f.data[0] : 0);
+        }
         credits[f.stream].reset();
         txSeq[f.stream] = 0;  // a new stream starts at seq 0 (the app refuses an OPEN that does not)
         if (f.stream == 0) burstLeft = 0;
@@ -339,9 +349,16 @@ static void onFrame(const uint8_t *b, size_t n)
         }
         break;
     }
-    case PIPE_ACT:  // only the watch sends ACT
-        Serial.println("PIPE act_from_phone ignored");
+    case PIPE_ACT:   // only the watch sends ACT
+    case PIPE_VIEW:  // ... and VIEW
+        Serial.printf("PIPE type=%u from_phone ignored\n", f.type);
         break;
+    case PIPE_TALK: {  // live talk's state from the phone: counts and a few words, never sound
+        TalkState t;
+        if (web4PipeTalk(f, t)) web4OnTalk(t);
+        else Serial.printf("PIPE talk_bad len=%u\n", (unsigned)f.len);
+        break;
+    }
     }
 }
 
@@ -515,6 +532,9 @@ void bleLoop()
     // still holds an old bond otherwise reconnects and fails about once a second.
     if (restartAdv && (int32_t)(millis() - advHoldUntil) >= 0) {
         restartAdv = false;
+        talkStreamOpen = false;  // the talk module sees the link gone and stops the microphone
+        mtuAsked = false;
+        busyTo = BUSY_TO;
         for (auto &c : credits) c.reset();
         memset(txSeq, 0, sizeof(txSeq));
         xQueueReset(rxQ);
@@ -567,6 +587,11 @@ void bleLoop()
             setBusy(false);
             server->updateConnParams(conn, IDLE_MIN, IDLE_MAX, IDLE_LAT, IDLE_TO);
             ancsWanted = true;
+            if (mtu < 247 && !mtuAsked) {  // v1d read, should 2: at 23 no talk frame fits; ask the phone for more ourselves
+                mtuAsked = true;
+                int rc = ble_gattc_exchange_mtu(conn, nullptr, nullptr);
+                Serial.printf("BLE mtu_ask from=%u rc=%d\n", (unsigned)mtu, rc);
+            }
         } else {
             // A pairing refused or timed out on a live link. Only a bond made with no press on the watch is deleted
             // (Just Works, or one made on this link that his press did not confirm): his phone's bond is never
@@ -599,6 +624,22 @@ void bleLoop()
         mtuChanged = false;
         Serial.printf("BLE mtu=%u\n", (unsigned)mtu);  // v1d read, should 2: does iOS raise it past 23?
         pingAt = millis() - PING_EVERY_MS;
+    }
+    if (busyAskedAt && millis() - busyAskedAt > 3000) {  // what the phone granted (design section 1, piece 1)
+        busyAskedAt = 0;
+        uint16_t h = conn;
+        if (h != BLE_HS_CONN_HANDLE_NONE) {
+            NimBLEConnInfo ci = server->getPeerInfoByHandle(h);
+            uint8_t tx = 0, rx = 0;
+            ble_gap_read_le_phy(h, &tx, &rx);
+            Serial.printf("BLE params busy=%s interval=%u latency=%u timeout=%u asked_timeout=%u phy_tx=%u phy_rx=%u mtu=%u\n", busy ? "yes" : "no",
+                          ci.getConnInterval(), ci.getConnLatency(), ci.getConnTimeout(), busy ? busyTo : IDLE_TO, tx, rx, (unsigned)mtu);
+            if (busy && ci.getConnInterval() > BUSY_MAX && busyTo != BUSY_TO_6S) {  // refused: ask once more with 6 s
+                busyTo = BUSY_TO_6S;
+                server->updateConnParams(h, BUSY_MIN, BUSY_MAX, BUSY_LAT, busyTo);
+                busyAskedAt = millis() | 1;
+            }
+        }
     }
     if (bleLinkHeld() && millis() - pingAt >= PING_EVERY_MS) {
         pingAt = millis();
@@ -646,6 +687,48 @@ Web4Conn web4LinkConn()
 {
     if (!bleLinkHeld()) return WEB4_NO_LINK;
     return pongAt && millis() - pongAt < APP_GONE_MS ? WEB4_LINKED : WEB4_NO_APP;
+}
+
+// ---------- live talk (PIPE.md "Target 4"); the microphone and encoder are in web4_talk.cpp ----------
+uint16_t bleMtu() { return mtu; }
+
+bool bleTalkOpen(uint8_t format)
+{
+    credits[TALK_STREAM].reset();
+    txSeq[TALK_STREAM] = 0;  // OPEN is seq 0 (PIPE.md)
+    const uint8_t p[2] = {PIPE_TARGET_TALK, format};
+    if (!sendFrame(TALK_STREAM, PIPE_OPEN, 0, p, 2)) return false;
+    txSeq[TALK_STREAM] = 1;
+    talkStreamOpen = true;
+    setBusy(true);
+    return true;
+}
+
+bool bleTalkSend(const uint8_t *p, size_t n)
+{
+    if (!talkStreamOpen || !sendData(TALK_STREAM, p, n)) return false;
+    setBusy(true);  // 15-30 ms while sound flows, back to the idle link 10 s after the talk
+    return true;
+}
+
+uint16_t bleTalkCredit() { return talkStreamOpen ? (uint16_t)credits[TALK_STREAM].n : 0; }
+
+void bleTalkClose(uint8_t reason)
+{
+    if (!talkStreamOpen) return;
+    talkStreamOpen = false;
+    sendFrame(TALK_STREAM, PIPE_CLOSE, txSeq[TALK_STREAM], &reason, 1);
+    credits[TALK_STREAM].reset();
+    txSeq[TALK_STREAM] = 0;
+}
+
+bool bleSendView(uint8_t page, uint8_t row, const char *id)
+{
+    uint8_t out[PIPE_HDR + 3 + 128];
+    size_t n = web4PipeView(out, sizeof(out), page, row, id);
+    if (!n || !bleLinkHeld() || n > (size_t)mtu - 3 || !upChr->notify(out, n, conn)) return false;
+    upSent();
+    return true;
 }
 
 bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *text)

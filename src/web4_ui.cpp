@@ -1,5 +1,5 @@
 // The watch's screens. Layout is for 240x240; colours and type follow the Web4OS style:
-// gold means "this needs you" and nothing else, cyan is listening, green is work in flight,
+// gold means "this needs you" and nothing else, red is the microphone (live talk), green is work in flight,
 // violet is the prompt menu. The built-in font is ASCII plus LVGL's symbols: keep text plain.
 #include <lvgl.h>
 #include <stdio.h>
@@ -41,12 +41,11 @@ static lv_obj_t *cardScroll;
 static Web4Card openCard;     // a copy: the store may change while he reads
 static bool openIsNow = false;
 static lv_obj_t *repliesTitle, *repliesList;
-// listening / you said
-static lv_obj_t *listenTime, *listenWords, *listenDemo, *bars[13], *saidWords, *saidSend;
-static uint32_t listenStartMs = 0;
-static bool listening = false;
-static char listenContext[sizeof(Web4Card::id)];
-static lv_timer_t *listenTimer;
+static int openRow = 255;     // for VIEW: the card's place in Needs you (0-9) or 100 + its Now row
+// live talk's bar, over every page (design section 4); the back buttons' words move under it while it shows
+static lv_obj_t *talkBar, *talkDot, *talkText, *talkCount, *backLbl[3];
+static int nBack = 0, talkDotSize = 0;
+static bool talkOn() { return web4Store.talk.mode == WEB4_TALK_LIVE || web4Store.talk.mode == WEB4_TALK_AMBER; }
 // notice, locked, no link
 static lv_obj_t *noticeFrom, *noticeText, *noticeScroll, *lockTime, *lockDots[4], *lockHint, *nolinkText;
 static char pin[5];
@@ -213,6 +212,7 @@ static lv_obj_t *backButton(lv_obj_t *parent, lv_event_cb_t cb)
     lv_obj_add_flag(b, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_t *l = label(b, &lv_font_montserrat_14, C_SEC, LV_SYMBOL_LEFT "  Back");
     lv_obj_align(l, LV_ALIGN_LEFT_MID, 10, 0);
+    if (nBack < 3) backLbl[nBack++] = l;
     lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
     return b;
 }
@@ -314,8 +314,8 @@ static void hideOverlays()
         if (overlay[i]) lv_obj_add_flag(overlay[i], LV_OBJ_FLAG_HIDDEN);
 }
 
-static const char *const NAMES[WEB4_SCR_COUNT] = {"home", "needs", "now", "prompts", "watch", "card", "replies", "listen",
-                                                  "said", "notice", "locked", "phone", "nolink"};
+static const char *const NAMES[WEB4_SCR_COUNT] = {"home", "needs", "now", "prompts", "watch", "card", "replies",
+                                                  "notice", "locked", "phone", "nolink"};
 const char *web4UiName(Web4Screen s) { return s >= 0 && s < WEB4_SCR_COUNT ? NAMES[s] : "?"; }
 
 static void setCur(Web4Screen s)  // one serial line per page change (asked for after v0)
@@ -452,7 +452,8 @@ static void fillCard()
         wideButton(cardScroll, openCard.yes, true, 1);
         if (openCard.no[0]) wideButton(cardScroll, openCard.no, false, 2);
     } else {
-        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Answer this one on your phone.", 206);
+        // v1d read, should 5: true now. Live talk sends his words to the team with this card as what he is looking at.
+        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Press the button twice and say your answer: your team gets it with this card.", 206);
     }
     if (openCard.replies[0][0]) {
         lv_obj_t *r = button(cardScroll, "Reply", false, onReplies, NULL);
@@ -505,84 +506,75 @@ static void fillReplies()
     orSpeak(repliesList);
 }
 
-// ---------- listening ----------
-static void listenTick(lv_timer_t *)
+// ---------- live talk's bar ----------
+// Drawn from web4Store.talk (web4_talk.cpp). It takes no taps: they fall to the page under it, which keeps working.
+static void fillTalkBar()
 {
-    if (!listening) return;
-    uint32_t secs = lv_tick_elaps(listenStartMs) / 1000;
-    char t[8];
-    web4Clock(t, sizeof(t), secs);
-    setText(listenTime, t);
-    uint32_t ph = lv_tick_get() / 120;  // a slow ripple: shows the watch is listening, not a sound level
-    for (int i = 0; i < 13; i++) {
-        int h = 8 + (int)((ph + i * 3) % 7) * 4 + (6 - (i > 6 ? i - 6 : 6 - i)) * 3;
-        lv_obj_set_height(bars[i], h);
+    const Web4TalkBar &t = web4Store.talk;
+    if (t.mode == WEB4_TALK_OFF) {
+        lv_obj_add_flag(talkBar, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        bool stopped = t.mode == WEB4_TALK_STOPPED;
+        lv_color_t edge = stopped ? C_RED : t.mode == WEB4_TALK_AMBER ? C_GOLDL : C_GREEN;
+        lv_obj_set_style_bg_color(talkBar, stopped ? lv_color_hex(0x3A1418) : lv_color_hex(0x0E0E15), 0);
+        lv_obj_set_style_border_color(talkBar, edge, 0);
+        lv_obj_set_style_text_color(talkText, stopped ? C_TEXT : t.mode == WEB4_TALK_AMBER ? C_GOLDL : C_TEXT, 0);
+        // stopped: the whole line, wrapped; live: one line beside the dot and the count
+        lv_label_set_long_mode(talkText, stopped ? LV_LABEL_LONG_MODE_WRAP : LV_LABEL_LONG_MODE_CLIP);
+        lv_obj_set_width(talkText, stopped ? 224 : 150);
+        lv_obj_set_pos(talkText, stopped ? 8 : 26, 4);
+        lv_obj_set_height(talkText, stopped ? LV_SIZE_CONTENT : 15);
+        setText(talkText, t.text);
+        char c[24];
+        // taken counts only on the live road; on the fallback road (taken 0) the phone confirms "sent", never "taken"
+        if (t.taken) snprintf(c, sizeof(c), "%u " LV_SYMBOL_OK, (unsigned)t.taken);
+        else if (t.sent) snprintf(c, sizeof(c), "sent %u", (unsigned)t.sent);
+        else snprintf(c, sizeof(c), "%u", (unsigned)t.heard);
+        setText(talkCount, c);
+        lv_obj_set_style_text_color(talkCount, t.taken && t.taken == t.heard && t.sent == t.heard ? C_GREEN : C_SEC, 0);
+        if (stopped) {
+            lv_obj_add_flag(talkDot, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(talkCount, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_remove_flag(talkDot, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(talkCount, LV_OBJ_FLAG_HIDDEN);
+        }
+        lv_obj_remove_flag(talkBar, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_move_foreground(talkBar);
     }
-    if (secs >= WEB4_LISTEN_MAX_S) web4UiPressSingle();
+    for (int i = 0; i < nBack; i++) lv_obj_align(backLbl[i], LV_ALIGN_LEFT_MID, 10, t.mode == WEB4_TALK_OFF ? 0 : 10);
 }
 
-static void showHeard()
+void web4UiTalkLevel()
 {
-    const char *h = web4Store.heard;
-    size_t n = strlen(h);
-    char tail[120];
-    if (n > 100) snprintf(tail, sizeof(tail), "...%s", h + n - 97);  // the newest words; the rest is on "You said"
-    else snprintf(tail, sizeof(tail), "%s", n ? h : web4Store.demo ? "Speak now" : "No sound is recorded yet.");  // v1c read, should 5
-    setText(listenWords, tail);
-    lv_obj_set_style_text_color(listenWords, n ? C_TEXT : C_MUT, 0);
-    setText(saidWords, n ? h : "Nothing was heard.");
-    if (n) lv_obj_remove_state(saidSend, LV_STATE_DISABLED);
-    else lv_obj_add_state(saidSend, LV_STATE_DISABLED);
+    int sz = 6 + web4Store.talk.level / 12;  // 6 to 14 px: the dot swells with his voice
+    if (sz == talkDotSize) return;
+    talkDotSize = sz;
+    lv_obj_set_size(talkDot, sz, sz);
+    lv_obj_set_pos(talkDot, 13 - sz / 2, 11 - sz / 2);
 }
 
-static void startListening()
+static void buildTalkBar()
 {
-    if (web4Store.conn != WEB4_LINKED) {
-        overlayBack = cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME;
-        show(WEB4_SCR_NOLINK, true);
-        return;
-    }
-    // never a phone-only card: his voice must not answer what only the phone may answer
-    bool answerable = (cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES) && !openIsNow && !web4CardPhoneOnly(openCard);
-    web4Copy(listenContext, answerable ? openCard.id : "");
-    web4Store.heard[0] = 0;
-    listening = true;
-    listenStartMs = lv_tick_get();
-    showHeard();
-    // listenDemo stays shown: v1c records no sound (no microphone, nothing streamed), demo or not
-    show(WEB4_SCR_LISTEN, false);
-    listenTick(NULL);
-    lv_timer_resume(listenTimer);
-    web4HwBuzz(WEB4_BUZZ_KNOW);
-    Web4Action a = {WEB4_ACT_RECORD_START, listenContext, ""};
-    web4Emit(a);
-}
-
-static void stopListening()
-{
-    listening = false;
-    lv_timer_pause(listenTimer);
-    web4HwBuzz(WEB4_BUZZ_KNOW);
-    Web4Action a = {WEB4_ACT_RECORD_STOP, listenContext, ""};
-    web4Emit(a);
-    showHeard();
-    show(WEB4_SCR_SAID, false);
-}
-
-static void onStop(lv_event_t *) { stopListening(); }
-
-static void onSaidCancel(lv_event_t *)
-{
-    Web4Action a = {WEB4_ACT_RECORD_CANCEL, listenContext, ""};
-    web4Emit(a);
-    web4Store.heard[0] = 0;
-    show(WEB4_SCR_HOME, false);
-}
-
-static void onSaidSend(lv_event_t *)
-{
-    if (!web4Store.heard[0]) return;
-    sendWithUndo(WEB4_ACT_SAY, listenContext, web4Store.heard, "Sending", WEB4_SCR_HOME);
+    talkBar = plain(lv_layer_top());
+    lv_obj_remove_flag(talkBar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_pos(talkBar, 0, 0);
+    lv_obj_set_width(talkBar, 240);
+    lv_obj_set_height(talkBar, LV_SIZE_CONTENT);
+    lv_obj_set_style_min_height(talkBar, 22, 0);
+    lv_obj_set_style_pad_bottom(talkBar, 4, 0);
+    lv_obj_set_style_bg_opa(talkBar, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_side(talkBar, LV_BORDER_SIDE_BOTTOM, 0);
+    lv_obj_set_style_border_width(talkBar, 2, 0);
+    talkDot = plain(talkBar);
+    lv_obj_set_style_radius(talkDot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(talkDot, C_RED, 0);
+    lv_obj_set_style_bg_opa(talkDot, LV_OPA_COVER, 0);
+    talkText = label(talkBar, &lv_font_montserrat_12, C_TEXT, "");
+    talkCount = label(talkBar, &lv_font_montserrat_12, C_SEC, "");
+    lv_obj_align(talkCount, LV_ALIGN_TOP_RIGHT, -8, 4);
+    web4UiTalkLevel();
+    lv_obj_add_flag(talkBar, LV_OBJ_FLAG_HIDDEN);
 }
 
 // ---------- locked ----------
@@ -704,59 +696,6 @@ static void buildOverlays(lv_obj_t *scr)
     lv_obj_align(repliesTitle, LV_ALIGN_TOP_RIGHT, -16, 12);
     repliesList = list(o, 38, 202);
 
-    // listening
-    o = buildOverlay(scr, WEB4_SCR_LISTEN, WEB4_ART_LISTEN);
-    lv_obj_t *l = label(o, &lv_font_montserrat_12, C_CYAN, "LISTENING");
-    lv_obj_set_style_text_letter_space(l, 1, 0);
-    lv_obj_set_pos(l, 16, 12);
-    listenTime = label(o, &lv_font_montserrat_16, C_TEXT, "0:00");
-    lv_obj_align(listenTime, LV_ALIGN_TOP_RIGHT, -16, 9);
-    lv_obj_t *wave = plain(o);
-    lv_obj_set_size(wave, 240, 56);
-    lv_obj_set_pos(wave, 0, 40);
-    lv_obj_set_flex_flow(wave, LV_FLEX_FLOW_ROW);
-    lv_obj_set_flex_align(wave, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-    lv_obj_set_style_pad_column(wave, 5, 0);
-    for (int i = 0; i < 13; i++) {
-        bars[i] = plain(wave);
-        lv_obj_set_size(bars[i], 4, 12);
-        lv_obj_set_style_radius(bars[i], 2, 0);
-        lv_obj_set_style_bg_opa(bars[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_bg_color(bars[i], C_CYAN, 0);
-        lv_obj_set_style_bg_grad_color(bars[i], lv_color_hex(0x0891B2), 0);
-        lv_obj_set_style_bg_grad_dir(bars[i], LV_GRAD_DIR_VER, 0);
-    }
-    listenWords = wrapLabel(o, &lv_font_montserrat_16, C_TEXT, "", 208);
-    lv_obj_set_pos(listenWords, 16, 104);
-    listenDemo = wrapLabel(o, &lv_font_montserrat_12, C_GOLDL, "DEMO: no sound is recorded", 208);
-    lv_obj_set_style_text_align(listenDemo, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(listenDemo, 16, 172);
-    lv_obj_t *stop = button(o, "Stop  " LV_SYMBOL_BULLET "  or press once", false, onStop, NULL);
-    lv_obj_set_style_border_color(stop, C_CYAN, 0);
-    lv_obj_set_style_border_width(stop, 1, 0);
-    lv_obj_set_size(stop, 208, 40);
-    lv_obj_set_pos(stop, 16, 192);
-    listenTimer = lv_timer_create(listenTick, 200, NULL);
-    lv_timer_pause(listenTimer);
-
-    // you said
-    o = buildOverlay(scr, WEB4_SCR_SAID, WEB4_ART_SAID);
-    smallTitle(o, "YOU SAID");
-    lv_obj_t *sw = plain(o);
-    lv_obj_add_flag(sw, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_scroll_dir(sw, LV_DIR_VER);
-    lv_obj_set_pos(sw, 16, 36);
-    lv_obj_set_size(sw, 212, 140);
-    saidWords = wrapLabel(sw, &lv_font_montserrat_18, C_TEXT, "", 206);
-    lv_obj_set_style_text_line_space(saidWords, 3, 0);
-    lv_obj_t *row = buttonRow(o);
-    lv_obj_set_size(row, 212, 44);
-    lv_obj_set_pos(row, 14, 186);
-    lv_obj_set_flex_grow(button(row, "Cancel", false, onSaidCancel, NULL), 1);
-    saidSend = button(row, "Send", true, onSaidSend, NULL);
-    lv_obj_set_flex_grow(saidSend, 1);
-    lv_obj_set_style_bg_opa(saidSend, LV_OPA_40, LV_STATE_DISABLED);
-
     // a notification
     o = buildOverlay(scr, WEB4_SCR_NOTICE, WEB4_ART_CARD);
     noticeFrom = smallTitle(o, "");
@@ -770,6 +709,7 @@ static void buildOverlays(lv_obj_t *scr)
     lv_obj_t *ok = button(o, "OK", false, goBackOverlay, NULL);
     lv_obj_set_size(ok, 208, 44);
     lv_obj_set_pos(ok, 16, 184);
+    lv_obj_t *l;
 
     // locked
     o = buildOverlay(scr, WEB4_SCR_LOCKED, WEB4_ART_LOCKED);
@@ -905,6 +845,7 @@ void web4UiBegin()
     lv_obj_center(toastTxt);
     toastTimer = lv_timer_create(toastHide, 1500, NULL);
     lv_timer_pause(toastTimer);
+    buildTalkBar();
 
     seenResult = web4Store.result.seq;
     onTileChanged(NULL);
@@ -1027,8 +968,8 @@ static void rebuild()
         orSpeak(promptList);
     }
 
-    // listening, locked, no link
-    if (listening || cur == WEB4_SCR_SAID) showHeard();
+    // live talk's bar, locked, no link
+    fillTalkBar();
     setText(lockTime, s.clock[0] ? s.clock : "--:--");
     setText(lockHint, s.demo ? "Your code (demo: any 4 digits)" : "Enter your code");
     setText(nolinkText, s.conn == WEB4_NO_APP ? "Open Web4 Relay on your phone, then try again."
@@ -1068,8 +1009,8 @@ void web4UiLoop()
         seenLineSeq = ln.seq;
         if (ln.buzz != WEB4_BUZZ_NONE) {
             web4HwBuzz(ln.buzz);
-            // never over his own speech or the lock: the buzz alone tells him
-            if (!listening && cur != WEB4_SCR_LOCKED && cur != WEB4_SCR_SAID) {
+            // never over his talk (it would change the page he is talking about) or the lock: the buzz alone tells him
+            if (!talkOn() && cur != WEB4_SCR_LOCKED) {
                 fillNotice();
                 if (cur != WEB4_SCR_NOTICE) overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES ? cur : (cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME);
                 show(WEB4_SCR_NOTICE, false);
@@ -1081,28 +1022,37 @@ void web4UiLoop()
 // ---------- the side button ----------
 void web4UiPressSingle()
 {
-    if (listening) {
-        stopListening();
-        return;
-    }
     if (cur == WEB4_SCR_LOCKED) return;
-    if (cur == WEB4_SCR_SAID) {
-        Web4Action a = {WEB4_ACT_RECORD_CANCEL, listenContext, ""};
-        web4Emit(a);
-        web4Store.heard[0] = 0;
-    }
     show(WEB4_SCR_HOME, cur < WEB4_SCR_CARD);
 }
 
+// The same everywhere: on any page, an open card, the replies or a notification. It only starts or stops a talk.
 void web4UiPressDouble()
 {
-    if (listening || cur == WEB4_SCR_LOCKED) return;
-    startListening();
+    if (cur == WEB4_SCR_LOCKED) return;
+    if (talkOn()) {
+        web4HwTalk(false);
+        return;
+    }
+    if (web4Store.conn != WEB4_LINKED) {  // no phone app to take the sound: say so, start nothing
+        overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES || cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME;
+        show(WEB4_SCR_NOLINK, true);
+        return;
+    }
+    web4HwTalk(true);
+}
+
+void web4UiView(uint8_t &page, uint8_t &row, const char *&id)
+{
+    page = (uint8_t)cur;
+    bool card = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES;
+    row = card ? (uint8_t)openRow : 255;
+    id = card && !openIsNow ? openCard.id : "";
 }
 
 void web4UiLock()
 {
-    if (listening) stopListening();
+    if (talkOn()) web4HwTalk(false);
     pin[0] = 0;
     showPin();
     show(WEB4_SCR_LOCKED, false);
@@ -1122,6 +1072,7 @@ void web4UiShow(Web4Screen s, int item)
             int k = -1;  // a row with a card opens that card
             for (int j = 0; n.card[0] && j < web4Store.nCards && k < 0; j++)
                 if (!strcmp(web4Store.cards[j].id, n.card)) k = j;
+            openRow = item;
             if (k >= 0) {
                 openIsNow = false;
                 openCard = web4Store.cards[k];
@@ -1135,6 +1086,7 @@ void web4UiShow(Web4Screen s, int item)
         } else {
             if (item < 0 || item >= web4Store.nCards) return;
             openCard = web4Store.cards[item];
+            openRow = item;
             cardBack = WEB4_SCR_NEEDS;
         }
         fillCard();
@@ -1142,15 +1094,11 @@ void web4UiShow(Web4Screen s, int item)
         if (item >= 0 && item < web4Store.nCards && cur != WEB4_SCR_CARD) {
             openCard = web4Store.cards[item];
             openIsNow = false;
+            openRow = item;
             cardBack = WEB4_SCR_NEEDS;
             fillCard();
         }
         fillReplies();
-    } else if (s == WEB4_SCR_LISTEN) {
-        startListening();
-        return;
-    } else if (s == WEB4_SCR_SAID) {
-        showHeard();
     } else if (s == WEB4_SCR_NOTICE) {
         fillNotice();
         overlayBack = WEB4_SCR_HOME;

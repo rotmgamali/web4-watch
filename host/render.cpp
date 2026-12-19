@@ -24,6 +24,20 @@ void web4HwLog(const char *line) { fprintf(stderr, "%s\n", line); }
 void web4HwBuzz(Web4Buzz b) { fprintf(stderr, "BUZZ %d\n", (int)b); }
 void web4HwWifiSetup() { fprintf(stderr, "WIFI SETUP\n"); }
 void web4HwSelfTest() { fprintf(stderr, "SELFTEST\n"); }
+void web4HwTalk(bool start) { fprintf(stderr, "TALK %s\n", start ? "start" : "stop"); }  // the bar is set below
+
+// Live talk's bar as web4_talk.cpp writes it, in its three states.
+static void talkBar(Web4TalkMode m, const char *text, uint16_t heard, uint16_t sent, uint16_t taken, uint8_t level)
+{
+    web4Store.talk.mode = m;
+    web4Copy(web4Store.talk.text, text);
+    web4Store.talk.heard = heard;
+    web4Store.talk.sent = sent;
+    web4Store.talk.taken = taken;
+    web4Store.talk.level = level;
+    web4UiTalkLevel();
+    web4Touch();
+}
 static unsigned char seenNvs[512];
 static size_t seenLen = 0;
 bool web4HwLoadSeen(void *b, size_t n) { return n == seenLen && memcpy(b, seenNvs, n); }
@@ -151,12 +165,6 @@ int main(int argc, char **argv)
     web4UiShow(WEB4_SCR_WATCH);
     snap("empty-watch");
     web4UiShow(WEB4_SCR_HOME);
-    web4UiShow(WEB4_SCR_LISTEN);
-    advance(3000);
-    snap("empty-listening");
-    web4UiPressSingle();
-    snap("empty-you-said");
-    web4UiPressSingle();
     web4OnNotification("com.apple.MobileSMS", "Sam", "Running 5 min late \xE2\x80\x94 sorry!", WEB4_BUZZ_KNOW);
     advance(50);
     snap("empty-notification");
@@ -228,6 +236,39 @@ int main(int argc, char **argv)
     snap("sync-card-cut-words-only");
     web4UiScrollCard(1000);
     snap("sync-card-cut-end");
+    // ---- live talk: the bar on every page, in its three states (green live, amber waiting, red stopped) ----
+    {
+        struct { Web4Screen s; int item; const char *name; } pages[] = {
+            {WEB4_SCR_HOME, 0, "home"}, {WEB4_SCR_NEEDS, 0, "needs-you"}, {WEB4_SCR_CARD, 1, "card"},
+            {WEB4_SCR_NOW, 0, "now"}, {WEB4_SCR_PROMPTS, 0, "say-it-for-me"}, {WEB4_SCR_WATCH, 0, "watch"}};
+        struct { Web4TalkMode m; const char *text; uint16_t h, se, t; uint8_t lv; const char *name; } states[] = {
+            {WEB4_TALK_LIVE, "the March figures look", 12, 12, 12, 70, "live"},
+            {WEB4_TALK_AMBER, "Phone holding 2", 14, 12, 12, 30, "amber"},
+            {WEB4_TALK_STOPPED, "Stopped: Web4 not reached. 3 phrases waiting.", 15, 12, 12, 0, "stopped"}};
+        for (auto &st : states)
+            for (auto &pg : pages) {
+                web4UiShow(pg.s, pg.item);
+                talkBar(st.m, st.text, st.h, st.se, st.t, st.lv);
+                char nm[64];
+                snprintf(nm, sizeof(nm), "talk-%s-%s", st.name, pg.name);
+                snap(nm);
+            }
+        uint8_t page, row;  // VIEW reads the open card: Needs you row 1 and its handle
+        const char *id;
+        web4UiShow(WEB4_SCR_CARD, 1);
+        web4UiView(page, row, id);
+        if (page != WEB4_SCR_CARD || row != 1 || !id[0] || strcmp(id, web4Store.cards[1].id)) {
+            fprintf(stderr, "VIEW wrong page=%u row=%u\n", page, row);
+            return 1;
+        }
+        talkBar(WEB4_TALK_LIVE, "", 0, 0, 0, 10);  // the fallback road: sent, never taken
+        talkBar(WEB4_TALK_LIVE, "send it to the bank", 3, 3, 0, 40);
+        snap("talk-live-card-sent-not-taken");
+        talkBar(WEB4_TALK_STOPPED, "Not started: the link to your phone is too small for sound. Open Web4 Relay and try again.", 0, 0, 0, 0);
+        snap("talk-stopped-longest-line");
+        talkBar(WEB4_TALK_OFF, "", 0, 0, 0, 0);
+        snap("talk-off-card-back-again");
+    }
     // the link goes: Home says so, the lists show what was last known "as of" the last SYNC
     hostConn = WEB4_NO_LINK;
     advance(50);
@@ -285,13 +326,6 @@ int main(int argc, char **argv)
     snap("demo-open-on-phone");
     web4UiShow(WEB4_SCR_CARD, 101);
     snap("demo-now-item");
-    web4UiShow(WEB4_SCR_HOME);
-    web4UiShow(WEB4_SCR_LISTEN);
-    advance(6000);
-    snap("demo-listening");
-    web4UiPressSingle();
-    snap("demo-you-said");
-    web4UiPressSingle();  // back to Home, the words dropped
     web4UiShow(WEB4_SCR_LOCKED);
     snap("demo-locked-never-called");
     web4DemoSet(false);  // back to real data: the last SYNC

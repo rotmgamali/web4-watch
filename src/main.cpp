@@ -1,7 +1,8 @@
 // Web4 watch firmware v1d for the LILYGO T-Watch S3: v1b's screens (web4_ui.cpp) on v1a's link, filled by
 // the watch door's answer (SYNC, v1d). The screens read web4Store, filled by web4_backend.cpp from the Bluetooth
 // pipe (PIPE.md) and the iPhone's notifications (ANCS); this file keeps v1a's device side: pairing, updates with rollback, Wi-Fi setup,
-// the battery log, the self-test and the serial lines. No microphone is opened: v1c streams no sound.
+// the battery log, the self-test and the serial lines. The microphone is opened only for live talk (web4_talk.cpp),
+// between two double presses.
 #include <LilyGoLib.h>
 #include <LV_Helper.h>
 #include <WiFi.h>
@@ -20,6 +21,7 @@
 #include "web4_art.h"
 #include "web4_store.h"
 #include "web4_ui.h"
+#include "web4_talk.h"
 
 #ifndef WEB4_GIT_SHA
 #define WEB4_GIT_SHA "unknown"
@@ -27,6 +29,8 @@
 
 static const uint16_t CHARGE_LIMIT_MA = 125;      // maker: under 130 mA or the 470 mAh cell can be damaged
 static const uint32_t SCREEN_IDLE_MS = 15000;     // untouched this long: the screen goes dark (a tilt, a tap or the button wakes it)
+static const uint32_t TALK_DIM_MS = 20000;        // during a talk the screen never goes dark: it dims after this, the bar still readable
+static const uint8_t TALK_DIM_LEVEL = 40;
 static const uint32_t SLEEP_IDLE_MS = 60000;      // untouched this long, on battery, with no phone to keep: light sleep
 static const uint32_t LINK_GONE_MS = 600000;      // a bonded phone gone this long no longer holds the watch awake
 static const uint8_t HAPTIC_SHORT = 14;           // DRV2605 library 1: "Strong Buzz 100%"
@@ -47,7 +51,7 @@ static uint32_t stripRows = STRIP_ROWS;
 
 // ---------- state ----------
 static volatile bool buttonClicked = false, tilted = false;
-static bool screenOff = false, wakeClick = false, batterySaving = false;
+static bool screenOff = false, wakeClick = false, batterySaving = false, talkDimmed = false;
 static uint32_t wakeMs = 0, secondBuzzAt = 0, linkSeenMs = 0;
 static Web4PressDetector press;
 static lv_indev_t *touchIn;
@@ -405,8 +409,8 @@ static void wifiLoop()
             wifiOff();
         }
         break;
-    default:  // W_OFF
-        if (!batterySaving && savedCount && millis() - lastRetryMs > RETRY_MS) wifiStart();
+    default:  // W_OFF; never during a talk (the design: Wi-Fi off for the whole talk, the radio and memory to Bluetooth)
+        if (!batterySaving && !web4TalkLive() && savedCount && millis() - lastRetryMs > RETRY_MS) wifiStart();
         break;
     }
 }
@@ -428,8 +432,17 @@ static String wifiText()
 void web4HwWifiSetup()
 {
     Serial.println("EVENT wifi_setup_pressed");
-    if (wifiState != W_PORTAL) portalStart();
+    if (web4TalkLive()) Serial.println("EVENT wifi_setup_refused (a talk is on: Wi-Fi stays off)");
+    else if (wifiState != W_PORTAL) portalStart();
 }
+
+void web4HwTalkStarting()
+{
+    if (wifiState != W_OFF) Serial.println("EVENT wifi_off talk");
+    wifiOff();  // updates over Wi-Fi cannot start either: otaLoop runs only on a joined network
+}
+
+void web4HwTalkEnded() { lastRetryMs = millis() - RETRY_MS; }  // saved networks are tried again at once
 
 // ---------- self-test ----------
 static void runSelfTest()
@@ -459,8 +472,8 @@ static void runSelfTest()
         Serial.println("SELFTEST rtc fail chip=pcf8563");
     }
 
-    // v1c opens no microphone and no speaker (opts.initAudio = false): nothing records, nothing plays.
-    Serial.println("SELFTEST mic off driver=not_installed (v1c records no sound)");
+    // The maker's audio set-up stays off (opts.initAudio = false): the microphone's driver exists only during a talk.
+    web4TalkSelfTest();
     Serial.println("SELFTEST amp off driver=not_installed");
     Serial.printf("SELFTEST lora %s (the maker's start-up leaves the radio in standby; v1c does not use it)\n",
                   (probe & HW_RADIO_ONLINE) ? "standby" : "absent");
@@ -687,9 +700,18 @@ static void saveBattery(bool on)
 static void sleepCheck()
 {
     uint32_t idle = lv_display_get_inactive_time(NULL);
-    if (web4UiCurrent() == WEB4_SCR_LISTEN) {  // never dark while he is speaking
-        lv_display_trigger_activity(NULL);
+    if (web4TalkLive()) {  // never dark and no sleep during a talk: dimmed after 20 s untouched, bright again on a touch
+        if (screenOff) wakeScreen("talk");
+        bool dim = idle >= TALK_DIM_MS;
+        if (dim != talkDimmed) {
+            talkDimmed = dim;
+            instance.setBrightness(dim ? TALK_DIM_LEVEL : DEVICE_MAX_BRIGHTNESS_LEVEL);
+        }
         return;
+    }
+    if (talkDimmed) {
+        talkDimmed = false;
+        instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
     }
     if (!screenOff && idle >= SCREEN_IDLE_MS) {
         screenOff = true;
@@ -710,7 +732,7 @@ static void sleepCheck()
     wakeScreen(byButton ? "button" : (pins & (1ULL << TP_INT)) ? "touch" : "unknown");
     bleWake();
     linkSeenMs = millis();  // ten more minutes for the phone to come back before the next sleep
-    if (byButton) {  // the waking press is the first click: a second one now starts listening
+    if (byButton) {  // the waking press is the first click: a second one now starts a talk
         press.click(millis());
         wakeClick = true;
     }
@@ -837,10 +859,11 @@ void loop()
     static String line;
     instance.loop();
     // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds); lines ending in a
-    // newline: "ota ...", "demo on", "demo off". Nothing typed is ever echoed back.
+    // newline: "ota ...", "demo on", "demo off", "talk test". Nothing typed is ever echoed back.
     while (Serial.available()) {
         char ch = Serial.read();
-        if (line.isEmpty() && (ch == 't' || ch == 'p' || ch == 'f')) {
+        // a letter right behind it makes a word ("talk test"), not a one-letter command; send such lines whole
+        if (line.isEmpty() && (ch == 't' || ch == 'p' || ch == 'f') && !(Serial.available() && isalpha(Serial.peek()))) {
             if (ch == 't') runSelfTest();
             else if (ch == 'p') powerDump();
             else bleForget();
@@ -849,6 +872,7 @@ void loop()
             if (line.startsWith("ota")) otaCommand(line.substring(3));
             else if (line == "demo on") web4DemoSet(true);
             else if (line == "demo off") web4DemoSet(false);
+            else if (line == "talk test") web4TalkTest();
             line = "";
         } else if (line.length() < 4096) {
             line += ch;
@@ -882,6 +906,7 @@ void loop()
         powerSample();
     }
     web4BackendLoop(millis());
+    web4TalkLoop();
     web4UiLoop();
     lv_timer_handler();
     sleepCheck();
