@@ -1,11 +1,28 @@
 import Speech
 import SwiftUI
 import UIKit
+import UserNotifications
 
-final class AppDelegate: NSObject, UIApplicationDelegate {
+final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
         _ = Relay.shared   // made at every launch, including iOS's background relaunch for the watch, so restoration finds it
         return true
+    }
+
+    // "Open on phone" from the watch: the notification opens that card in Web4OS.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        if let s = response.notification.request.content.userInfo["url"] as? String, let url = URL(string: s),
+           url.scheme == "https", url.host == "app.web4guru.com" {
+            UIApplication.shared.open(url)
+        }
+        done()
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list])
     }
 }
 
@@ -21,16 +38,33 @@ struct Web4RelayApp: App {
 struct ContentView: View {
     @ObservedObject private var relay = Relay.shared
     @State private var showTest = false   // the speech test page stays hidden until a long press
+    @State private var code = ""
 
     var body: some View {
         NavigationStack {
             List {
+                Section("Watch") {
+                    LabeledContent("Link", value: relay.link.rawValue)
+                    Button("Pair with the watch") { relay.pair() }
+                }
+                Section("Account") {
+                    LabeledContent("Account", value: relay.account.text)
+                    if case .paired = relay.account {
+                        Button("Unpair", role: .destructive) { relay.unpairAccount() }
+                    } else {
+                        TextField("Pairing code", text: $code)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
+                        Button("Pair with my account") { relay.pairAccount(code: code); code = "" }
+                    }
+                    if let note = relay.pairingNote { Text(note).font(.footnote) }
+                }
                 Section {
-                    LabeledContent("Watch", value: relay.link.rawValue)
+                    LabeledContent("Last sync", value: relay.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "Never")
+                    LabeledContent("Last action", value: relay.lastAction ?? "None")
                     LabeledContent("Last relay", value: relay.lastRelay?.formatted(date: .abbreviated, time: .standard) ?? "Never")
-                    Button("Pair") { relay.pair() }
                 } footer: {
-                    Text("Web4 Relay passes sealed bytes between your watch and Web4. It holds no account and no key.")
+                    Text("Web4 Relay links your watch to your Web4 account. The watch's pairing is kept only in this phone's Keychain.")
                         .onLongPressGesture(minimumDuration: 2) { showTest.toggle() }
                 }
                 if showTest {

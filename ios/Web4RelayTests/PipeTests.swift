@@ -10,7 +10,7 @@ final class FrameTests: XCTestCase {
 
     func testRefusesShortOrUnknown() {
         XCTAssertNil(Frame(Data([0, 2, 0])))
-        XCTAssertNil(Frame(Data([0, 9, 0, 0])))
+        XCTAssertNil(Frame(Data([0, 0x63, 0, 0])))   // 9 was unknown before LINE took it
         XCTAssertEqual(Frame(Data([0, 3, 0, 7]))?.payload, Data())
     }
 }

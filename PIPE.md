@@ -37,3 +37,24 @@ The app in `ios/` implements exactly this; the firmware must match it byte for b
 - Watch `DATA`: one raw Opus packet each (no Ogg), 16 kHz mono, 20 ms (320 samples).
 - An empty `DATA` ends an utterance. The phone finishes recognition, sends the final words back as UTF-8 in one or more `DATA` frames, then one empty `DATA`, and wipes the utterance's sound from memory.
 - Sound is never written to disk and never sent anywhere but Apple's on-device recogniser. Only words leave the app, and only to the watch; the watch decides whether to send them on.
+
+## The link stream's actions and sync (watch firmware 0.3.0 and the app's relay)
+
+All on stream `0xFF`, no credit, no stream state.
+
+| type | value | way | payload |
+|---|---|---|---|
+| `ACT` | 7 | watch to phone | `kind(1) part(1) idlen(1) id text-piece`; `seq` = the action's number; bit 7 of `part` on the last piece |
+| `ACK` | 8 | both | 1 byte. Phone to watch, for an `ACT`: 0 delivered to Web4OS, 1 refused, 2 Web4OS not reached. Watch to phone, for a `SYNC`: 0 taken, 1 could not parse |
+| `LINE` | 9 | phone to watch | `buzz(1) fromlen(1) from text` (buzz 0 none, 1 one short, 2 two short, 3 one long) |
+| `SYNC` | 10 | phone to watch | `part(1) json-piece`, bit 7 on the last; the pieces joined are the minified UTF-8 JSON of `watch_sync`'s `result`, at most 24,000 bytes |
+
+- `ACT` kinds: 1 answer a card (`id` = the card's `handle` from the last `SYNC`, text = the button's words) is
+  `watch_card_answer {cardHandle, choice}`, the words matched against the card's `yes`, `no` or `options` as the watch
+  folds them to ASCII; 3 a prompt and 7 words are `watch_say {text, nonce[, cardHandle]}`, the nonce kept until the door
+  answers so a retry is the same turn; 2 puts the card on the phone as a local notification opening
+  `https://app.web4guru.com/?card=<handle>` and calls no door.
+- The phone answers each `ACT` once, within the watch's 10 s; on a refusal it also sends the door's plain `message` as a
+  `LINE` (buzz 1). An answer that comes too late gets no `ACK`.
+- The phone sends a `SYNC` when the link comes up (the watch's first `PING`), after every delivered `ACT`, and when
+  `nextPollSec` has passed, judged at each `PING`; never the same bytes twice (a hash of the last sent).

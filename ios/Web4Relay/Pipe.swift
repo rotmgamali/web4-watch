@@ -5,6 +5,7 @@ import Foundation
 
 enum FrameType: UInt8 {
     case open = 1, data, close, credit, ping, pong
+    case act, ack, line, sync   // 7 to 10, on the link stream only (PIPE.md)
 }
 
 enum Target: UInt8 {
@@ -42,6 +43,69 @@ struct Frame: Equatable {
         self.seq = seq
         self.payload = payload
     }
+
+    /// The phone's answer to one ACT (same seq): 0 delivered to Web4OS, 1 refused, 2 Web4OS not reached.
+    static func ack(_ seq: UInt16, _ result: UInt8) -> Frame {
+        Frame(stream: linkStream, type: .ack, seq: seq, payload: Data([result]))
+    }
+
+    /// A line for the watch to show: `buzz(1) fromlen(1) from text`, cut on a character to fit one frame.
+    static func line(seq: UInt16, buzz: UInt8, from: String, text: String, maxPayload: Int) -> Frame {
+        let f = Data(from.utf8.prefix(255))
+        var t = text
+        while 2 + f.count + t.utf8.count > maxPayload, !t.isEmpty { t.removeLast() }
+        return Frame(stream: linkStream, type: .line, seq: seq, payload: Data([buzz, UInt8(f.count)]) + f + Data(t.utf8))
+    }
+
+    static let syncMaxBytes = 24_000
+
+    /// watch_sync's result as SYNC pieces: `part(1) json-piece`, bit 7 on the last. nil when it cannot be carried.
+    static func sync(seq: UInt16, json: Data, maxPayload: Int) -> [Frame]? {
+        let size = maxPayload - 1
+        guard !json.isEmpty, json.count <= syncMaxBytes, size > 0 else { return nil }
+        let b = [UInt8](json)
+        let starts = Array(stride(from: 0, to: b.count, by: size))
+        guard starts.count <= 128 else { return nil }   // part has 7 bits
+        return starts.enumerated().map { i, at in
+            let part = UInt8(i) | (i == starts.count - 1 ? 0x80 : 0)
+            return Frame(stream: linkStream, type: .sync, seq: seq, payload: Data([part]) + Data(b[at..<min(at + size, b.count)]))
+        }
+    }
+}
+
+/// One action from the watch's screens, joined from its ACT pieces.
+struct WatchAction: Equatable {
+    var seq: UInt16
+    var kind: UInt8   // 1 answer a card, 2 put the card on the phone, 3 a prompt, 7 words
+    var id: String    // the card's handle from the last SYNC, or ""
+    var text: String
+}
+
+/// Joins ACT pieces (`kind(1) part(1) idlen(1) id text-piece`, bit 7 of part on the last). A piece out of
+/// order or malformed drops the action: no ACK, so the watch shows "Not sent".
+struct ActAssembler {
+    private var seq: UInt16?
+    private var head = Data()   // kind and id, repeated in every piece
+    private var text = Data()
+    private var next: UInt8 = 0
+
+    mutating func add(_ f: Frame) -> WatchAction? {
+        let p = [UInt8](f.payload)
+        guard p.count >= 3, p.count >= 3 + Int(p[2]) else { reset(); return nil }
+        let index = p[1] & 0x7F, last = p[1] & 0x80 != 0
+        let head = Data([p[0]] + p[3..<(3 + Int(p[2]))])
+        if index == 0 { reset(); seq = f.seq; self.head = head }
+        guard seq == f.seq, index == next, head == self.head else { reset(); return nil }
+        text += p[(3 + Int(p[2]))...]
+        next += 1
+        guard last else { return nil }
+        let action = WatchAction(seq: f.seq, kind: p[0], id: String(decoding: head.dropFirst(), as: UTF8.self),
+                                 text: String(decoding: text, as: UTF8.self))
+        reset()
+        return action
+    }
+
+    mutating func reset() { self = ActAssembler() }
 }
 
 /// Frames the watch may still send on one stream. Only the phone grants; the watch never sends beyond.
@@ -84,6 +148,8 @@ enum PipeAction: Equatable {
     case closeAPI(UInt8)
     case speech(UInt8, Data)            // one Opus packet; empty ends the utterance
     case closeSpeech(UInt8)
+    case action(WatchAction)            // a whole ACT, for the door
+    case watchAck(UInt16, UInt8)        // the watch's ACK to a SYNC: 0 taken, 1 could not parse
 }
 
 /// The pipe's state machine: frames from the watch in, actions out.
@@ -99,6 +165,7 @@ final class PipeRouter {
         var nextOut: UInt16 = 0
     }
     private var open: [UInt8: Stream] = [:]
+    private var acts = ActAssembler()
 
     func isOpen(_ s: UInt8) -> Bool { open[s] != nil }
 
@@ -135,6 +202,14 @@ final class PipeRouter {
             return [st.target == .api ? .closeAPI(s) : .closeSpeech(s)]
         case .credit:
             return open[s] == nil ? [] : fail(s)   // only the phone grants
+        case .act:
+            guard s == Frame.linkStream else { return [] }
+            return acts.add(f).map { [.action($0)] } ?? []
+        case .ack:
+            guard s == Frame.linkStream else { return [] }
+            return [.watchAck(f.seq, f.payload.first ?? 1)]
+        case .line, .sync:
+            return []   // phone to watch only
         }
     }
 
@@ -173,6 +248,7 @@ final class PipeRouter {
     func linkDropped() -> [PipeAction] {
         let actions: [PipeAction] = open.keys.sorted().map { s in open[s]!.target == .api ? .closeAPI(s) : .closeSpeech(s) }
         open = [:]
+        acts.reset()
         return actions
     }
 

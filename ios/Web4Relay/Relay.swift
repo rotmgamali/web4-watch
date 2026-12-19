@@ -2,9 +2,10 @@ import Combine
 import CoreBluetooth
 import Network
 import UIKit
+import UserNotifications
 
-/// The Bluetooth central and the TCP side of the pipe. It holds no sign-in, no key and no secret:
-/// it copies sealed bytes between the watch and one fixed address. Everything runs on the main queue.
+/// The Bluetooth central, the TCP side of the pipe, and the relay between the watch and Web4OS's watch door.
+/// The only secret is the watch's credential, kept in the Keychain (CredentialStore). Everything runs on the main queue.
 final class Relay: NSObject, ObservableObject {
     static let shared = Relay()
 
@@ -14,6 +15,8 @@ final class Relay: NSObject, ObservableObject {
     static let apiHost: NWEndpoint.Host = "api.web4guru.com"
     static let apiPort: NWEndpoint.Port = 443
     private static let savedWatch = "watchIdentifier"   // iOS's id for the bonded watch; not a secret
+    private static let savedName = "watchName"          // the paired watch's short name; not a secret
+    static let ackWindow: TimeInterval = 9               // the watch ignores an ACK after its 10 s
 
     enum Link: String {
         case off = "Bluetooth is off"
@@ -21,11 +24,28 @@ final class Relay: NSObject, ObservableObject {
         case unpaired = "Not paired"
         case searching = "Searching for the watch"
         case connecting = "Waiting for the watch"
-        case connected = "Watch connected"
+        case connected = "Connected"   // the radio link only
+        case paired = "Paired"         // encrypted, and the watch accepted: its PING arrived
+    }
+
+    enum Account: Equatable {
+        case none, paired(String), unpaired, switchedOff
+        var text: String {
+            switch self {
+            case .none: return "Not paired"
+            case .paired(let name): return "Paired: \(name)"
+            case .unpaired: return "Unpaired"
+            case .switchedOff: return "The watch is switched off for this account"
+            }
+        }
     }
 
     @Published private(set) var link = Link.unpaired
     @Published private(set) var lastRelay: Date?
+    @Published private(set) var account = Account.none
+    @Published private(set) var lastSync: Date?
+    @Published private(set) var lastAction: String?
+    @Published private(set) var pairingNote: String?
     let speech = SpeechTest()
 
     private var central: CBCentralManager!
@@ -36,8 +56,23 @@ final class Relay: NSObject, ObservableObject {
     // shortcut: unbounded queue to the watch; fine for sync-sized answers, add backpressure before large downloads
     private var outbox: [Data] = []
 
+    private let door = Door()
+    private let store = CredentialStore()
+    private var credential: String?
+    private var cards: [String: CardButtons] = [:]
+    private var gate = SyncGate()
+    private var nonces = NonceBook()
+    private var syncing = false
+    private var syncAgain = false   // an action was delivered while a sync was out
+    private var nextSyncAt = Date.distantPast
+    private var blockedUntil = Date.distantPast
+    private var busyLine = ""
+    private var linkSeq: UInt16 = 0   // SYNC and LINE frames
+
     private override init() {
         super.init()
+        credential = store.load()
+        if credential != nil { account = .paired(UserDefaults.standard.string(forKey: Relay.savedName) ?? "Watch") }
         router.speechAllowed = { [weak self] in self?.speech.enabled ?? false }
         speech.onWords = { [weak self] s, text in
             guard let self else { return }
@@ -93,6 +128,7 @@ final class Relay: NSObject, ObservableObject {
     }
 
     private func dropLink() {
+        if link == .paired || link == .connected { link = .connecting }
         downChar = nil
         outbox = []
         perform(router.linkDropped())
@@ -117,6 +153,10 @@ final class Relay: NSObject, ObservableObject {
                 speech.packet(s, opus)
             case .closeSpeech:
                 speech.close()
+            case .action(let a):
+                handle(a)
+            case .watchAck(_, let code):
+                if code != 0 { lastAction = "The watch could not read the last sync" }
             }
         }
         flush()
@@ -224,9 +264,182 @@ extension Relay: CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard c.uuid == Relay.up, let value = c.value else { return }
         perform(router.receive(value))
+        if Frame(value)?.type == .ping { pinged() }
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
         flush()
+    }
+}
+
+// The relay to Web4OS. The watch's PING every 15 s wakes the app in the background: it is the only tick.
+extension Relay {
+    /// "Pairing code" from his Account page: trade it once for the watch's credential.
+    func pairAccount(code: String) {
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { pairingNote = "Type the pairing code from your Account page."; return }
+        pairingNote = "Pairing..."
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in }   // for "Open on phone"
+        callDoor("watch_pair_redeem", ["code": code], credential: nil) { [weak self] outcome in
+            guard let self else { return }
+            switch outcome {
+            case .ok(let json):
+                let result = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any]
+                guard let cred = result?["credential"] as? String, !cred.isEmpty, self.store.save(cred) else {
+                    self.pairingNote = "The phone could not keep the pairing. Make a new code and try again."
+                    return
+                }
+                // the name is a machine id; show only its last part, as the Account page does
+                let name = "Watch " + ((result?["name"] as? String)?.split(separator: "-").last.map(String.init) ?? "")
+                UserDefaults.standard.set(name, forKey: Relay.savedName)
+                self.credential = cred
+                self.account = .paired(name)
+                self.pairingNote = nil
+                self.nextSyncAt = .distantPast
+                if self.link == .paired { self.gate.reset(); self.sync() }
+            case .refused(let m), .busy(_, let m): self.pairingNote = m
+            case .switchedOff: self.pairingNote = "The watch is switched off for this account"
+            case .unpaired, .unreached: self.pairingNote = "Web4 could not be reached. Try again."
+            }
+        }
+    }
+
+    /// Forget the credential on this phone. (The watch can also be removed on the Account page.)
+    func unpairAccount() {
+        store.delete()
+        credential = nil
+        account = .none
+        cards = [:]
+        gate.reset()
+        UserDefaults.standard.removeObject(forKey: Relay.savedName)
+    }
+
+    fileprivate func pinged() {
+        if link == .connected {   // the first PING: the link is encrypted and the watch accepted
+            link = .paired
+            gate.reset()
+            nextSyncAt = .distantPast
+        }
+        if Date() >= nextSyncAt { sync() }
+    }
+
+    private func sync() {
+        guard let credential, Date() >= blockedUntil else { return }
+        guard !syncing else { syncAgain = true; return }
+        syncing = true
+        callDoor("watch_sync", [:], credential: credential) { [weak self] outcome in
+            guard let self else { return }
+            self.syncing = false
+            defer { if self.syncAgain { self.syncAgain = false; self.sync() } }
+            switch outcome {
+            case .ok(let json):
+                self.lastSync = Date()
+                if case .switchedOff = self.account { self.account = .paired(UserDefaults.standard.string(forKey: Relay.savedName) ?? "Watch") }
+                self.cards = CardButtons.from(syncResult: json)
+                let poll = ((try? JSONSerialization.jsonObject(with: json)) as? [String: Any])?["nextPollSec"] as? Int ?? 300
+                self.nextSyncAt = Date().addingTimeInterval(TimeInterval(min(max(poll, 60), 3600)))
+                self.sendSync(json)
+            case .switchedOff:
+                self.account = .switchedOff
+                self.nextSyncAt = Date().addingTimeInterval(3600)
+            default:
+                self.settle(outcome)
+                self.nextSyncAt = Date().addingTimeInterval(60)
+            }
+        }
+    }
+
+    private func sendSync(_ json: Data) {
+        guard link == .paired else { return }
+        guard let frames = Frame.sync(seq: linkSeq &+ 1, json: json, maxPayload: maxPayload) else {
+            lastAction = "The sync was too large for the watch"
+            return
+        }
+        guard gate.shouldSend(json) else { return }   // never the same answer twice
+        linkSeq &+= 1
+        perform(frames.map { .send($0) })
+    }
+
+    private func handle(_ a: WatchAction) {
+        let started = Date()
+        let finish: (DoorOutcome?, UInt8, String?) -> Void = { [weak self] outcome, code, line in
+            guard let self else { return }
+            let late = Date().timeIntervalSince(started) > Relay.ackWindow
+            var actions: [PipeAction] = []
+            if !late { actions.append(.send(.ack(a.seq, code))) }
+            let say = line ?? (late && code == 0 ? "That went through after all." : nil)
+            if let say {
+                self.linkSeq &+= 1
+                actions.append(.send(.line(seq: self.linkSeq, buzz: 1, from: "Web4", text: say, maxPayload: self.maxPayload)))
+            }
+            self.perform(actions)
+            let what = [1: "Card answer", 2: "Open on phone", 3: "Prompt", 7: "Words"][Int(a.kind)] ?? "Action"
+            self.lastAction = "\(what): " + (code == 0 ? "sent" : code == 1 ? "refused" + (line.map { " (\($0))" } ?? "") : "Web4 not reached")
+            if let outcome { self.settle(outcome) }
+            if code == 0, outcome != nil { self.sync() }   // after each delivered action
+        }
+        switch DoorStep.step(for: a, cards: cards, nonces: &nonces) {
+        case .refuse(let m):
+            finish(nil, 1, m)
+        case .notify(let handle):
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                DispatchQueue.main.async {
+                    guard settings.authorizationStatus == .authorized, let url = DoorStep.cardURL(handle) else {
+                        return finish(nil, 1, "Allow notifications for Web4 Relay in the phone's Settings.")
+                    }
+                    let content = UNMutableNotificationContent()
+                    content.title = "Open this card in Web4"
+                    content.body = "Tap to see it on your phone."
+                    content.userInfo = ["url": url.absoluteString]
+                    let request = UNNotificationRequest(identifier: "card-\(a.seq)", content: content, trigger: nil)
+                    UNUserNotificationCenter.current().add(request) { error in
+                        DispatchQueue.main.async { finish(nil, error == nil ? 0 : 1, error == nil ? nil : "The phone could not show the card.") }
+                    }
+                }
+            }
+        case .door(let command, let args, let key):
+            guard let credential else {
+                return finish(nil, 2, "Open Web4 Relay on your phone and pair it with your account.")
+            }
+            guard Date() >= blockedUntil else { return finish(nil, 1, busyLine) }
+            callDoor(command, args, credential: credential) { [weak self] outcome in
+                guard let self else { return }
+                if let key {
+                    switch outcome {
+                    case .ok, .refused: self.nonces.settle(key)   // the door answered: the turn is decided
+                    default: break                                // keep the nonce: a retry is the same turn
+                    }
+                }
+                let (code, line) = outcome.ack
+                finish(outcome, code, line)
+            }
+        }
+    }
+
+    /// What every door call's outcome changes beyond its own answer.
+    private func settle(_ outcome: DoorOutcome) {
+        switch outcome {
+        case .busy(let wait, let m):
+            blockedUntil = Date().addingTimeInterval(wait)
+            busyLine = m
+        case .unpaired:
+            unpairAccount()
+            account = .unpaired   // shown until he pairs again; no call is made without a credential
+        case .switchedOff:
+            account = .switchedOff
+            nextSyncAt = Date().addingTimeInterval(3600)
+        default:
+            break
+        }
+    }
+
+    /// Every call runs inside background time, so the Bluetooth event that woke the app can finish it.
+    private func callDoor(_ command: String, _ args: [String: AnyHashable], credential: String?, done: @escaping (DoorOutcome) -> Void) {
+        var task = UIBackgroundTaskIdentifier.invalid
+        task = UIApplication.shared.beginBackgroundTask(withName: "web4.door") { UIApplication.shared.endBackgroundTask(task) }
+        door.call(command, args, credential: credential) { outcome in
+            done(outcome)
+            UIApplication.shared.endBackgroundTask(task)
+        }
     }
 }
