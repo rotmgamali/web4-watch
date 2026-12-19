@@ -57,6 +57,12 @@ int main()
     assert(web4AvgMa(100, 96, 4 * 3600, 470) > 4.69f && web4AvgMa(100, 96, 4 * 3600, 470) < 4.71f);
     assert(web4AvgMa(100, 100, 4 * 3600, 470) < 0 && web4AvgMa(100, 90, 599, 470) < 0);
 
+    // bonds: a stored bond reconnects; a new one needs his press on that link; nothing unauthenticated
+    assert(web4KeepBond(true, false, false));
+    assert(web4KeepBond(true, true, true));
+    assert(!web4KeepBond(true, true, false));
+    assert(!web4KeepBond(false, false, false) && !web4KeepBond(false, true, true));
+
     // pipe framing
     PipeFrame f;
     const uint8_t ping[] = {0xFF, PIPE_PING, 0x12, 0x34, 'h', 'i'};

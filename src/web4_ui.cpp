@@ -452,7 +452,7 @@ static void fillCard()
         wideButton(cardScroll, openCard.yes, true, 1);
         if (openCard.no[0]) wideButton(cardScroll, openCard.no, false, 2);
     } else {
-        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Press the button twice to answer in words.", 206);
+        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Answer this one on your phone.", 206);
     }
     if (openCard.replies[0][0]) {
         lv_obj_t *r = button(cardScroll, "Reply", false, onReplies, NULL);

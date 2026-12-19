@@ -110,6 +110,10 @@ inline bool web4HexSha(const char *hex, uint8_t out[32])
     return true;
 }
 
+// v1d read, must 1: a link is trusted only if it is encrypted, authenticated and bonded, and a bond made on this
+// link (a pairing ran on it) only if his press on the watch confirmed this same link. A bond from before needs no press.
+inline bool web4KeepBond(bool authOk, bool pairedHere, bool pressedHere) { return authOk && (!pairedHere || pressedHere); }
+
 // An update is taken only if it is newer than what runs, is not the one that already failed, fits the slot,
 // and comes over https.
 inline bool web4UpdateWanted(uint32_t seq, uint32_t running, uint32_t badSeq, uint32_t size, uint32_t slot, const char *url)

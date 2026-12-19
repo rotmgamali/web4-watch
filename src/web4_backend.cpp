@@ -266,7 +266,8 @@ void web4Emit(const Web4Action &a)
     if (lc != WEB4_LINKED || nWaits == WAITS || !web4LinkSendAct(seq, a.kind, id, text)) {
         snprintf(log, sizeof(log), "ACT not_sent seq=%u", (unsigned)seq);
         web4HwLog(log);
-        postResult(a.kind, false, lc == WEB4_NO_APP ? WEB4_WHY_NO_APP : WEB4_WHY_NO_LINK);
+        // v1d read, should 3: linked but not sent (a full queue, a notify refused) is plain "Not sent" (why 0), not "no link"
+        postResult(a.kind, false, lc == WEB4_NO_APP ? WEB4_WHY_NO_APP : lc == WEB4_LINKED ? WEB4_WHY_OK : WEB4_WHY_NO_LINK);
         return;
     }
     waits[nWaits].seq = seq;
