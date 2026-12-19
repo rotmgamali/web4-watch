@@ -23,3 +23,11 @@ env.Append(CPPDEFINES=[("WEB4_GIT_SHA", '\\"%s\\"' % sha)])
 # under chain+; add it everywhere, the way the maker's platformio_build.py adds SPI and Wire.
 framework_dir = env.PioPlatform().get_package_dir("framework-arduinoespressif32")
 env.Append(CPPPATH=[join(framework_dir, "libraries", "Network", "src")])
+
+# LVGL's software renderer (fills, the page art's row copies, glyphs) at -O2, not the platform's -Os: these loops run
+# for every pixel of every frame of a page slide. Only src/draw/sw; the rest of the image keeps -Os (smooth slides).
+def _lvgl_draw_o2(env, node):
+    return env.Object(node, CFLAGS=[f for f in env.get("CFLAGS", []) if f != "-Os"],
+                      CCFLAGS=[f for f in env.get("CCFLAGS", []) if f != "-Os"] + ["-O2"])
+
+env.AddBuildMiddleware(_lvgl_draw_o2, "*/lvgl/src/draw/sw/*")
