@@ -576,8 +576,9 @@ int main()
         TalkRules q;
         q.begin(0);
         for (uint32_t now = 0; now < TALK_QUIET_MS; now += 1000) q.onAccepted(now);
+        assert(q.check(TALK_QUIET_MS - 1, true, 80, false) == TALK_GO);
         q.onAccepted(TALK_QUIET_MS);
-        assert(q.check(TALK_QUIET_MS - 1, true, 80, false) == TALK_GO && q.check(TALK_QUIET_MS, true, 80, false) == TALK_STOP_QUIET);
+        assert(q.check(TALK_QUIET_MS, true, 80, false) == TALK_STOP_QUIET);
         TalkState w = {};
         w.state = TALK_PHONE_LIVE;
         strcpy(w.text, "hello");
