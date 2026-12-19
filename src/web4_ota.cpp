@@ -15,10 +15,7 @@
 #include "web4_ble.h"
 #include "web4_logic.h"
 #include "web4_roots.h"
-
-// The framework's own mbedTLS allocator (esp-idf port/mbedtls_mem.c): put back after a check.
-extern "C" void *esp_mbedtls_mem_calloc(size_t n, size_t size);
-extern "C" void esp_mbedtls_mem_free(void *ptr);
+// (mbedtls/platform.h brings the framework's own allocator, esp_mbedtls_mem_calloc and _free, through esp_config.h.)
 
 #ifndef WEB4_FW_SEQ
 #error "WEB4_FW_SEQ (the image's update number) must be set in platformio.ini"
