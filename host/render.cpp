@@ -1,6 +1,7 @@
 // Off-device pictures: the watch's own screen code (src/web4_ui.cpp, the real backend web4_backend.cpp, the
 // demo rows, the art) drawn by the same LVGL into a 240x240 RGB565 buffer, one raw file per screen.
-// First every screen as it is with no watch door (empty), then the same screens after "demo on".
+// First every screen as it is before any SYNC (empty), then filled by the watch door's example answer sent in
+// SYNC pieces as the phone sends them (v1d), then the same screens after "demo on", then "demo off".
 // host/render.sh builds and runs it.
 #include <lvgl.h>
 #include <stdio.h>
@@ -10,6 +11,7 @@
 #include "../src/web4_ui.h"
 #include "../src/web4_art.h"
 #include "../src/web4_logic.h"
+#include "../test/sync_example.h"
 
 static uint16_t fb[240 * 240];
 static uint8_t drawBuf[240 * 240 * 2] __attribute__((aligned(4)));
@@ -22,6 +24,41 @@ void web4HwLog(const char *line) { fprintf(stderr, "%s\n", line); }
 void web4HwBuzz(Web4Buzz b) { fprintf(stderr, "BUZZ %d\n", (int)b); }
 void web4HwWifiSetup() { fprintf(stderr, "WIFI SETUP\n"); }
 void web4HwSelfTest() { fprintf(stderr, "SELFTEST\n"); }
+static unsigned char seenNvs[512];
+static size_t seenLen = 0;
+bool web4HwLoadSeen(void *b, size_t n) { return n == seenLen && memcpy(b, seenNvs, n); }
+void web4HwSaveSeen(const void *b, size_t n)
+{
+    if (n > sizeof(seenNvs)) exit(1);
+    memcpy(seenNvs, b, n);
+    seenLen = n;
+}
+
+// As the phone sends a SYNC: pieces of 239 bytes after the part byte (MTU 247), bit 7 on the last. Returns the ACK.
+static int sendSync(uint16_t seq, const char *json)
+{
+    size_t n = strlen(json), off = 0;
+    int ack = -1;
+    for (uint8_t part = 0;; part++) {
+        size_t k = n - off < 239 ? n - off : 239;
+        uint8_t p[240];
+        p[0] = (uint8_t)((part & 0x7F) | (off + k >= n ? 0x80 : 0));
+        memcpy(p + 1, json + off, k);
+        off += k;
+        int a = web4OnSync(seq, p, k + 1);
+        if (a >= 0) ack = a;
+        if (off >= n) break;
+    }
+    fprintf(stderr, "SYNC ack=%d\n", ack);
+    return ack;
+}
+
+// The clock as main.cpp writes it, at Friday 18 December 2026 16:41 UTC, in the zone the last SYNC gave.
+static void clockToStore()
+{
+    web4ClockText(1797612060, web4Store.zone, web4Store.clock, sizeof(web4Store.clock), web4Store.date, sizeof(web4Store.date));
+    web4Touch();
+}
 // The link, as the pictures need it: a linked phone whose app answers, and every ACT acknowledged at once.
 static Web4Conn hostConn = WEB4_LINKED;
 static int pendingAck = -1;
@@ -90,7 +127,7 @@ int main(int argc, char **argv)
     web4Copy(web4Store.clock, "9:41");  // what main.cpp writes from the clock chip on the watch
     web4Copy(web4Store.date, "Friday 18 December UTC");
     web4Store.battery = 82;
-    web4Copy(web4Store.sys, "Version 0.3.0 (4), build 00000000\nBattery 82%, 4.02 V\n\nPhone: paired, Web4 Relay app answers. "
+    web4Copy(web4Store.sys, "Version 0.4.0 (5), build 00000000\nBattery 82%, 4.02 V\n\nPhone: paired, Web4 Relay app answers. "
                             "Pipe in 12 out 12, MTU 247. Notifications: on\n\nWi-Fi: none saved: tap Set up Wi-Fi\n\n"
                             "Update: no check yet\nSelf-test: PMU ok, touch ok, haptic ok, accel BMA423, RTC ok, art ok, charge limit 125 mA");
     web4Touch();
@@ -136,6 +173,82 @@ int main(int argc, char **argv)
     web4UiShow(WEB4_SCR_NOLINK);
     snap("empty-no-connection");
     hostConn = WEB4_LINKED;
+    advance(50);
+
+    // ---- real: the watch door's example answer over the pipe (the first SYNC after the link: no buzz) ----
+    if (sendSync(1, WEB4_SYNC_EXAMPLE) != 0) {
+        fprintf(stderr, "SYNC example not taken\n");
+        return 1;
+    }
+    clockToStore();  // zone America/Denver: 9:41, no "UTC"
+    web4UiShow(WEB4_SCR_HOME);
+    snap("sync-home");
+    web4UiShow(WEB4_SCR_NEEDS);
+    snap("sync-needs-you");
+    web4UiShow(WEB4_SCR_CARD, 0);
+    snap("sync-card-yes-no");
+    web4UiScrollCard(1000);
+    snap("sync-card-yes-no-end");
+    web4UiShow(WEB4_SCR_CARD, 1);
+    snap("sync-card-choice");
+    web4UiScrollCard(1000);
+    snap("sync-card-choice-end");
+    web4UiShow(WEB4_SCR_CARD, 2);
+    snap("sync-card-phone");
+    web4UiShow(WEB4_SCR_NOW);
+    snap("sync-now");
+    web4UiShow(WEB4_SCR_CARD, 102);  // the "needs you" row carries a card: it opens that card
+    snap("sync-now-row-opens-card");
+    web4UiShow(WEB4_SCR_PROMPTS);
+    snap("sync-say-it-for-me");
+    // a later SYNC: a new card (cut, answered in words) and a newer line: two short, the line shown once
+    {
+        static char next[4096];
+        const char *add = "{\"handle\":\"evt_5a6b7c8d\",\"kind\":\"A question\",\"from\":\"Your team\",\"when\":\"just now\","
+                          "\"title\":\"Which price list is current?\",\"text\":\"Two price lists were found in the shared folder, one from "
+                          "March and one from June. They differ on four items. The team will use the newer one unless you say "
+                          "otherwise; the four differences are listed on your phone with both prices side by side.\","
+                          "\"more\":true,\"answer\":\"here\"},";
+        const char *at = strstr(WEB4_SYNC_EXAMPLE, "\"cards\":[") + 9;
+        snprintf(next, sizeof(next), "%.*s%s%s", (int)(at - WEB4_SYNC_EXAMPLE), WEB4_SYNC_EXAMPLE, add, at);
+        char *w = strstr(next, "\"waiting\":3");
+        w[10] = '4';
+        char *ln = strstr(next, "\"line\":{");
+        snprintf(ln, sizeof(next) - (ln - next), "\"line\":{\"n\":4183,\"text\":\"\xE2\x80\x9CMonday\xE2\x80\x9D is booked with the bank "
+                 "for 10 am. They asked for last year's statements \xE2\x80\x94 the team is gathering them now.\",\"more\":true},"
+                 "\"zone\":\"America/Denver\",\"nextPollSec\":300}");
+        if (sendSync(2, next) != 0) {
+            fprintf(stderr, "SYNC second not taken\n");
+            return 1;
+        }
+    }
+    advance(50);
+    snap("sync-ceo-line");
+    web4UiShow(WEB4_SCR_CARD, 0);
+    snap("sync-card-cut-words-only");
+    web4UiScrollCard(1000);
+    snap("sync-card-cut-end");
+    // the link goes: Home says so, the lists show what was last known "as of" the last SYNC
+    hostConn = WEB4_NO_LINK;
+    advance(50);
+    web4UiShow(WEB4_SCR_HOME);
+    snap("sync-home-no-connection-as-of");
+    web4UiShow(WEB4_SCR_NEEDS);
+    snap("sync-needs-you-as-of");
+    web4UiShow(WEB4_SCR_NOW);
+    snap("sync-now-as-of");
+    // linked again, but no SYNC for 3 x nextPollSec (15 min): "Open the phone app", still "as of"
+    hostConn = WEB4_LINKED;
+    advance(901000);
+    web4UiShow(WEB4_SCR_HOME);
+    snap("sync-home-overdue");
+    // a SYNC that is not JSON: ACK 1, the store keeps what it had
+    if (sendSync(3, "{\"waiting\":") != 1) {
+        fprintf(stderr, "a broken SYNC was taken\n");
+        return 1;
+    }
+    if (sendSync(4, WEB4_SYNC_EXAMPLE) != 0) return 1;  // fresh again (same handles, same line: no buzz)
+    clockToStore();
 
     // ---- demo: after the serial command "demo on" ----
     web4DemoSet(true);
@@ -177,5 +290,10 @@ int main(int argc, char **argv)
     web4UiPressSingle();  // back to Home, the words dropped
     web4UiShow(WEB4_SCR_LOCKED);
     snap("demo-locked-never-called");
+    web4DemoSet(false);  // back to real data: the last SYNC
+    web4UiShow(WEB4_SCR_HOME);
+    snap("demo-off-home-real-again");
+    web4UiShow(WEB4_SCR_NEEDS);
+    snap("demo-off-needs-you-real-again");
     return 0;
 }

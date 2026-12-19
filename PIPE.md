@@ -69,7 +69,7 @@ no stream state). The app needs all three before any action on the watch can sho
 | `LINE` | 9 | phone to watch | `buzz(1) fromlen(1) from text` |
 
 - **ACT** is one action from the watch's screens. `seq` is the action's own number (the watch counts 1, 2, ...).
-  `kind`: 1 answer a card (`id` = the card, text = the button's words, e.g. "Approve"), 2 put the card on the phone
+  `kind`: 1 answer a card (`id` = the card, text = the button's words in v1c; since v1d the choice, see below), 2 put the card on the phone
   (`id` = the card, no text), 3 a prompt from the menu (no id, text = the prompt word for word), 7 words he said or
   tapped (text = the words, `id` = the card they answer or empty). `part` is the piece's index with bit 7 set on the
   last piece; every piece repeats kind and id, and the phone joins the text pieces of one `seq` in order (a text
@@ -91,3 +91,52 @@ Not new frames, but behaviour the app must keep:
 - The watch resets a stream's `seq` to 0 when it is closed (either side), so a new `OPEN` starts at 0.
 - The app shows "connected" before the pairing is accepted on the watch; it should wait for the encrypted,
   bonded link (the first `PONG` is a good sign) before it says so.
+
+## Additions (v1d, watch firmware 0.4.0, update 5): SYNC, built in the watch, not yet in the app
+
+One frame type on the link stream `0xFF`, numbered after v1c's three.
+
+| type | value | way | payload |
+|---|---|---|---|
+| `SYNC` | 10 | phone to watch | `part(1) json-piece` |
+
+- **What it carries:** the watch door's `watch_sync` answer: the `result` object exactly as the door sent it, minified
+  UTF-8 JSON, not re-encoded. At most 24,000 bytes joined.
+- **Pieces:** every piece of one `SYNC` has the same `seq`. `part` counts from 0 (bits 0-6) and bit 7 is set on the
+  last piece. A piece is at most MTU - 7 - 1 bytes of JSON, and a `SYNC` has at most 128 pieces (a 129th would be
+  part 0, which starts anew): at MTU 247 that is 30,592 bytes, room for the 24,000; at a smaller MTU (185: 22,656
+  bytes) the largest answers do not fit and are refused with ACK 1.
+- **The watch's rules:** a piece with `part` 0 starts a new `SYNC` and drops a half-built one; so does a piece with a
+  new `seq`. A piece out of order, or more than 24,000 bytes, drops the `SYNC`. Nothing is drawn until the last piece
+  is in and the whole JSON is read; the screens then change all at once.
+- **ACK, watch to phone** (same `seq`, payload 1 byte), once per `SYNC`: **0** taken, **1** not taken (not JSON, not an
+  object, a piece missing or out of order, or too big); the watch keeps what it had. After a 1 the phone should send
+  the answer again (the same bytes are fine: the watch did not take them).
+- **Fields read** (anything else is ignored; a missing field is empty; a field of the wrong type is empty; text is
+  folded to ASCII and cut to its bound, never overflowing):
+
+| field | watch's bound | if wrong |
+|---|---|---|
+| `waiting` | integer 0 or more | 0 |
+| `cards` | first 10 objects | not an array: none; a non-object item: skipped |
+| `cards[].handle` | printable ASCII, at most 128, sent back unchanged | "" (the card is shown, nothing can be sent about it) |
+| `cards[].from`, `when`, `title`, `text` | 24, 16, 160, 2000 | "" |
+| `cards[].more` | boolean | false |
+| `cards[].answer` | exactly `"here"` | anything else is `"phone"` |
+| `cards[].yes`, `no` | 40 each, read only when `answer` is `here`; `no` only with a `yes` | "" |
+| `cards[].options` | first 3 strings, read only when `answer` is `here` | an option that is not text, or both `yes` and `options`: the card is answered on the phone |
+| `now` | first 10 objects; `title` 120, `state` one of `working` / `waiting` / `needs you`, `card` a handle | state "" (grey) |
+| `prompts` | first 8 objects; `label` 28, `hint` 60, `text` 300 | a prompt without label or text is left out |
+| `line` | object with integer `n` (0 to 4294967295); `text` 400, `more` | no line |
+| `zone` | 40 | "" (the clock shows UTC and says so) |
+| `nextPollSec` | 60 to 3600 | 300 |
+
+- **Buzz** (the watch's): two short when a card `handle` it has not seen arrives (`answer` either value); one short when
+  `line.n` grows, and the line is shown as a notification from "Your CEO" (with "The rest is on your phone." when
+  `more`); nothing on the first `SYNC` after the link comes up (old news); the seen handles and the last `n` survive a
+  restart. `LINE` (9) stays for lines that are not from a sync.
+- **Stale:** no `SYNC` for 3 x `nextPollSec` while linked: Home says "Open the phone app". Without the link, or then,
+  the lists show what was last known with "as of <time>".
+- **ACT kind 1 now carries the choice** (was: the button's words): `"yes"`, `"no"`, or the option's number `"1"` to
+  `"3"`, with `id` = the card's `handle`, ready for `watch_card_answer {cardHandle, choice}` (a number goes to the door
+  as an integer). Kind 2 is only for a card the door marked `phone`; kind 3 sends the prompt's `text`.
