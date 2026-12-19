@@ -1,0 +1,5 @@
+*.xcodeproj/
+Web4Relay/Info.plist
+build/
+Payload/
+*.ipa

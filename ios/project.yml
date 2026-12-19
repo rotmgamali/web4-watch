@@ -1,0 +1,46 @@
+name: Web4Relay
+options:
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Web4Relay:
+    type: application
+    platform: iOS
+    sources: [Web4Relay]
+    settings:
+      base:
+        # the free (Personal Team) build; the clean com.web4guru.relay is kept for the paid account
+        PRODUCT_BUNDLE_IDENTIFIER: com.web4guru.relay.dev
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Web4Relay/Info.plist
+      properties:
+        CFBundleDisplayName: Web4 Relay
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIBackgroundModes: [bluetooth-central]
+        NSBluetoothAlwaysUsageDescription: Web4 Relay connects to your Web4 watch and passes its sealed messages to Web4.
+        NSSpeechRecognitionUsageDescription: The speech test turns the watch's sound into words on this phone, without the network.
+  Web4RelayTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources: [Web4RelayTests]
+    dependencies:
+      - target: Web4Relay
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.web4guru.relay.dev.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Web4Relay:
+    build:
+      targets:
+        Web4Relay: all
+        Web4RelayTests: [test]
+    test:
+      targets: [Web4RelayTests]
