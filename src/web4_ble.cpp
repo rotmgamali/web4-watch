@@ -506,7 +506,7 @@ void bleBegin()
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_YESNO); // numeric comparison: six digits on both screens
 
     server = NimBLEDevice::createServer();
-    server->setCallbacks(&serverCb);
+    server->setCallbacks(&serverCb, false);  // static: deinit(true) must never delete it (the 19 Dec update crash)
     server->advertiseOnDisconnect(false);  // bleLoop restarts it, fast first
     NimBLEService *svc = server->createService(PIPE_SVC);
     svc->createCharacteristic(PIPE_DOWN, NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC | NIMBLE_PROPERTY::WRITE_AUTHEN)
@@ -664,15 +664,27 @@ int bleBonds() { return bleUp ? NimBLEDevice::getNumBonds() : 0; }
 // For an update's download: no advertising, no link, no ANCS, and NimBLE's memory (host and controller) handed back,
 // so the image's secure connection has room (v1c could not open it beside Bluetooth). Only a restart brings
 // Bluetooth back; the updater restarts after every download, good or not. The bond stays in NVS.
+// One line before each step of the release, flushed, so a crash inside a step names it on the serial log.
+static void quietStep(int n, const char *what)
+{
+    Serial.printf("BLE quiet step=%d %s\n", n, what);
+    Serial.flush();
+}
 bool bleQuiet()
 {
     if (!bleUp) return !bleOffForUpdate;
+    quietStep(1, "stop_advertising");
     NimBLEDevice::stopAdvertising();
+    quietStep(2, pairPending ? "refuse_pairing" : "no_pairing");
     if (pairPending) bleConfirm(false);
     uint16_t h = conn;
+    quietStep(3, h != BLE_HS_CONN_HANDLE_NONE ? "disconnect" : "no_link");
     if (h != BLE_HS_CONN_HANDLE_NONE) server->disconnect(h);
+    quietStep(4, "wait_link_and_ancs");
     uint32_t t0 = millis();
     while ((conn != BLE_HS_CONN_HANDLE_NONE || ancsTaskRunning) && millis() - t0 < 3000) delay(20);
+    Serial.printf("BLE quiet waited_ms=%u link=%s ancs_task=%s\n", (unsigned)(millis() - t0), conn != BLE_HS_CONN_HANDLE_NONE ? "open" : "closed",
+                  ancsTaskRunning ? "running" : "done");
     linkGen++;  // a late ANCS start belongs to no one
     ancsWanted = false;
     ancsOn = false;
@@ -686,6 +698,7 @@ bool bleQuiet()
         Serial.println("BLE quiet link=closed nimble=kept (ANCS discovery still running)");
         return false;
     }
+    quietStep(5, "deinit");
     NimBLEDevice::deinit(true);
     conn = BLE_HS_CONN_HANDLE_NONE;
     encrypted = false;
