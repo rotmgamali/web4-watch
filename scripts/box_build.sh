@@ -14,11 +14,14 @@ export PLATFORMIO_CORE_DIR="$W/pio"
 
 nice -n 15 "$W/venv/bin/pio" run -e twatchs3_sx1262
 
+# Host check of the pure logic; with no g++ on the box, the zig toolchain from pip (inside the venv) compiles it.
 if command -v g++ >/dev/null; then
-    g++ -std=c++17 -I src test/logic_test.cpp -o "$W/logic_test" && "$W/logic_test"
+    CXX="g++"
 else
-    echo "logic_test: SKIPPED (no g++ on this box)"
+    "$W/venv/bin/pip" install -q ziglang && CXX="$W/venv/bin/python -m ziglang c++"
 fi
+$CXX -std=c++17 -I src test/logic_test.cpp -o "$W/logic_test"
+"$W/logic_test"
 
 IMG=.pio/build/twatchs3_sx1262/firmware.factory.bin  # merged 0x0 image, written by the platform
 "$W/venv/bin/python" - "$IMG" <<'EOF'
