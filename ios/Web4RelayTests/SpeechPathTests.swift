@@ -19,34 +19,34 @@ private final class FakeRecognizer: Recognizer {
     func cancel() {}
 }
 
-final class SpeechPathTests: XCTestCase {
-    /// 20 ms Opus packets of a tone, made with Apple's own encoder.
-    private func opusPackets(seconds: Double) throws -> [Data] {
-        guard let opus = AVAudioFormat(streamDescription: &OpusDecoder.opusDescription),
-              let encoder = AVAudioConverter(from: OpusDecoder.pcmFormat, to: opus) else {
-            throw XCTSkip("no Opus encoder on this Simulator runtime")
-        }
-        var packets: [Data] = []
-        for i in 0..<Int(seconds * 50) {
-            let pcm = AVAudioPCMBuffer(pcmFormat: OpusDecoder.pcmFormat, frameCapacity: 320)!
-            pcm.frameLength = 320
-            for n in 0..<320 { pcm.floatChannelData![0][n] = 0.3 * sin(2 * .pi * 440 * Float(i * 320 + n) / 16000) }
-            let out = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: max(encoder.maximumOutputPacketSize, 1500))
-            var given = false
-            var error: NSError?
-            let status = encoder.convert(to: out, error: &error) { _, s in
-                if given { s.pointee = .noDataNow; return nil }
-                given = true
-                s.pointee = .haveData
-                return pcm
-            }
-            if status == .error { throw XCTSkip("Opus encode failed here: \(String(describing: error))") }
-            if out.byteLength > 0 { packets.append(Data(bytes: out.data, count: Int(out.byteLength))) }
-        }
-        if packets.isEmpty { throw XCTSkip("the Opus encoder gave no packets here") }
-        return packets
+/// 20 ms Opus packets of a tone, made with Apple's own encoder (also the talk's MTU tests).
+func opusPackets(seconds: Double) throws -> [Data] {
+    guard let opus = AVAudioFormat(streamDescription: &OpusDecoder.opusDescription),
+          let encoder = AVAudioConverter(from: OpusDecoder.pcmFormat, to: opus) else {
+        throw XCTSkip("no Opus encoder on this Simulator runtime")
     }
+    var packets: [Data] = []
+    for i in 0..<Int(seconds * 50) {
+        let pcm = AVAudioPCMBuffer(pcmFormat: OpusDecoder.pcmFormat, frameCapacity: 320)!
+        pcm.frameLength = 320
+        for n in 0..<320 { pcm.floatChannelData![0][n] = 0.3 * sin(2 * .pi * 440 * Float(i * 320 + n) / 16000) }
+        let out = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: max(encoder.maximumOutputPacketSize, 1500))
+        var given = false
+        var error: NSError?
+        let status = encoder.convert(to: out, error: &error) { _, s in
+            if given { s.pointee = .noDataNow; return nil }
+            given = true
+            s.pointee = .haveData
+            return pcm
+        }
+        if status == .error { throw XCTSkip("Opus encode failed here: \(String(describing: error))") }
+        if out.byteLength > 0 { packets.append(Data(bytes: out.data, count: Int(out.byteLength))) }
+    }
+    if packets.isEmpty { throw XCTSkip("the Opus encoder gave no packets here") }
+    return packets
+}
 
+final class SpeechPathTests: XCTestCase {
     private func samples(_ b: AVAudioPCMBuffer) -> [Float] {
         Array(UnsafeBufferPointer(start: b.floatChannelData![0], count: Int(b.frameCapacity)))
     }

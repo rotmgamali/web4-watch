@@ -1,9 +1,9 @@
 import Foundation
 
-/// The door's error code, and the seq `watch_talk` expects, from a refusal's body.
-func doorError(_ body: Data?) -> (code: String?, expected: Int?) {
+/// The door's error code, the seq `watch_talk` expects, and why a talk is closed, from a refusal's body.
+func doorError(_ body: Data?) -> (code: String?, expected: Int?, closed: String?) {
     let e = (body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])?["error"] as? [String: Any]
-    return (e?["code"] as? String, e?["expected"] as? Int)
+    return (e?["code"] as? String, e?["expected"] as? Int, e?["closed"] as? String)
 }
 
 /// One talk's phrases to the door (design section 3; PIPE.md "Where the phrases go"). `watch_talk`, one call at a time,
@@ -33,6 +33,9 @@ final class TalkSender {
 
     var canSend: () -> Bool = { true }   // false while the phone holds no credential: words wait
     var onChange: (() -> Void)?
+    var onLost: (() -> Void)?            // a newer talk took this one over at the door
+    /// A newer talk has started on this phone: this sender never opens a talk again (a start would close the newer one).
+    var superseded = false
     private let call: Call
     private let now: () -> Date
 
@@ -136,7 +139,16 @@ final class TalkSender {
             // the next number: our last try landed after all; anything else: the door holds less (or more) than we
             // think, and what we no longer hold cannot be resent, so a new talk carries what we still have. `expected`
             // 0 is the door's word for a talk closed (10 quiet minutes, the 60-minute cap) or not on this account.
-            if let e = error.expected, let seq = item.seq, e == seq + 1 { delivered() } else { restart() }
+            // `closed: "lost"`: a newer start took over. Never restart it (two talks would close each other): fall back.
+            if let e = error.expected, let seq = item.seq, e == seq + 1 {
+                delivered()
+            } else if error.expected == 0, error.closed == "lost" {
+                fallBack()
+                note = "A newer talk took over from this one. Its words go as one message per pause."
+                onLost?()
+            } else {
+                restart()
+            }
         case .switchedOff:
             fallBack()
         case .refused where TalkSender.noTalkDoor.contains(error.code ?? ""):
@@ -168,6 +180,7 @@ final class TalkSender {
     }
 
     private func restart() {
+        if superseded { return fallBack() }
         takenBefore = taken
         takenSeq = 0
         ackedThisTalk = 0
@@ -257,7 +270,7 @@ final class TalkSender {
         case .switchedOff:
             switchedOff = true
             retryAt = now().addingTimeInterval(60)
-            note = "The watch is switched off for this account"
+            note = DoorOutcome.offLine
         case .unreached, .late:
             retry()
         case .unpaired:

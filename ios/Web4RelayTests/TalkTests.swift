@@ -177,6 +177,26 @@ final class TalkSoundTests: XCTestCase {
         _ = sound.decode(Data([0, 1, 0, 1, 0, 1, 0, 1, 0]))   // four packets: more than PIPE.md's three is unreadable
         XCTAssertEqual(sound.bad, 2)
     }
+
+    /// Item 7: at MTU 185 the watch sends 2 packets a DATA (and 1 at the end of a talk); each decodes as 3 do, and a
+    /// frame's `lost` is that frame's length of silence each.
+    func testOneTwoAndThreePacketFramesDecodeAlike() throws {
+        let packets = try opusPackets(seconds: 0.2)   // 10 real packets, 60 bytes or so each
+        guard packets.count >= 6, packets.allSatisfy({ $0.count <= 255 }) else { throw XCTSkip("the Opus encoder's packets do not fit here") }
+        let frame = { (lost: UInt8, p: ArraySlice<Data>) -> Data in
+            Data([lost] + p.flatMap { [UInt8($0.count)] + [UInt8]($0) })
+        }
+        for k in 1...3 {
+            guard let sound = TalkSound(format: 1) else { throw XCTSkip("no Opus decoder on this Simulator runtime") }
+            _ = sound.decode(frame(0, packets[0..<3]))   // the decoder's first packets (its warm-up is Apple's)
+            let bad = sound.bad
+            let out = sound.decode(frame(2, packets[3..<(3 + k)]))   // two frames lost before this one
+            XCTAssertEqual(sound.bad, bad, "\(k) packets: read and decoded, not counted bad")
+            XCTAssertEqual(out.first?.frameLength, AVAudioFrameCount(2 * k * 320), "\(k) packets: each lost frame is \(k) x 20 ms")
+            XCTAssertGreaterThan(out.dropFirst().reduce(0) { $0 + Int($1.frameLength) }, 0, "\(k) packets: sound came out")
+            XCTAssertEqual(sound.lost, 2)
+        }
+    }
 }
 
 final class ChainTests: XCTestCase {
@@ -527,6 +547,81 @@ final class TalkSenderTests: XCTestCase {
         XCTAssertEqual(str(door.last, "text"), "hold on")
         XCTAssertEqual(int(door.last, "seq"), 1)
         XCTAssertEqual(s.dropped, 0)
+    }
+
+    /// Item 1: `closed: "lost"` (a newer start took over): this talk falls back and is never started again.
+    func testLostTalkFallsBackAndNeverRestarts() {
+        let s = sender()
+        var lost = 0
+        s.onLost = { lost += 1 }
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("first words", view: ["page": "Now"])
+        let talk = str(door.last, "talk")
+        door.answer(.refused("A newer talk from your watch took over from this one. Your phone keeps these words."),
+                    #"{"ok":false,"error":{"code":"out_of_order","message":"A newer talk from your watch took over from this one. Your phone keeps these words.","expected":0,"closed":"lost"}}"#)
+        XCTAssertEqual(lost, 1)
+        XCTAssertEqual(s.road, .say)
+        XCTAssertEqual(s.taken, 0)
+        s.phrase("more words", view: [:])
+        s.end(why: "pressed")
+        XCTAssertEqual(door.calls.last?.command, "watch_say")
+        XCTAssertEqual(str(door.last, "text"), "first words more words")
+        door.answer(.ok(Data("{\"ok\":true}".utf8)))
+        XCTAssertEqual(door.calls.filter { str($0.args, "op") == "start" }.count, 1, "never a second start")
+        XCTAssertFalse(door.calls.contains { $0.command == "watch_talk" && str($0.args, "talk") != talk })
+        XCTAssertEqual(door.calls.filter { str($0.args, "op") == "end" }.count, 0, "a lost talk is closed already")
+        XCTAssertEqual(s.sent, 2)
+        XCTAssertTrue(s.idle)
+    }
+
+    /// Item 1 with the read's should 1: an older talk still sending never starts again once a newer talk began, whatever
+    /// the door's reason, so two talks cannot close each other in turn.
+    func testOlderSenderNeverFightsTheNewerTalk() {
+        for closed in ["silence", "unknown", "limit"] {
+            let a = sender()
+            a.start(view: [:])
+            door.ok(taken: 0)
+            a.superseded = true             // the watch started talk B while talk A's phrase waited
+            a.phrase("held while out of reach", view: [:])
+            door.answer(.refused("closed"), "{\"ok\":false,\"error\":{\"code\":\"out_of_order\",\"message\":\"closed\",\"expected\":0,\"closed\":\"\(closed)\"}}")
+            XCTAssertEqual(a.road, .say, closed)
+            XCTAssertEqual(door.calls.filter { str($0.args, "op") == "start" }.count, 1, closed)
+        }
+        // not superseded: a quiet-closed talk still starts a new one (the door's state file)
+        let c = sender()
+        c.start(view: [:])
+        door.ok(taken: 0)
+        c.phrase("x", view: [:])
+        door.answer(.refused("closed"), #"{"ok":false,"error":{"code":"out_of_order","message":"closed","expected":0,"closed":"silence"}}"#)
+        XCTAssertEqual(str(door.last, "op"), "start")
+    }
+
+    func testA429WaitsItsRetryAfter() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("wait for it", view: [:])
+        door.answer(.busy(retryAfter: 42, "Slow down."))
+        clock += 41
+        s.tick()
+        XCTAssertEqual(door.calls.count, 2)
+        clock += 1
+        s.tick()
+        XCTAssertEqual(door.calls.count, 3)
+        XCTAssertEqual(str(door.last, "text"), "wait for it")
+    }
+
+    /// Item 5: sizes are the door's `.length`, UTF-16 units, cut on whole characters.
+    func testCutsCountUTF16Units() {
+        let word = String(repeating: "\u{1F600}", count: 300)   // 300 characters, 600 units
+        let out = phrases([word], max: 400)
+        XCTAssertEqual(out.map(\.utf16.count), [400, 200])
+        XCTAssertEqual(out.joined(), word, "no character split")
+        XCTAssertEqual(phrases(["ab", String(repeating: "c", count: 12)], max: 5), ["ab", "ccccc", "ccccc", "cc"], "the order kept")
+        XCTAssertEqual(phrases(["\u{e9}t\u{e9}", "d\u{e9}j\u{e0}"], max: 8), ["\u{e9}t\u{e9} d\u{e9}j\u{e0}"])
+        XCTAssertEqual(String(utf16Prefix("a\u{1F600}b"[...], 2)), "a", "never half a pair")
+        XCTAssertEqual(utf16Prefix("abc"[...], 3), "abc")
     }
 
     func testUnknownCommandAndMachineScopeAlsoFallBack() {

@@ -124,12 +124,19 @@ func doubledAtJoin(_ prev: [String], _ next: [String]) -> Int {
     return 0
 }
 
-/// Words into phrases of at most `max` characters, cut on a word (a longer word is cut where it must be).
+/// Words into phrases of at most `max` UTF-16 units (the door's count), cut on a word (a longer word is cut where it
+/// must be, on a whole character).
 func phrases(_ words: [String], max: Int = 400) -> [String] {
     var out: [String] = [], cur = ""
     for var w in words {
-        while w.count > max { out.append(String(w.prefix(max))); w = String(w.dropFirst(max)) }
-        if cur.isEmpty { cur = w } else if cur.count + 1 + w.count <= max { cur += " " + w } else { out.append(cur); cur = w }
+        if w.utf16.count > max, !cur.isEmpty { out.append(cur); cur = "" }   // keep the order
+        while w.utf16.count > max {
+            var head = utf16Prefix(w[...], max)
+            if head.isEmpty { head = w.prefix(1) }   // one character wider than the bound (not speech): the door refuses it
+            out.append(String(head))
+            w = String(w[head.endIndex...])
+        }
+        if cur.isEmpty { cur = w } else if cur.utf16.count + 1 + w.utf16.count <= max { cur += " " + w } else { out.append(cur); cur = w }
     }
     if !cur.isEmpty { out.append(cur) }
     return out

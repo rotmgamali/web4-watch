@@ -78,21 +78,150 @@ final class MappingTests: XCTestCase {
         XCTAssertTrue((1...128).contains(s.count) && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") })
     }
 
-    func testPromptsPhoneAndUnknownKinds() {
+    func testPhoneAndUnknownKinds() {
         var n = NonceBook()
-        guard case .door(let cmd, let args, _) = DoorStep.step(for: WatchAction(seq: 1, kind: 3, id: "", text: "Where are we?"),
-                                                              cards: cards, nonces: &n) else { return XCTFail() }
-        XCTAssertEqual(cmd, "watch_say")
-        XCTAssertEqual(args["text"], AnyHashable("Where are we?"))
-        XCTAssertNil(args["cardHandle"])
         XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 2, kind: 2, id: "evt_a", text: ""), cards: cards, nonces: &n), .notify(handle: "evt_a"))
         XCTAssertEqual(DoorStep.cardURL("evt a&b")?.absoluteString, "https://app.web4guru.com/?card=evt%20a%26b")
         guard case .refuse = DoorStep.step(for: WatchAction(seq: 3, kind: 4, id: "", text: ""), cards: cards, nonces: &n) else { return XCTFail() }
     }
 
+    /// Item 2: a tap sends the prompt's place on the menu the watch drew and that menu's version, never its words.
+    func testPromptTapSendsItsPlaceAndVersionNeverTheText() {
+        var n = NonceBook()
+        let long = String(repeating: "a", count: 298) + "\u{2026} and more"   // the watch keeps 298 + nothing: "..." does not fit
+        let menu = PromptMenu(texts: ["Where are we on everything?", "Land it \u{2014} tonight", long], version: "0a1b2c3d4e5f")
+        guard case .door(let cmd, let args, let key?) = DoorStep.step(for: WatchAction(seq: 1, kind: 3, id: "", text: "Land it - tonight"),
+                                                                     cards: cards, menu: menu, nonces: &n) else { return XCTFail() }
+        XCTAssertEqual(cmd, "watch_say")
+        XCTAssertEqual(args["fromMenu"], AnyHashable(1))
+        XCTAssertEqual(args["promptsVersion"], AnyHashable("0a1b2c3d4e5f"))
+        XCTAssertNil(args["text"], "never the menu's text, never both")
+        XCTAssertNil(args["cardHandle"])
+        XCTAssertNotNil(args["nonce"])
+        n.settle(key)
+        // the watch's 300-byte cut, as its web4Ascii makes it
+        guard case .door(_, let cut, _) = DoorStep.step(for: WatchAction(seq: 2, kind: 3, id: "", text: String(repeating: "a", count: 298)),
+                                                        cards: cards, menu: menu, nonces: &n) else { return XCTFail() }
+        XCTAssertEqual(cut["fromMenu"], AnyHashable(2))
+        // words that are not on the menu the watch was sent: refused on the phone, nothing called
+        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 3, kind: 3, id: "", text: "Something else"), cards: cards, menu: menu, nonces: &n),
+                       .refuse(DoorStep.menuChanged))
+        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 4, kind: 3, id: "", text: "Where are we?"), cards: cards, nonces: &n),
+                       .refuse(DoorStep.menuChanged), "no menu sent yet")
+        // a door that names no version gets none
+        guard case .door(_, let old, _) = DoorStep.step(for: WatchAction(seq: 5, kind: 3, id: "", text: "Where are we on everything?"),
+                                                        cards: cards, menu: PromptMenu(texts: menu.texts, version: nil), nonces: &n) else { return XCTFail() }
+        XCTAssertEqual(old["fromMenu"], AnyHashable(0))
+        XCTAssertNil(old["promptsVersion"])
+        XCTAssertNil(old["text"])
+    }
+
+    func testMenuAndItsVersionFromTheSync() {
+        let with = Data(#"{"prompts":[{"label":"A","hint":"","text":"Say A"},{"label":"B","hint":"","text":"Say B"}],"promptsVersion":"abc123abc123"}"#.utf8)
+        XCTAssertEqual(PromptMenu.from(syncResult: with), PromptMenu(texts: ["Say A", "Say B"], version: "abc123abc123"))
+        XCTAssertEqual(PromptMenu.from(syncResult: Data(#"{"prompts":[],"promptsVersion":""}"#.utf8)), PromptMenu(texts: [], version: ""))
+        XCTAssertEqual(PromptMenu.from(syncResult: Data(#"{"prompts":[{"label":"A","text":"Say A"}]}"#.utf8)).version, nil,
+                       "absent: a door before the menu version")
+    }
+
+    /// Item 3: a card the door marks `phone` is answered on the phone; a door that says so is shown, never retried.
+    func testPhoneCardsAreAnsweredOnThePhone() {
+        var n = NonceBook()
+        let json = Data(#"{"cards":[{"handle":"h1","answer":"here","yes":"Approve"},{"handle":"h2","answer":"phone"},{"handle":"h3"}]}"#.utf8)
+        let cards = CardButtons.from(syncResult: json)
+        XCTAssertEqual(cards["h2"]?.phone, true)
+        XCTAssertEqual(cards["h3"]?.phone, true, "anything but here is phone, as the watch reads it")
+        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 1, kind: 1, id: "h2", text: "Approve"), cards: cards, nonces: &n), .refuse(DoorStep.onPhone))
+        guard case .door = DoorStep.step(for: WatchAction(seq: 2, kind: 1, id: "h1", text: "Approve"), cards: cards, nonces: &n) else { return XCTFail() }
+        for (code, message) in [("approve_on_phone", "Approve this on your phone"),
+                                ("change_on_phone", "Change your answer on your phone."),
+                                ("open_on_phone", "This card could not be answered from the watch. Open it on your phone.")] {
+            let o = DoorOutcome.parse(status: 200, retryAfter: nil,
+                                      body: Data("{\"ok\":false,\"error\":{\"code\":\"\(code)\",\"message\":\"\(message)\"}}".utf8))
+            XCTAssertEqual(o, .refused(message))
+            XCTAssertEqual(o.ack.code, 1, "refused: the watch shows the line and does not try again")
+            XCTAssertEqual(o.ack.line, message)
+        }
+    }
+
     func testSyncResultGivesTheCardsButtons() {
-        let json = Data(#"{"cards":[{"handle":"h1","yes":"Approve","no":"Decline"},{"handle":"h2","options":["A","B"]},{"kind":"no handle"}]}"#.utf8)
+        let json = Data(#"{"cards":[{"handle":"h1","answer":"here","yes":"Approve","no":"Decline"},{"handle":"h2","answer":"here","options":["A","B"]},{"kind":"no handle"}]}"#.utf8)
         XCTAssertEqual(CardButtons.from(syncResult: json), ["h1": CardButtons(yes: "Approve", no: "Decline"), "h2": CardButtons(options: ["A", "B"])])
+    }
+}
+
+/// Items 4 and 6: one sync at a time, the 60 a minute, a 429's wait, and the watch not switched on.
+final class PaceTests: XCTestCase {
+    func testWorstCaseStaysInside60CallsAMinute() {
+        var budget = CallBudget()
+        let start = Date()
+        var made: [(at: TimeInterval, pressed: Bool)] = []
+        var talkFree = 0.0, syncFree = 0.0, pressFree = 0.0   // when each caller may ask again
+        // ten minutes, every 50 ms: the talk sender and the sync loop ask the moment they may (answers come at once),
+        // and he presses every second
+        for step in 0..<12000 {
+            let t = Double(step) * 0.05
+            for which in 0..<3 {
+                let pressed = which == 2
+                let free = [talkFree, syncFree, pressFree][which]
+                guard t >= free, !pressed || step % 20 == 0 else { continue }
+                if let wait = budget.take(at: start.addingTimeInterval(t), pressed: pressed) {
+                    if !pressed { if which == 0 { talkFree = t + wait } else { syncFree = t + wait } }
+                } else {
+                    made.append((t, pressed))
+                }
+            }
+        }
+        var worst = 0, worstBackground = 0
+        for (i, c) in made.enumerated() {
+            let window = made[i...].prefix { $0.at < c.at + 60 }
+            worst = max(worst, window.count)
+            worstBackground = max(worstBackground, window.filter { !$0.pressed }.count)
+        }
+        XCTAssertLessThanOrEqual(worst, 60, "never more than the dispatcher's 60 in any minute")
+        XCTAssertGreaterThan(worst, 50, "presses still go on top of a full background")
+        XCTAssertLessThanOrEqual(worstBackground, 50)
+        XCTAssertGreaterThanOrEqual(made.filter(\.pressed).count, 90, "his presses find about 10 a minute")
+    }
+
+    func testHeldSyncBacksOffWhenAnsweredAtOnce() {
+        let ok = DoorOutcome.ok(Data("{}".utf8))
+        XCTAssertEqual(Relay.heldSyncGap(ok, waited: 8, newLine: false), 2)
+        XCTAssertEqual(Relay.heldSyncGap(ok, waited: 0.2, newLine: true), 2)
+        XCTAssertEqual(Relay.heldSyncGap(ok, waited: 0.2, newLine: false), 15, "another call holds the one wait: back off")
+        XCTAssertEqual(Relay.heldSyncGap(.unreached, waited: 0, newLine: false), 5)
+    }
+
+    func testA429WaitsTheTimeItNames() {
+        var p = DoorPause()
+        let t = Date()
+        XCTAssertFalse(p.note(.busy(retryAfter: 42, "Slow down."), at: t))
+        XCTAssertFalse(p.open(at: t.addingTimeInterval(41)))
+        XCTAssertTrue(p.open(at: t.addingTimeInterval(42)))
+        XCTAssertEqual(p.line, "Slow down.")
+    }
+
+    func testSwitchedOffSaysSoStopsCallingAndKeepsThePairing() {
+        // the dispatcher's 501 with nobody on the switch, or this business not on it
+        let body = Data(#"{"ok":false,"error":{"code":"not_implemented","message":"Command 'watch_sync' is not implemented in the translation layer"}}"#.utf8)
+        let off = DoorOutcome.parse(status: 501, retryAfter: nil, body: body)
+        XCTAssertEqual(off, .switchedOff)
+        XCTAssertEqual(off.ack.line, "Web4 has not turned the watch on for this account yet")
+        var p = DoorPause()
+        let t = Date()
+        XCTAssertFalse(p.note(off, at: t), "the pairing is kept")
+        XCTAssertEqual(p.line, DoorOutcome.offLine)
+        XCTAssertFalse(p.open(at: t.addingTimeInterval(599)))
+        XCTAssertTrue(p.open(at: t.addingTimeInterval(600)))
+        XCTAssertFalse(p.note(off, at: t.addingTimeInterval(600)))
+        XCTAssertFalse(p.open(at: t.addingTimeInterval(600 + 1199)), "then 20 minutes")
+        var t2 = t.addingTimeInterval(1800), waits: [TimeInterval] = []
+        for _ in 0..<4 { _ = p.note(off, at: t2); waits.append(p.until.timeIntervalSince(t2).rounded()); t2 = p.until }
+        XCTAssertEqual(waits, [2400, 3600, 3600, 3600], "doubling, at most an hour")
+        _ = p.note(.ok(Data("{}".utf8)), at: t2)
+        _ = p.note(off, at: t2)
+        XCTAssertEqual(p.until.timeIntervalSince(t2), 600, accuracy: 0.001, "an ok starts over at 10 minutes")
+        XCTAssertTrue(p.note(.unpaired, at: t2), "only a 401 forgets the credential")
     }
 }
 
@@ -120,7 +249,7 @@ final class AckTests: XCTestCase {
         XCTAssertEqual(parse(429, nil, retry: "Wed, 21 Oct 2026 07:28:00 GMT"), .busy(retryAfter: 60, "Web4 is busy. Try again in a minute."))
         XCTAssertEqual(parse(401, #"{"ok":false,"error":{"code":"unauthenticated","message":"x"}}"#), .unpaired)
         XCTAssertEqual(parse(501, nil), .switchedOff)
-        XCTAssertEqual(parse(501, nil).ack.line, "The watch is switched off for this account")
+        XCTAssertEqual(parse(501, nil).ack.line, "Web4 has not turned the watch on for this account yet")
     }
 
     func testTwoWhenWeb4WasNotReached() {

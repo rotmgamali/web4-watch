@@ -12,6 +12,9 @@ enum DoorOutcome: Equatable {
     case unreached                                  // no answer, a redirect, a timeout, or not the contract's shape
     case late                                       // no answer by the caller's deadline; the call may still land
 
+    /// A 501 on a watch door: the business is not on the watch's switch (or nobody is). The pairing is kept.
+    static let offLine = "Web4 has not turned the watch on for this account yet"
+
     static func parse(status: Int?, retryAfter: String?, body: Data?) -> DoorOutcome {
         guard let status else { return .unreached }
         let json = body.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
@@ -38,7 +41,7 @@ enum DoorOutcome: Equatable {
         case .ok: return (0, nil)
         case .refused(let m), .busy(_, let m): return (1, m)
         case .unpaired: return (1, "Unpaired. Pair Web4 Relay with your account on your phone.")
-        case .switchedOff: return (1, "The watch is switched off for this account")
+        case .switchedOff: return (1, DoorOutcome.offLine)
         case .unreached: return (2, nil)
         case .late: return (2, "Web4 did not answer in time. It may still have gone through.")
         }
@@ -50,15 +53,30 @@ struct CardButtons: Equatable {
     var yes: String?
     var no: String?
     var options: [String] = []
+    var phone = false   // `answer` is not "here": the watch draws only "Open on phone" (the door judges; so does the watch)
 
     static func from(syncResult: Data) -> [String: CardButtons] {
         let result = (try? JSONSerialization.jsonObject(with: syncResult)) as? [String: Any]
         var out: [String: CardButtons] = [:]
         for c in result?["cards"] as? [[String: Any]] ?? [] {
             guard let h = c["handle"] as? String else { continue }
-            out[h] = CardButtons(yes: c["yes"] as? String, no: c["no"] as? String, options: c["options"] as? [String] ?? [])
+            out[h] = CardButtons(yes: c["yes"] as? String, no: c["no"] as? String, options: c["options"] as? [String] ?? [],
+                                 phone: c["answer"] as? String != "here")
         }
         return out
+    }
+}
+
+/// The prompt menu in the last SYNC the watch was sent (what it drew), with the door's version of that menu.
+/// `version` nil: the door names none (`promptsVersion` absent), so none is sent back.
+struct PromptMenu: Equatable {
+    var texts: [String] = []
+    var version: String?
+
+    static func from(syncResult: Data) -> PromptMenu {
+        let result = (try? JSONSerialization.jsonObject(with: syncResult)) as? [String: Any]
+        let prompts = result?["prompts"] as? [[String: Any]] ?? []
+        return PromptMenu(texts: prompts.map { $0["text"] as? String ?? "" }, version: result?["promptsVersion"] as? String)
     }
 }
 
@@ -69,11 +87,16 @@ enum DoorStep: Equatable {
     case refuse(String)           // the phone cannot carry it; the line says why
 
     static let notOnCard = "That choice is not on this card."
+    static let onPhone = "Answer this on your phone."
+    /// A tap on a menu the door no longer has: the phone syncs again, so the watch draws the new menu.
+    static let menuChanged = "That prompt is no longer on the menu. Your watch has the new menu now."
 
-    static func step(for a: WatchAction, cards: [String: CardButtons], nonces: inout NonceBook) -> DoorStep {
+    static func step(for a: WatchAction, cards: [String: CardButtons], menu: PromptMenu = PromptMenu(),
+                     nonces: inout NonceBook) -> DoorStep {
         switch a.kind {
         case 1:
             guard let card = cards[a.id] else { return .refuse("That card is not on your account.") }
+            guard !card.phone else { return .refuse(onPhone) }
             // the watch shows and sends the card's words folded to its ASCII
             var matches: [AnyHashable] = []
             if let y = card.yes, watchASCII(y) == a.text { matches.append("yes") }
@@ -83,10 +106,20 @@ enum DoorStep: Equatable {
             return .door(command: "watch_card_answer", args: ["cardHandle": a.id, "choice": matches[0]], nonceKey: nil)
         case 2:
             return a.id.isEmpty ? .refuse("That card is not on your account.") : .notify(handle: a.id)
-        case 3, 7:
+        case 3:
+            // The watch sends the prompt's words as it drew them (folded, cut to its 300 bytes). The door gets only the
+            // prompt's place on that menu and the menu's version, never words: a changed menu is refused, not re-pointed.
+            guard let i = menu.texts.firstIndex(where: { !$0.isEmpty && watchASCII($0, cap: 300) == a.text }) else {
+                return .refuse(menuChanged)
+            }
+            let key = "3|\(menu.version ?? "")|\(i)"
+            var args: [String: AnyHashable] = ["fromMenu": i, "nonce": nonces.nonce(for: key)]
+            if let v = menu.version { args["promptsVersion"] = v }
+            return .door(command: "watch_say", args: args, nonceKey: key)
+        case 7:
             let key = "\(a.kind)|\(a.id)|\(a.text)"
             var args: [String: AnyHashable] = ["text": a.text, "nonce": nonces.nonce(for: key)]
-            if a.kind == 7, !a.id.isEmpty { args["cardHandle"] = a.id }
+            if !a.id.isEmpty { args["cardHandle"] = a.id }
             return .door(command: "watch_say", args: args, nonceKey: key)
         default:
             return .refuse("This phone app does not know that action yet. Update Web4 Relay.")
@@ -101,24 +134,42 @@ enum DoorStep: Equatable {
     }
 }
 
-/// The same fold as the watch's web4Ascii (curly quotes, dashes, odd spaces to plain; other non-ASCII to "?").
-func watchASCII(_ s: String) -> String {
+/// The same fold as the watch's web4Ascii (curly quotes, dashes, odd spaces to plain; other non-ASCII to "?"), and its
+/// cut: at most `cap` bytes, stopping at the first replacement that does not fit whole.
+func watchASCII(_ s: String, cap: Int = .max) -> String {
     var out = ""
+    var n = 0
     for u in s.unicodeScalars {
+        let rep: String
         switch u.value {
-        case 0x2018, 0x2019, 0x201A, 0x2032: out += "'"
-        case 0x201C, 0x201D, 0x201E, 0x2033: out += "\""
-        case 0x2010...0x2015, 0x2212: out += "-"
-        case 0x2026: out += "..."
-        case 0xA0, 0x2000...0x200A, 0x202F: out += " "
-        case 0x200B, 0x200D, 0xFE0F: break
-        case 0x0A: out += "\n"
-        case 0..<0x20, 0x7F: out += " "
-        case 0..<0x80: out.unicodeScalars.append(u)
-        default: out += "?"
+        case 0x2018, 0x2019, 0x201A, 0x2032: rep = "'"
+        case 0x201C, 0x201D, 0x201E, 0x2033: rep = "\""
+        case 0x2010...0x2015, 0x2212: rep = "-"
+        case 0x2026: rep = "..."
+        case 0xA0, 0x2000...0x200A, 0x202F: rep = " "
+        case 0x200B, 0x200D, 0xFE0F: rep = ""
+        case 0x0A: rep = "\n"
+        case 0..<0x20, 0x7F: rep = " "
+        case 0..<0x80: rep = String(u)
+        default: rep = "?"
         }
+        guard n + rep.utf8.count <= cap else { break }
+        n += rep.utf8.count
+        out += rep
     }
     return out
+}
+
+/// The longest head of `s` within `max` UTF-16 units (the door counts JavaScript's `.length`), cut on a whole character.
+func utf16Prefix(_ s: Substring, _ max: Int) -> Substring {
+    var units = 0
+    var end = s.startIndex
+    for c in s {
+        units += c.utf16.count
+        guard units <= max else { break }
+        end = s.index(after: end)
+    }
+    return s[..<end]
 }
 
 /// A watch_say's nonce lives until the door answers, so a retry of the same words is the same turn.
@@ -154,6 +205,52 @@ struct SyncGate {
     }
 
     mutating func reset() { lastSent = nil }
+}
+
+/// When the phone may call the watch's doors again, and the line a press gets until then.
+struct DoorPause {
+    static let firstOff: TimeInterval = 600, mostOff: TimeInterval = 3600
+    private(set) var until = Date.distantPast
+    private(set) var line = ""
+    private var offWait = DoorPause.firstOff
+
+    func open(at t: Date) -> Bool { t >= until }
+
+    /// Notes one door answer. A 429 waits its Retry-After. A 501 (the watch not switched on for this account) stops every
+    /// call for 10 minutes, doubling to an hour while it lasts; an ok starts over. True only for a 401: forget the credential.
+    mutating func note(_ outcome: DoorOutcome, at t: Date) -> Bool {
+        switch outcome {
+        case .ok:
+            offWait = DoorPause.firstOff
+        case .busy(let wait, let m):
+            until = max(until, t.addingTimeInterval(wait))
+            line = m
+        case .switchedOff:
+            until = max(until, t.addingTimeInterval(offWait))
+            line = DoorOutcome.offLine
+            offWait = min(offWait * 2, DoorPause.mostOff)
+        case .unpaired:
+            return true
+        default:
+            break
+        }
+        return false
+    }
+}
+
+/// The dispatcher allows a watch 60 calls a minute. Calls the phone makes by itself (sync, talk) use at most 50 of any
+/// 60 s, so his presses always find room; a press past 60 is not made.
+struct CallBudget {
+    static let perMinute = 60, background = 50
+    private var stamps: [Date] = []
+
+    /// nil: the call goes now and is counted. Else the seconds until it may.
+    mutating func take(at t: Date, pressed: Bool) -> TimeInterval? {
+        stamps.removeAll { t.timeIntervalSince($0) >= 60 }
+        let limit = pressed ? CallBudget.perMinute : CallBudget.background
+        guard stamps.count >= limit else { stamps.append(t); return nil }
+        return max(0.05, 60 - t.timeIntervalSince(stamps[stamps.count - limit]))
+    }
 }
 
 /// The watch's credential, in this phone's Keychain only: never a file, a log or UserDefaults.

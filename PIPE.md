@@ -51,11 +51,27 @@ All on stream `0xFF`, no credit, no stream state.
 
 - `ACT` kinds: 1 answer a card (`id` = the card's `handle` from the last `SYNC`, text = the button's words) is
   `watch_card_answer {cardHandle, choice}`, the words matched against the card's `yes`, `no` or `options` as the watch
-  folds them to ASCII; 3 a prompt and 7 words are `watch_say {text, nonce[, cardHandle]}`, the nonce kept until the door
+  folds them to ASCII; 7 words are `watch_say {text, nonce[, cardHandle]}`, the nonce kept until the door
   answers so a retry is the same turn; 2 puts the card on the phone as a local notification opening
   `https://app.web4guru.com/?card=<handle>` and calls no door.
+- **Kind 3, a prompt (piece 6):** the watch sends the prompt's `text` exactly as it holds it (folded to ASCII, cut to its
+  300 bytes; `id` empty), as before: **nothing changes on the watch.** The phone finds that text on the menu of the last
+  `SYNC` it sent the watch and sends the door only its place and that menu's version:
+  `watch_say {fromMenu: <index>, promptsVersion: <the SYNC's promptsVersion>, nonce}`, never the words. A door whose
+  `watch_sync` has no `promptsVersion` key gets `fromMenu` alone. Words not on that menu, or the door's `invalid_input`
+  ("That prompt is no longer on the menu."), get `ACK 1` and the `LINE` "That prompt is no longer on the menu. Your watch
+  has the new menu now.", and the phone sends a fresh `SYNC` at once. `prompts[].text` is for drawing only.
+- **A card with `answer` other than `"here"`** is answered on the phone: a kind 1 on it gets `ACK 1` and "Answer this on
+  your phone." with no door call. The door's `approve_on_phone`, `change_on_phone` and `open_on_phone` refusals get `ACK 1`
+  and the door's own line. The phone never retries a refused `ACT`; the watch must not either.
 - The phone answers each `ACT` once, within the watch's 10 s; on a refusal it also sends the door's plain `message` as a
   `LINE` (buzz 1). An answer that comes too late gets no `ACK`.
+- **Calls and pauses (piece 6):** a watch may make 60 door calls a minute. The phone's own calls (sync, live talk) use at
+  most 50 of any 60 s and wait for room; a press that finds none gets `ACK 1` and a plain line. A 429 waits its
+  `Retry-After` (every call). A 501 on `watch_sync`, `watch_say` or `watch_card_answer` (the account is not on the watch's
+  switch, or nobody is) shows "Web4 has not turned the watch on for this account yet", keeps the pairing, and stops every
+  call for 10 minutes, then 20, 40, and at most an hour while it lasts; an ok starts over. A press in that time gets
+  `ACK 1` and that line with no call. (A 501 on `watch_talk` alone means only the talk switch: the fallback road.)
 - The phone sends a `SYNC` when the link comes up (the watch's first `PING`), after every delivered `ACT`, and when
   `nextPollSec` has passed, judged at each `PING`; never the same bytes twice (a hash of the last sent).
 
@@ -77,7 +93,9 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
   arrival). When the watch's unused credit plus the frames not yet passed on falls to **16** or less, the phone grants
   enough to bring the sum back to 32. A `DATA` beyond its credit, or a `seq` gap, closes the stream with reason 3 (as for
   every stream).
-- **`DATA`, format 1 (Opus):** `lost(1)` then 1 to 3 of `len(1) packet`. **More than 3 packets is unreadable**: the phone
+- **`DATA`, format 1 (Opus):** `lost(1)` then 1 to 3 of `len(1) packet` (3 at MTU 247; 2 at MTU 185; 1 is fine too:
+  each is decoded alike, tested with 1, 2 and 3 real packets, and a `lost` frame is this frame's packets x 20 ms of
+  silence). **More than 3 packets is unreadable**: the phone
   counts the frame as dropped (60 ms of silence), never decodes it. Each packet is one raw Opus packet (no Ogg),
   16 kHz mono, 20 ms, speech mode, CBR 24 kbit/s (60 bytes), no DTX, no FEC. Three packets a frame (184 bytes) every 60 ms.
 - **`DATA`, format 2 (IMA-ADPCM, 16 kHz mono):** `lost(1)` then one block in the WAV (Microsoft IMA) layout:
@@ -155,16 +173,24 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
     `expected` (if the door holds less than the phone thought, the phone starts a new `talk` and sends what it still holds);
   - 501, or `not_implemented`, `unknown_command` or `machine_scope`: the door has no `watch_talk` for this watch; the app
     takes the fallback road for the rest of the talk.
-  - `out_of_order` with **`expected: 0`** is the door's word for a talk it closed (10 quiet minutes, the pen's ruling;
-    the 60-minute cap; a newer `start`) or that is not on this account: the phone starts a new `talk` and resends what it
-    still holds. (Squared with the door's wire, `pen/go-1215/STATE-WATCH-DOOR-TALK.md` §1.)
-  - `rate_limited` on a phrase or an `end` (40 phrases a minute, 1,500 an hour), or a 429: the phone waits (60 s, or the
-    `Retry-After`) and resends the same `seq`. On a `start` (30 an hour) it takes the fallback road.
-  - Any other refusal (`invalid_input`, `seq_conflict`) of a phrase drops that phrase and counts it as not delivered; of a
-    `start`, the fallback road.
+  - `out_of_order` with **`expected: 0`** is the door's word for a talk it closed or that is not on this account; its
+    `closed` says which (`pen/go-1215/STATE-WATCH-DOOR-TALK.md` §1, FIX1):
+    - **`closed: "lost"`**: a newer `start` took over. The phone never starts or reopens that talk (two talks would close
+      each other): what it holds goes by the fallback road. If it is the talk the watch is in now, the phone also sends
+      **`CLOSE` reason 0** on the talk stream (the watch's own line, why 9: "Stopped: the phone ended the talk"), and the
+      app's screen says "A newer talk took over from this one".
+    - `silence`, `limit`, `pressed`, `battery`, `unknown`: the phone starts a new `talk` and resends what it still holds,
+      **unless a newer talk has started on this phone since**: an older talk never starts again; it takes the fallback road.
+  - `rate_limited` on a phrase or an `end` (40 phrases a minute, 1,500 an hour): the phone waits 60 s and resends the same
+    `seq`. A 429 waits its `Retry-After`. On a `start` (30 an hour) `rate_limited` takes the fallback road.
+  - Any other refusal (`invalid_input`, including "does not read as words", `seq_conflict`) of a phrase drops that phrase
+    and counts it as not delivered; of a `start`, the fallback road.
+  - **Sizes are UTF-16 units** (the door counts JavaScript's `.length`): a phrase is cut at 400 units on a word, a
+    `watch_say` at 500, a view's title at 160, each on a whole character.
 - **Fallback road:** one `watch_say {text, nonce[, cardHandle]}` per thought: phrases are joined until 4 s with no new
   phrase or 30 s from the thought's first phrase, inside `watch_say`'s 60 an hour (the phone holds a thought rather than
   pass the 60th).
 - Phrases not yet sent are kept in memory 10 minutes at most, then dropped and counted.
 - During a talk the phone holds `watch_sync {waitMs: 8000, after: <last line.n>}` open back to back, so a reply reaches
-  the watch as a `SYNC` within about a second.
+  the watch as a `SYNC` within about a second. Never two at once: one sync is out at a time. The door holds one wait a
+  watch; when a held sync answers at once with no new line (another call holds the wait), the next waits 15 s.
