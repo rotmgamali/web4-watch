@@ -58,3 +58,98 @@ All on stream `0xFF`, no credit, no stream state.
   `LINE` (buzz 1). An answer that comes too late gets no `ACK`.
 - The phone sends a `SYNC` when the link comes up (the watch's first `PING`), after every delivered `ACT`, and when
   `nextPollSec` has passed, judged at each `PING`; never the same bytes twice (a hash of the last sent).
+
+## Target 4: live talk (iPhone relay piece 5, 2026-12-19)
+
+The watch's microphone streams to the phone between two double presses; the phone turns it into words on the phone
+(Apple's on-device recogniser only) and sends each finished phrase to the door. Design:
+`wearable/WATCH-LIVE-TALK-DESIGN-2026-12-19.md` sections 1 to 4, with the pen's rulings (quiet limit 10 minutes, cap 60
+minutes). Sound never leaves the phone and is never written to disk; only words go on.
+
+### The stream
+
+- **`OPEN`** on stream 0 or 1, `seq` 0, payload `target(1) format(1)`: target **4**; format **1** = Opus, **2** = IMA-ADPCM.
+  One talk at a time: a second `OPEN` 4 while one is open gets `CLOSE` reason 1.
+  - Live talk switched off in the app, or a format the phone does not know (or no format byte): the phone sends
+    `TALK` state 2 (why 9 or 7, below) and then `CLOSE` reason 1. Nothing else is opened.
+  - Otherwise the phone grants **`CREDIT 32`** at once (no far end to wait for).
+- **Credits:** 32 frames (1.9 s of Opus). A frame is passed on when it is decoded and handed to the recogniser (at once on
+  arrival). When the watch's unused credit plus the frames not yet passed on falls to **16** or less, the phone grants
+  enough to bring the sum back to 32. A `DATA` beyond its credit, or a `seq` gap, closes the stream with reason 3 (as for
+  every stream).
+- **`DATA`, format 1 (Opus):** `lost(1)` then 1 to 3 of `len(1) packet`. Each packet is one raw Opus packet (no Ogg),
+  16 kHz mono, 20 ms, speech mode, CBR 24 kbit/s (60 bytes), no DTX, no FEC. Three packets a frame (184 bytes) every 60 ms.
+- **`DATA`, format 2 (IMA-ADPCM, 16 kHz mono):** `lost(1)` then one block in the WAV (Microsoft IMA) layout:
+  `sample0(2, int16 little-endian) index(1, 0..88) 0(1)` then 4-bit codes, low nibble first; the block holds
+  1 + 2 x (bytes - 4) samples, sample0 first. Suggested: a 164-byte block (321 samples, about 20 ms) per frame.
+- **`lost`**: frames the watch dropped from its ring since the previous `DATA` of this stream (0 to 255, saturating). The
+  phone feeds `lost` times this frame's length of silence before the frame, so the recogniser's timing holds. A frame the
+  phone cannot read (a `len` past the end, a block under 5 bytes) is counted as dropped and fed as 60 ms of silence.
+- An empty `DATA` is ignored (a talk has no utterance end; phrases are found by the phone).
+- **`CLOSE` from the watch** on a talk stream ends the talk; its reason byte says why the microphone stopped:
+  **0** his double press, **4** quiet for 10 minutes, **5** the 60-minute cap, **6** the watch gave up (no frame accepted for
+  3 s), **7** battery or heat. A link drop counts as 6. The phone tells the door the talk ended, with that why.
+- After it sends `TALK` state 2 the phone sends `CLOSE` reason 0 on the talk stream; the watch has already stopped the
+  microphone on the `TALK`.
+
+### `TALK` = 11, phone to watch (stream `0xFF`, no credit; `seq` is the phone's link counter, shared with `LINE` and `SYNC`)
+
+`state(1) why(1) heard(2) sent(2) taken(2) text`, numbers big-endian, saturating at 65535.
+
+| state | meaning |
+|---|---|
+| 0 | no talk |
+| 1 | live: the phone is making words and sending them to Web4 |
+| 2 | **stopped by the phone: switch the microphone off now** and show why (the watch never restarts it by itself) |
+| 3 | live, but the words stay on the phone (why 5 or 6): the watch shows it and does **not** apply its 30 s "Web4 not reached" stop |
+
+| why | with state | the watch may say |
+|---|---|---|
+| 0 | 0, 1 | (nothing) |
+| 1 | 2 | "Stopped: unlock your phone" (speech refused while the phone is locked) |
+| 2 | 2 | "Stopped: allow speech in Web4 Relay" |
+| 3 | 2 | "Stopped: speech is not available on your phone" (no on-device recogniser for English) |
+| 4 | 2 | "Stopped: your phone is setting up speech. Try again in a minute." (Apple's model is being fetched) |
+| 5 | 3 | "Words stay on your phone: pair Web4 Relay with your account" |
+| 6 | 3 | "Words stay on your phone: the watch is switched off for this account" |
+| 7 | 2 | "Stopped: the phone cannot read the watch's sound" |
+| 8 | 2 | "Stopped: speech failed on your phone" |
+| 9 | 2 | "Stopped: live talk is off in Web4 Relay" |
+
+- **heard**: phrases the phone made into words. **sent**: phrases the door answered ok. **taken**: phrases the OS agent's
+  reader has read (from the door's `taken`; on the fallback road, below, taken equals sent).
+- **text**, UTF-8, not folded (fold it as for `LINE`): in states 1 and 3 the last 24 characters at most of the words now
+  forming, or of the last phrase when none is forming, cut on whole characters; in state 2 the plain sentence above,
+  which the watch may show as it is (and must, for a why it does not know).
+- Sent on each change, at most twice a second; a state 2 goes at once. An older watch drops type 11 harmlessly.
+
+### `VIEW` = 12, watch to phone (stream `0xFF`, `seq` ignored)
+
+`page(1) row(1) idlen(1) id`
+
+- **page**: the watch's screen number as in `web4_ui.h` (`Web4Screen`): 0 home, 1 needs you, 2 now, 3 say it for me,
+  4 the watch, 5 a card, 6 replies; any other number is passed on as "Other".
+- **row**: the row shown or opened, as the screens number it: 0 to 9 a card in Needs you, 100 + n the n-th Now item,
+  255 none.
+- **id**: the card's `handle` from the last `SYNC`, at most 128 bytes; empty when no card.
+- Sent right after the talk's `OPEN`, then on every page change and every card opened or closed. The phone stamps each
+  phrase with the view at its first word: for the door it sends the page in words, the card's handle, and the title
+  (the card's, or the Now item's from the last sync the phone sent). An older phone drops type 12 harmlessly; a `VIEW`
+  with no talk open is kept as the current view.
+
+### Where the phrases go (the phone's side, for the door's builder)
+
+- **`watch_talk {talk, seq, op, text?, view, why?}`**, one call at a time, in order. `talk` is made by the phone at the
+  `OPEN` (`t` + 16 of `a-z 0-9`). `seq` 0 is `start`, each `phrase` is one more, `end` last (`why`: pressed, silence,
+  limit, lost, battery). A retry sends the same `talk`, `seq` and text. The app reads:
+  - ok: `{"ok":true,"result":{"ok":true,"taken":<highest seq read>}}`, `duplicate: true` allowed;
+  - out of order: `{"ok":false,"error":{"code":"out_of_order","message":"...","expected":<n>}}`: the phone resends from
+    `expected` (if the door holds less than the phone thought, the phone starts a new `talk` and sends what it still holds);
+  - 501, or `not_implemented`, `unknown_command` or `machine_scope`: the door has no `watch_talk` for this watch; the app
+    takes the fallback road for the rest of the talk.
+- **Fallback road:** one `watch_say {text, nonce[, cardHandle]}` per thought: phrases are joined until 4 s with no new
+  phrase or 30 s from the thought's first phrase, inside `watch_say`'s 60 an hour (the phone holds a thought rather than
+  pass the 60th).
+- Phrases not yet sent are kept in memory 10 minutes at most, then dropped and counted.
+- During a talk the phone holds `watch_sync {waitMs: 8000, after: <last line.n>}` open back to back, so a reply reaches
+  the watch as a `SYNC` within about a second.
