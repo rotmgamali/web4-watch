@@ -640,12 +640,14 @@ static void buildHome(lv_obj_t *t)
     lv_obj_set_pos(homeConn, 28, 10);
     homeBatt = label(t, &lv_font_montserrat_12, C_SEC, "");
     lv_obj_align(homeBatt, LV_ALIGN_TOP_RIGHT, -16, 10);
+    // Home B (19 Dec): room above the clock for the stacked logo in the art. Montserrat 48's line is 52 px with the
+    // baseline 9 px up from its bottom, so a top of 71 puts the digits' baseline at 114; 12 px: top 122, baseline 134.
     homeTime = label(t, &lv_font_montserrat_48, C_TEXT, "");
-    lv_obj_align(homeTime, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_align(homeTime, LV_ALIGN_TOP_MID, 0, 71);
     homeDate = label(t, &lv_font_montserrat_12, C_SEC, "");
-    lv_obj_align(homeDate, LV_ALIGN_TOP_MID, 0, 116);
+    lv_obj_align(homeDate, LV_ALIGN_TOP_MID, 0, 122);
     homeStrip = plain(t);
-    lv_obj_set_pos(homeStrip, 14, 140);
+    lv_obj_set_pos(homeStrip, 14, 146);
     lv_obj_set_size(homeStrip, 212, 42);
     lv_obj_set_style_radius(homeStrip, 10, 0);
     lv_obj_set_style_border_width(homeStrip, 1, 0);
@@ -659,7 +661,7 @@ static void buildHome(lv_obj_t *t)
     homeLine = label(t, &lv_font_montserrat_14, C_SEC, "");
     lv_obj_set_width(homeLine, 212);
     lv_obj_set_style_text_align(homeLine, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(homeLine, 14, 194);
+    lv_obj_set_pos(homeLine, 14, 198);  // to y 218: 8 px clear of the page dots (226)
     lv_obj_add_flag(homeLine, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_height(homeLine, 20);
     lv_obj_set_ext_click_area(homeLine, 12);  // 44 px to the touch

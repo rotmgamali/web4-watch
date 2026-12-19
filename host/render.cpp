@@ -242,6 +242,10 @@ int main(int argc, char **argv)
     advance(901000);
     web4UiShow(WEB4_SCR_HOME);
     snap("sync-home-overdue");
+    web4Copy(web4Store.clock, "12:59");  // Home B: the longest strings at once must not touch
+    web4Copy(web4Store.date, "Wednesday 30 September UTC");
+    web4Touch();
+    snap("sync-home-longest");
     // a SYNC that is not JSON: ACK 1, the store keeps what it had
     if (sendSync(3, "{\"waiting\":") != 1) {
         fprintf(stderr, "a broken SYNC was taken\n");

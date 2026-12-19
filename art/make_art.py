@@ -35,12 +35,10 @@ def flower(cx, cy, r, col, a):
     return out
 
 def home():
-    # The Web4OS logo drawn into the face: its flower of life behind everything, its wordmark (the gold 4, OS beneath) at the top.
-    b = flower(120, 122, 35, GOLD, .13)
-    font = "font-family='Inter, system-ui, -apple-system, Helvetica, Arial, sans-serif'"
-    b += (f'<text x="120" y="42" text-anchor="middle" {font} font-size="19" font-weight="700" letter-spacing="-0.4" stroke="none">'
-          f'<tspan fill="#E8E8ED">web</tspan><tspan fill="{GOLD}">4</tspan></text>'
-          f'<text x="121.5" y="54" text-anchor="middle" {font} font-size="8" font-weight="600" letter-spacing="3" fill="#8B8B96" stroke="none">OS</text>')
+    # The Web4OS logo drawn into the face: its flower of life behind everything, its wordmark stacked at the top (option B):
+    # "web4" with "OS" beneath, as shapes (Montserrat Bold 22 / SemiBold 8.8 outlined), so no font is needed and nothing respaces.
+    b = flower(120, 120, 35, GOLD, .13)
+    b += open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "home-wordmark-B.svgfrag")).read().strip()
     return svg([(34, 18, 180, GOLD_D, .24), (214, 236, 150, GOLD_D, .12)], b)
 
 def card():
