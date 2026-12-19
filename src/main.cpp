@@ -73,8 +73,8 @@ enum LoopStep : uint8_t { ST_DEVICE, ST_SERIAL, ST_BUTTON, ST_DARK_TOUCH, ST_BLE
 static const char *const STEP_NAMES[ST_N] = {"device", "serial", "button", "dark_touch", "ble", "wifi", "second", "power",
                                              "backend", "talk", "ui", "lvgl", "sleep", "perf"};
 static const uint32_t LOOP_WDT_MS = 30000, STALL_MS = 300, STEP_MAGIC = 0x57345354;  // "W4ST"
-RTC_NOINIT_ATTR static uint32_t stepMagic, stepBoots, stallMaxMs;
-RTC_NOINIT_ATTR static uint8_t stepNow, stallStep;
+RTC_NOINIT_ATTR static uint32_t stepMagic, stepBoots, stallMaxMs, crashes;
+RTC_NOINIT_ATTR static uint8_t stepNow, stallStep, crashStep, crashReason;  // the last crash or watchdog: kept until the next
 static uint32_t stepAt;
 bool web4LoopWdtOn = false;  // web4_ota.cpp turns it off for a download
 static const char *stepName(uint8_t s) { return s < ST_N ? STEP_NAMES[s] : "none"; }
@@ -96,13 +96,26 @@ static void loopStep(LoopStep next)
 
 // The last boot's record, then a fresh one. reason: esp_reset_reason (1 power-on, 3 software, 4 panic, 5 interrupt
 // watchdog, 6 task watchdog, 7 other watchdog, 9 brownout, 11 USB). boots counts restarts since the last power-on.
+// A crash's step is kept until the next crash: the reset that opening the serial port makes (FAULTS 428) still shows it.
 static void bootRecord()
 {
     bool kept = stepMagic == STEP_MAGIC;
+    esp_reset_reason_t r = esp_reset_reason();
+    bool crash = r == ESP_RST_PANIC || r == ESP_RST_INT_WDT || r == ESP_RST_TASK_WDT || r == ESP_RST_WDT;
     stepBoots = kept ? stepBoots + 1 : 0;
-    Serial.printf("BOOT reason=%d boots=%u last_step=%s worst_stall_ms=%u worst_step=%s\n", (int)esp_reset_reason(),
-                  (unsigned)stepBoots, kept ? stepName(stepNow) : "none", kept ? (unsigned)stallMaxMs : 0u,
-                  kept ? stepName(stallStep) : "none");
+    if (!kept) {
+        crashes = 0;
+        crashReason = 0;
+        crashStep = ST_N;
+    }
+    if (crash) {
+        crashes++;
+        crashReason = (uint8_t)r;
+        crashStep = kept ? stepNow : ST_N;
+    }
+    Serial.printf("BOOT reason=%d boots=%u last_step=%s worst_stall_ms=%u worst_step=%s crashes=%u last_crash_reason=%u last_crash_step=%s\n",
+                  (int)r, (unsigned)stepBoots, kept ? stepName(stepNow) : "none", kept ? (unsigned)stallMaxMs : 0u,
+                  kept ? stepName(stallStep) : "none", (unsigned)crashes, (unsigned)crashReason, stepName(crashStep));
     stepMagic = STEP_MAGIC;
     stepNow = stallStep = ST_N;
     stallMaxMs = 0;
@@ -616,8 +629,9 @@ static void runSelfTest()
     Serial.printf("SELFTEST heap ok internal_free=%u internal_min=%u largest_internal=%u psram_free=%u\n",
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
-    Serial.printf("SELFTEST loop worst_stall_ms=%u step=%s watchdog=%s boots=%u\n", (unsigned)stallMaxMs, stepName(stallStep),
-                  yn(web4LoopWdtOn), (unsigned)stepBoots);
+    Serial.printf("SELFTEST loop worst_stall_ms=%u step=%s watchdog=%s boots=%u crashes=%u last_crash_reason=%u last_crash_step=%s\n",
+                  (unsigned)stallMaxMs, stepName(stallStep), yn(web4LoopWdtOn), (unsigned)stepBoots, (unsigned)crashes,
+                  (unsigned)crashReason, stepName(crashStep));
     Serial.printf("SELFTEST done fw=%s seq=%u build=%s\n", WEB4_FW_VERSION, (unsigned)WEB4_FW_SEQ, WEB4_GIT_SHA);
 
     selftestSummary = String("Self-test: PMU ") + (pmu ? "ok" : "FAIL") + ", touch " + (instance.hasTouch() ? "ok" : "FAIL") +
