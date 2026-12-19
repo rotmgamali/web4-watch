@@ -46,10 +46,12 @@ final class OpusDecoder {
     }
 }
 
-/// Zero a buffer's samples in place.
+/// Zero a buffer's samples in place, across its whole capacity: mDataByteSize follows frameLength (or what a
+/// converter left there), and sound can sit past it.
 func wipe(_ buffer: AVAudioPCMBuffer) {
+    let bytes = Int(buffer.frameCapacity) * Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
     for b in UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList) {
-        if let p = b.mData { memset(p, 0, Int(b.mDataByteSize)) }
+        if let p = b.mData { memset(p, 0, bytes) }
     }
     buffer.frameLength = 0
 }
