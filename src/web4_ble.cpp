@@ -8,6 +8,7 @@
 #include "nimble/nimble/host/include/host/ble_store.h"
 #include "web4_ancs.h"
 #include "web4_pipe.h"
+#include "web4_logic.h"
 
 // PIPE.md, the contract with the Web4 Relay app.
 static const char *PIPE_SVC = "4B4B4ECA-8488-452D-B702-5F123379ECD9";
@@ -105,7 +106,8 @@ class ServerCb : public NimBLEServerCallbacks {
         conn = BLE_HS_CONN_HANDLE_NONE;
         encrypted = false;
         pairPending = false;
-        pairedOn = confirmedOn = BLE_HS_CONN_HANDLE_NONE;
+        pairedOn = BLE_HS_CONN_HANDLE_NONE;
+        confirmedOn = BLE_HS_CONN_HANDLE_NONE;
         restartAdv = true;
         Serial.printf("BLE disconnected reason=%d\n", reason);
     }
