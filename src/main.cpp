@@ -127,7 +127,7 @@ static void loopWatchdog()
 {
     esp_task_wdt_config_t c = {};
     c.timeout_ms = LOOP_WDT_MS;
-    c.idle_core_mask = 0;  // the loop only
+    c.idle_core_mask = 1;  // core 0's idle task stays watched, as the framework set it (its 5 s becomes 30 s)
     c.trigger_panic = true;
     esp_err_t e = esp_task_wdt_reconfigure(&c);
     if (e == ESP_ERR_INVALID_STATE) e = esp_task_wdt_init(&c);  // not started by the framework
