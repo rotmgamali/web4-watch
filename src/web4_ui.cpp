@@ -764,8 +764,8 @@ static void buildOverlays(lv_obj_t *scr)
     // open on phone
     o = buildOverlay(scr, WEB4_SCR_PHONE, WEB4_ART_PHONE);
     backButton(o, goBackOverlay);
-    lv_obj_t *fc = flat(o, 52);
-    lv_obj_set_style_text_align(wrapLabel(fc, &lv_font_montserrat_20, C_TEXT, "Open on your phone", 184), LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_t *fc = flat(o, 44);
+    label(fc, &lv_font_montserrat_18, C_TEXT, "Open on your phone");  // one line, so the text clears OK
     l = wrapLabel(fc, &lv_font_montserrat_14, C_SEC,
                   "The card is on your phone now. Money and anything that cannot be undone are answered there.", 184);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
