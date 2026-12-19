@@ -5,23 +5,24 @@
 set -eu
 : "${WEB4_GIT_SHA:?set WEB4_GIT_SHA to the commit being built}"
 export WEB4_GIT_SHA
-W=/tmp/web4-watch
+W=${WEB4_BOX_DIR:-/tmp/web4-watch}
 export PLATFORMIO_CORE_DIR="$W/pio"
 
-[ -x "$W/venv/bin/pio" ] || { python3 -m venv "$W/venv" && "$W/venv/bin/pip" install -q platformio esptool; }
+# Some boxes have no ensurepip: then the venv is made bare and the system pip installs into it.
+pipi() { if [ -x "$W/venv/bin/pip" ]; then "$W/venv/bin/pip" install -q "$@"; else python3 -m pip --python "$W/venv/bin/python" install -q "$@"; fi; }
+[ -x "$W/venv/bin/python" ] || python3 -m venv "$W/venv" 2>/dev/null || python3 -m venv --clear --without-pip "$W/venv"
+[ -x "$W/venv/bin/pio" ] || pipi platformio esptool
 "$W/venv/bin/pio" --version
 "$W/venv/bin/python" -m esptool version | tail -1
 
 nice -n 15 "$W/venv/bin/pio" run -e twatchs3_sx1262
 
-# Host check of the pure logic; with no g++ on the box, the zig toolchain from pip (inside the venv) compiles it.
-if command -v g++ >/dev/null; then
-    CXX="g++"
-else
-    "$W/venv/bin/pip" install -q ziglang && CXX="$W/venv/bin/python -m ziglang c++"
+# The host check: g++ if the box has it, else zig's C++ compiler (pip "ziglang"), kept under $W.
+if command -v g++ >/dev/null; then CXX=g++; else
+    "$W/venv/bin/python" -c "import ziglang" 2>/dev/null || pipi ziglang
+    CXX="$W/venv/bin/python -m ziglang c++"
 fi
-$CXX -std=c++17 -I src test/logic_test.cpp -o "$W/logic_test"
-"$W/logic_test"
+$CXX -std=c++17 -I src test/logic_test.cpp -o "$W/logic_test" && "$W/logic_test"
 
 IMG=.pio/build/twatchs3_sx1262/firmware.factory.bin  # merged 0x0 image, written by the platform
 "$W/venv/bin/python" - "$IMG" <<'EOF'

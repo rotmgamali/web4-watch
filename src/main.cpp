@@ -1,5 +1,7 @@
-// Web4 watch firmware v1a for the LILYGO T-Watch S3: v0's bring-up, plus the Bluetooth pipe (PIPE.md),
-// the iPhone's notification feed (ANCS) on the same link, and a battery log. It does not talk to Web4OS yet.
+// Web4 watch firmware v1c for the LILYGO T-Watch S3: v1b's screens (web4_ui.cpp) on v1a's link.
+// The screens read web4Store, filled by web4_backend.cpp from the Bluetooth pipe (PIPE.md) and the iPhone's
+// notifications (ANCS); this file keeps v1a's device side: pairing, updates with rollback, Wi-Fi setup,
+// the battery log, the self-test and the serial lines. No microphone is opened: v1c streams no sound.
 #include <LilyGoLib.h>
 #include <LV_Helper.h>
 #include <WiFi.h>
@@ -10,39 +12,43 @@
 #include <HTTPClient.h>
 #include <esp_sntp.h>
 #include <esp_mac.h>
+#include <time.h>
 #include "web4_logic.h"
 #include "web4_roots.h"
 #include "web4_ble.h"
 #include "web4_ota.h"
+#include "web4_art.h"
+#include "web4_store.h"
+#include "web4_ui.h"
 
 #ifndef WEB4_GIT_SHA
 #define WEB4_GIT_SHA "unknown"
 #endif
 
-static const uint16_t CHARGE_LIMIT_MA = 125;  // maker: under 130 mA or the 470 mAh cell can be damaged
-static const uint32_t IDLE_MS = 30000;
-static const uint32_t MIC_RATE = 16000;
-static const uint32_t REC_SECONDS = 5;
-static const uint8_t HAPTIC_EFFECT = 14;      // DRV2605 library 1: "Strong Buzz 100%"
+static const uint16_t CHARGE_LIMIT_MA = 125;      // maker: under 130 mA or the 470 mAh cell can be damaged
+static const uint32_t SCREEN_IDLE_MS = 15000;     // untouched this long: the screen goes dark (a tilt, a tap or the button wakes it)
+static const uint32_t SLEEP_IDLE_MS = 60000;      // untouched this long, on battery, with no phone to keep: light sleep
+static const uint32_t LINK_GONE_MS = 600000;      // a bonded phone gone this long no longer holds the watch awake
+static const uint8_t HAPTIC_SHORT = 14;           // DRV2605 library 1: "Strong Buzz 100%"
+static const uint8_t HAPTIC_LONG = 15;            // "750 ms Alert 100%"
+static const uint32_t WAKE_IGNORE_MS = 150;       // a button click this soon after a wake is the wake itself
 static const uint32_t JOIN_TIMEOUT_MS = 20000;
+static const uint32_t RETRY_MS = 60000;           // saved networks are tried again this often while none is joined
 static const char *HEALTH_URL = "https://api.web4guru.com/healthz";
-static const uint32_t PORTAL_MS = 300000;     // the open setup network closes after 5 min with no phone on it
+static const uint32_t PORTAL_MS = 300000;         // the open setup network closes after 5 min with no phone on it
 static const float BATTERY_MAH = 470;
 static const uint32_t POWER_EVERY_MS = 60000;
-static const char *MIC_HINT = "Press the side button:\nrecord 5 s, then play back";
-
-// ---------- screen ----------
-enum Page { P_HOME, P_PHONE, P_SOUND, P_MIC, P_WIFI, P_MOTION, P_POWER, P_COUNT };
-static const char *PAGE_TITLES[P_COUNT] = {"Web4 v1a", "Phone", "Tone", "Microphone", "Wi-Fi", "Motion", "Power"};
-static lv_obj_t *tileview, *tiles[P_COUNT], *bodies[P_COUNT], *statusLbl, *micBar, *updateLbl;
-static bool screenOff = false, batterySaving = false;
-static uint32_t wakeMs = 0;
-static String lastNotice = "No notification yet";
+static const float LOW_MV = 3300;                 // three samples in a row below this on battery: soft power-off
 
 // ---------- state ----------
-static volatile bool buttonPressed = false;
-static String lastMotion = "none";
-static String selftestSummary = "Press the side button\nto run the self-test";
+static volatile bool buttonClicked = false, tilted = false;
+static bool screenOff = false, wakeClick = false, batterySaving = false;
+static uint32_t wakeMs = 0, secondBuzzAt = 0, linkSeenMs = 0;
+static Web4PressDetector press;
+static lv_indev_t *touchIn;
+static lv_obj_t *sysLbl;        // over every screen: the pairing digits and update progress (v1a's)
+static bool sysPairing = false;
+static String selftestSummary = "Self-test not run yet";
 
 enum WifiState { W_OFF, W_JOINING, W_JOINED, W_PORTAL };
 static WifiState wifiState = W_OFF;
@@ -57,117 +63,45 @@ static int lastHealthCode = 0;
 static DNSServer dns;
 static WebServer server(80);
 
-static int pageNow()
-{
-    lv_obj_t *t = lv_tileview_get_tile_active(tileview);
-    for (int i = 0; i < P_COUNT; i++) if (tiles[i] == t) return i;
-    return P_HOME;
-}
+void web4HwLog(const char *line) { Serial.println(line); }
 
-static void setBody(int page, const String &text)
-{
-    lv_label_set_text(bodies[page], text.c_str());
-}
-
-static void buzz()
-{
-    instance.vibrator();
-}
-
-static float battMv() { return instance.getBattVoltage(); }  // SensorLib gives mV (READ-WATCH-FW-V0 should 7)
+static float battMv() { return instance.getBattVoltage(); }  // SensorLib gives mV
 // The power chip reads 0 V with the battery switched off or absent: say so rather than "0%".
 static bool hasBattery() { return battMv() > 2500; }
+static const char *yn(bool b) { return b ? "yes" : "no"; }
 
-// ---------- sound ----------
-// Why v0 was silent: close() turns the amplifier's supply (DLDO1) off at once, but write() returns while the
-// last DMA buffers (4 x 1024 frames, about 0.25 s at 16 kHz) still hold the sound. A 0.3 s tone was cut to
-// nothing. So every playback ends with 0.5 s of silence before close(): the whole sound is out first.
-static int16_t *toneBuf;  // up to 1 s, in PSRAM: internal memory is kept for Wi-Fi, TLS and Bluetooth
-
-static size_t makeTone(uint32_t ms, int16_t amp)
+// ---------- screen and buzz ----------
+static void wakeScreen(const char *source)
 {
-    if (!toneBuf) toneBuf = (int16_t *)ps_malloc(MIC_RATE * 2);
-    if (!toneBuf) return 0;
-    size_t n = min((size_t)(MIC_RATE * ms / 1000), (size_t)MIC_RATE);
-    for (size_t i = 0; i < n; i++) toneBuf[i] = (int16_t)(amp * sinf(2 * PI * 1000 * i / MIC_RATE));
-    return n * 2;
-}
-
-static void drainAndClose(AudioOutputIf *out)
-{
-    static const int16_t quiet[1024] = {0};
-    for (int i = 0; i < 8; i++) out->write((const uint8_t *)quiet, sizeof(quiet));  // 8192 samples, about 0.5 s
-    out->close();
-}
-
-static void playTone()
-{
-    size_t bytes = makeTone(1000, 20000);  // 1 s, loud
-    AudioOutputIf *out = instance.getAudioOutput();
-    out->setVolume(100);
-    out->open(16, 1, MIC_RATE);
-    int n = out->write((uint8_t *)toneBuf, bytes);
-    drainAndClose(out);
-    Serial.printf("EVENT tone ms=1000 bytes=%d\n", n);
-    setBody(P_SOUND, "Played a 1 kHz tone, 1 s.\nHeard it? The speaker works.\nSilent? Tell the pen.");
-}
-
-// Reads n bytes from the microphone; returns bytes read.
-static int micRead(uint8_t *buf, size_t n)
-{
-    size_t got = 0;
-    while (got < n) {
-        int r = instance.getAudioInput()->read(buf + got, n - got);
-        if (r <= 0) break;
-        got += r;
+    screenOff = false;
+    wakeMs = millis();
+    lv_display_trigger_activity(NULL);
+    if (touchIn) {
+        lv_indev_enable(touchIn, true);
+        lv_indev_wait_release(touchIn);  // the tap that woke the screen presses nothing
     }
-    return got;
+    instance.incrementalBrightness(255);
+    Serial.printf("EVENT wake source=%s\n", source);
 }
 
-static void recordAndPlay()
+void web4HwBuzz(Web4Buzz p)
 {
-    const size_t total = REC_SECONDS * MIC_RATE * 2;
-    uint8_t *buf = (uint8_t *)ps_malloc(total);
-    if (!buf) {
-        setBody(P_MIC, "No memory to record");
-        return;
-    }
-    micRead(buf, 4096);  // drop stale samples left in the DMA buffers
-    setBody(P_MIC, "Listening");
-    lv_obj_set_style_text_font(bodies[P_MIC], &lv_font_montserrat_28, 0);
-    lv_bar_set_value(micBar, 0, LV_ANIM_OFF);
-    lv_obj_remove_flag(micBar, LV_OBJ_FLAG_HIDDEN);
+    if (p == WEB4_BUZZ_NONE) return;
+    instance.setHapticEffects(p == WEB4_BUZZ_DOWN ? HAPTIC_LONG : HAPTIC_SHORT);
+    instance.vibrator();
+    if (p == WEB4_BUZZ_YOU) secondBuzzAt = (millis() + 300) | 1;
+    if (screenOff) wakeScreen("buzz");  // a buzz means "look": show what it is
+}
+
+static void sysShow(const char *text, bool pairing)
+{
+    if (screenOff) wakeScreen(pairing ? "pair" : "update");
+    lv_display_trigger_activity(NULL);
+    sysPairing = pairing;
+    lv_label_set_text(sysLbl, text);
+    lv_obj_remove_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(sysLbl);
     lv_timer_handler();
-    buzz();
-    Serial.println("EVENT mic_record_start");
-    const size_t chunk = MIC_RATE / 20 * 2;  // 50 ms per meter update
-    size_t got = 0;
-    while (got < total) {
-        size_t want = min(chunk, total - got);
-        int n = micRead(buf + got, want);
-        if (n <= 0) break;
-        lv_bar_set_value(micBar, web4MicLevel(web4Rms((int16_t *)(buf + got), n / 2)), LV_ANIM_OFF);
-        got += n;
-        lv_timer_handler();
-    }
-    buzz();
-    Serial.printf("EVENT mic_record_stop bytes=%u rms=%.0f\n", (unsigned)got, web4Rms((int16_t *)buf, got / 2));
-    lv_obj_add_flag(micBar, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_text_font(bodies[P_MIC], &lv_font_montserrat_16, 0);
-    if (got == 0) {
-        setBody(P_MIC, "The microphone gave no sound");
-        free(buf);
-        return;
-    }
-    setBody(P_MIC, "Playing back");
-    lv_timer_handler();
-    AudioOutputIf *out = instance.getAudioOutput();
-    out->setVolume(100);
-    out->open(16, 1, MIC_RATE);
-    for (size_t off = 0; off < got; off += 4096) out->write(buf + off, min((size_t)4096, got - off));
-    drainAndClose(out);
-    free(buf);
-    setBody(P_MIC, MIC_HINT);
 }
 
 // ---------- Wi-Fi ----------
@@ -217,6 +151,8 @@ static bool pickNetwork()
     return true;
 }
 
+// The setup page is reachable only while the setup network is open, and that opens only on a press on the
+// watch (the Watch screen's "Set up Wi-Fi"): that press is what allows /save and /forget (v1a read, should 1).
 static void handleRoot()
 {
     if (server.hasArg("rescan")) WiFi.scanNetworks();
@@ -302,7 +238,7 @@ static void portalStart()
     char name[24];
     snprintf(name, sizeof(name), "Web4-Watch-%02X%02X", mac[4], mac[5]);
     apName = name;
-    WiFi.softAP(name);  // open on purpose: it only takes a network choice, and closes once one is saved
+    WiFi.softAP(name);  // open on purpose: it only takes a network choice, opens only on a press, closes by itself
     WiFi.AP.enableDhcpCaptivePortal();  // DHCP option 114 tells a joining phone where the setup page is
     delay(100);
     dns.start(53, "*", WiFi.softAPIP());  // every name points here, so a phone shows the setup page by itself
@@ -330,8 +266,10 @@ static void portalStart()
 static void wifiStart()
 {
     loadCreds();
-    if (!savedCount) {
-        portalStart();
+    lastRetryMs = millis();
+    if (!savedCount) {  // nothing saved: stay off until he asks for the setup network
+        WiFi.mode(WIFI_OFF);
+        wifiState = W_OFF;
         return;
     }
     WiFi.mode(WIFI_STA);
@@ -391,8 +329,11 @@ static void wifiLoop()
         if (WiFi.status() == WL_CONNECTED) {
             onJoined();
         } else if (millis() - joinStartMs > JOIN_TIMEOUT_MS) {
-            Serial.println("EVENT wifi_join_failed");
-            portalStart();
+            Serial.println("EVENT wifi_join_failed");  // tried again in a minute; the setup network opens only on a press
+            WiFi.disconnect(true);
+            WiFi.mode(WIFI_OFF);
+            wifiState = W_OFF;
+            lastRetryMs = millis();
         }
         break;
     case W_JOINED:
@@ -432,7 +373,8 @@ static void wifiLoop()
             wifiOff();
         }
         break;
-    default:
+    default:  // W_OFF
+        if (!batterySaving && savedCount && millis() - lastRetryMs > RETRY_MS) wifiStart();
         break;
     }
 }
@@ -441,32 +383,30 @@ static String wifiText()
 {
     switch (wifiState) {
     case W_PORTAL:
-        return "On your phone, join Wi-Fi\n" + apName + "\nthen open in Safari\nhttp://192.168.4.1";
+        return "On your phone, join Wi-Fi " + apName + ", then open in Safari http://192.168.4.1";
     case W_JOINING:
         return "Joining " + wSsid + " ...";
-    case W_JOINED: {
-        char t[32] = "time not set";
-        if (timeSynced) {
-            time_t now = time(nullptr);
-            strftime(t, sizeof(t), "%H:%M UTC", gmtime(&now));
-        }
-        return wSsid + "\nSignal " + String(WiFi.RSSI()) + " dBm\n" + WiFi.localIP().toString() + "\n" + t + "\n" + healthText;
-    }
+    case W_JOINED:
+        return wSsid + ", signal " + String(WiFi.RSSI()) + " dBm, " + healthText;
     default:
-        return "Wi-Fi off";
+        return savedCount ? String("off (") + savedCount + " saved)" : String("none saved: tap Set up Wi-Fi");
     }
 }
 
-// ---------- self-test ----------
-static const char *yn(bool b) { return b ? "yes" : "no"; }
+void web4HwWifiSetup()
+{
+    Serial.println("EVENT wifi_setup_pressed");
+    if (wifiState != W_PORTAL) portalStart();
+}
 
+// ---------- self-test ----------
 static void runSelfTest()
 {
     uint32_t probe = instance.getDeviceProbe();
     bool pmu = probe & HW_PMU_ONLINE;
-    Serial.printf("SELFTEST pmu %s vbat_mv=%.0f pct=%.0f charging=%s usb=%s battery=%s\n", pmu ? "ok" : "fail",
+    Serial.printf("SELFTEST pmu %s vbat_mv=%.0f pct=%.0f charging=%s usb=%s battery=%s batt_connect=%s\n", pmu ? "ok" : "fail",
                   battMv(), instance.getBatteryPercent(), yn(instance.isCharging()), yn(instance.isUsbIn()),
-                  hasBattery() ? "present" : "none (switch off or absent)");
+                  hasBattery() ? "present" : "none (switch off or absent)", pmu ? yn(instance.pmic.isBatteryConnect()) : "?");
 
     uint16_t ma = instance.getChargeCurrent();
     Serial.printf("SELFTEST charge_limit %s set_ma=%u read_ma=%u\n", (ma > 0 && ma <= CHARGE_LIMIT_MA) ? "ok" : "fail", CHARGE_LIMIT_MA, ma);
@@ -474,11 +414,10 @@ static void runSelfTest()
     // The display's read line is not wired, so the panel cannot be read back: ok means it was set up.
     Serial.printf("SELFTEST display ok driver=st7789v3 readback=none brightness=%u\n", instance.getBrightness());
     Serial.printf("SELFTEST touch %s chip=ft6336u\n", instance.hasTouch() ? "ok" : "fail");
-    Serial.printf("SELFTEST haptic %s chip=drv2605 effect=%u\n", (probe & HW_DRV_ONLINE) ? "ok" : "fail", HAPTIC_EFFECT);
+    Serial.printf("SELFTEST haptic %s chip=drv2605 effect=%u\n", (probe & HW_DRV_ONLINE) ? "ok" : "fail", HAPTIC_SHORT);
 
     const char *model = instance.detectedModel == DetectedModel::BMA423 ? "BMA423" : instance.detectedModel == DetectedModel::BMA456H ? "BMA456" : "none";
-    Serial.printf("SELFTEST accel %s model=%s steps=%u last=%s\n", (probe & HW_BMA_ONLINE) ? "ok" : "fail", model,
-                  (unsigned)instance.getStepCounter(), lastMotion.c_str());
+    Serial.printf("SELFTEST accel %s model=%s steps=%u\n", (probe & HW_BMA_ONLINE) ? "ok" : "fail", model, (unsigned)instance.getStepCounter());
 
     if (probe & HW_RTC_ONLINE) {
         Serial.printf("SELFTEST rtc ok time=%s integrity=%s synced=%s\n", instance.rtc.strftime(DT_FMT_YMD_HMS),
@@ -487,37 +426,11 @@ static void runSelfTest()
         Serial.println("SELFTEST rtc fail chip=pcf8563");
     }
 
-    const size_t half = MIC_RATE;  // half a second of 16-bit mono
-    uint8_t *buf = (uint8_t *)ps_malloc(half);
-    int got = buf ? micRead(buf, half) : 0;
-    float rms = got > 0 ? web4Rms((int16_t *)buf, got / 2) : 0;
-    Serial.printf("SELFTEST mic %s rms=%.0f bytes=%d\n", (got == (int)half && rms > 0) ? "ok" : "fail", rms, got);
-
-    // The amplifier gives nothing back and the library's write always reports the full size. So: does the sound
-    // channel open (amp), and does the watch's own microphone hear a 0.6 s tone (speaker)? The write returns while
-    // the last 0.25 s still plays, so the microphone listens to that tail.
-    AudioOutputIf *out = instance.getAudioOutput();
-    float quietRms = 0, toneRms = 0;
-    bool opened = false;
-    if (buf) {
-        int q = micRead(buf, 3200);  // 100 ms of the room
-        quietRms = q > 0 ? web4Rms((int16_t *)buf, q / 2) : 0;
-        out->setVolume(100);
-        opened = out->open(16, 1, MIC_RATE);
-        if (opened) {
-            size_t bytes = makeTone(600, 12000);  // before reading toneBuf: the first call allocates it
-            out->write((uint8_t *)toneBuf, bytes);
-            micRead(buf, 4096);              // drop samples buffered before the write returned
-            int t = micRead(buf, 3200);      // 100 ms during the tone's tail
-            toneRms = t > 0 ? web4Rms((int16_t *)buf, t / 2) : 0;
-            drainAndClose(out);
-        }
-    }
-    bool heard = opened && toneRms > 3 * quietRms + 200;
-    Serial.printf("SELFTEST amp %s chip=max98357a channel_open=%s\n", opened ? "ok" : "fail", yn(opened));
-    Serial.printf("SELFTEST speaker %s method=own_mic tone_ms=600 rms_quiet=%.0f rms_tone=%.0f%s\n", heard ? "ok" : "unknown", quietRms,
-                  toneRms, heard ? "" : " (not heard by the mic: no speaker, or the mic missed it; listen on the Tone page)");
-    free(buf);
+    // v1c opens no microphone and no speaker (opts.initAudio = false): nothing records, nothing plays.
+    Serial.println("SELFTEST mic off driver=not_installed (v1c records no sound)");
+    Serial.println("SELFTEST amp off driver=not_installed");
+    Serial.printf("SELFTEST lora %s (the maker's start-up leaves the radio in standby; v1c does not use it)\n",
+                  (probe & HW_RADIO_ONLINE) ? "standby" : "absent");
 
     bool saved = savedCount > 0, joined = wifiState == W_JOINED;
     Serial.printf("SELFTEST wifi %s saved=%d joined=%s rssi=%d setup_open=%s web4=%d\n", joined ? "ok" : saved ? "fail" : "absent",
@@ -527,168 +440,66 @@ static void runSelfTest()
     Serial.printf("SELFTEST psram %s size=%u free=%u\n", ps > 0 ? "ok" : "fail", ps, ESP.getFreePsram());
     uint32_t fl = ESP.getFlashChipSize();
     Serial.printf("SELFTEST flash %s size=%u app=%u\n", fl == 16u * 1024 * 1024 ? "ok" : "fail", fl, ESP.getSketchSize());
+    // a 4x4 block of the card art's plain corner: proves the PNG decode and the dither on this chip
+    int bad = web4ArtCheck();
+    Serial.printf("SELFTEST art %s bad_px=%d of 16\n", bad == 0 ? "ok" : "fail", bad);
     bleSelfTest();
     otaSelfTest();
     Serial.printf("SELFTEST heap ok internal_free=%u internal_min=%u psram_free=%u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                   (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)ESP.getFreePsram());
-    Serial.printf("SELFTEST done fw=%s build=%s\n", WEB4_FW_VERSION, WEB4_GIT_SHA);
+    Serial.printf("SELFTEST done fw=%s seq=%u build=%s\n", WEB4_FW_VERSION, (unsigned)WEB4_FW_SEQ, WEB4_GIT_SHA);
 
-    selftestSummary = String("PMU ") + (pmu ? "ok" : "FAIL") + "  touch " + (instance.hasTouch() ? "ok" : "FAIL") +
-                      "\nhaptic " + ((probe & HW_DRV_ONLINE) ? "ok" : "FAIL") + "  accel " + model +
-                      "\nRTC " + ((probe & HW_RTC_ONLINE) ? "ok" : "FAIL") + "  mic rms " + String((int)rms) +
-                      "\ncharge limit " + String(ma) + " mA";
+    selftestSummary = String("Self-test: PMU ") + (pmu ? "ok" : "FAIL") + ", touch " + (instance.hasTouch() ? "ok" : "FAIL") +
+                      ", haptic " + ((probe & HW_DRV_ONLINE) ? "ok" : "FAIL") + ", accel " + model + ", RTC " +
+                      ((probe & HW_RTC_ONLINE) ? "ok" : "FAIL") + ", art " + (bad ? "FAIL" : "ok") + ", charge limit " + String(ma) + " mA";
 }
 
-// ---------- pages ----------
-static void refreshPages()
+void web4HwSelfTest() { runSelfTest(); }
+
+// ---------- the device half of the store ----------
+static void deviceToStore()
 {
-    char st[48];
-    float pct = instance.getBatteryPercent();
-    bool batt = hasBattery();
-    if (batt)
-        snprintf(st, sizeof(st), "%s%.0f%% %.2fV%s", instance.isCharging() ? LV_SYMBOL_CHARGE " " : "", pct, battMv() / 1000.0f,
-                 wifiState == W_JOINED ? "  " LV_SYMBOL_WIFI : "");
-    else
-        snprintf(st, sizeof(st), "no battery%s", wifiState == W_JOINED ? "  " LV_SYMBOL_WIFI : "");
-    lv_label_set_text(statusLbl, st);
-
-    setBody(P_PHONE, bleText() + "\n\n" + lastNotice);
-    setBody(P_WIFI, wifiText());
-    setBody(P_MOTION, String("Sensor: ") + (instance.detectedModel == DetectedModel::BMA423 ? "BMA423" :
-                      instance.detectedModel == DetectedModel::BMA456H ? "BMA456" : "not found") +
-                      "\nSteps: " + String((unsigned)instance.getStepCounter()) + "\nLast: " + lastMotion +
-                      "\n(tilt the wrist or double-tap)");
-    setBody(P_POWER, (batt ? String("Battery ") + String((int)pct) + "%  " + String(battMv() / 1000.0f, 2) + " V\n"
-                           : String("No battery (switch inside is off?)\n")) +
-                     (instance.isCharging() ? "Charging" : "Not charging") + " (limit " + String(instance.getChargeCurrent()) + " mA)\n\n" +
-                     selftestSummary + "\n" + otaText());
-}
-
-static void wakeScreen(const char *source);
-
-static void onTilePressed(lv_event_t *)
-{
-    lv_point_t pt = {0, 0};
-    if (lv_indev_active()) lv_indev_get_point(lv_indev_active(), &pt);
-    Serial.printf("EVENT touch x=%d y=%d page=%s\n", (int)pt.x, (int)pt.y, PAGE_TITLES[pageNow()]);
-    lv_obj_add_flag(updateLbl, LV_OBJ_FLAG_HIDDEN);  // a tap clears an update message
-    if (screenOff) wakeScreen("touch");  // before the release, so this tap does not also turn the page
-}
-
-static void onTileTapped(lv_event_t *)
-{
-    if (millis() - wakeMs < 600) return;  // the tap that woke the screen is not a page change
-    lv_tileview_set_tile_by_index(tileview, (pageNow() + 1) % P_COUNT, 0, LV_ANIM_ON);
-}
-
-static void buildUi()
-{
-    lv_obj_t *scr = lv_screen_active();
-    lv_obj_set_style_bg_color(scr, lv_color_black(), 0);
-    lv_obj_set_style_text_color(scr, lv_color_white(), 0);
-
-    lv_obj_t *logo = lv_label_create(lv_layer_top());
-    lv_label_set_text(logo, "Web4");
-    lv_obj_set_style_text_font(logo, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(logo, lv_color_white(), 0);
-    lv_obj_align(logo, LV_ALIGN_TOP_LEFT, 8, 4);
-
-    statusLbl = lv_label_create(lv_layer_top());
-    lv_obj_set_style_text_color(statusLbl, lv_color_white(), 0);
-    lv_obj_align(statusLbl, LV_ALIGN_TOP_RIGHT, -8, 12);
-    lv_label_set_text(statusLbl, "");
-
-    tileview = lv_tileview_create(scr);
-    lv_obj_add_event_cb(tileview, [](lv_event_t *) { Serial.printf("EVENT page %s\n", PAGE_TITLES[pageNow()]); }, LV_EVENT_VALUE_CHANGED, NULL);
-    lv_obj_set_size(tileview, 240, 200);
-    lv_obj_align(tileview, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_opa(tileview, LV_OPA_TRANSP, 0);
-    lv_obj_set_scrollbar_mode(tileview, LV_SCROLLBAR_MODE_OFF);
-    for (int i = 0; i < P_COUNT; i++) {
-        uint8_t dir = (i == 0 ? 0 : LV_DIR_LEFT) | (i == P_COUNT - 1 ? 0 : LV_DIR_RIGHT);
-        tiles[i] = lv_tileview_add_tile(tileview, i, 0, (lv_dir_t)dir);
-        lv_obj_add_event_cb(tiles[i], onTilePressed, LV_EVENT_PRESSED, NULL);
-        lv_obj_add_event_cb(tiles[i], onTileTapped, LV_EVENT_SHORT_CLICKED, NULL);
-        lv_obj_t *title = lv_label_create(tiles[i]);
-        lv_label_set_text(title, PAGE_TITLES[i]);
-        lv_obj_set_style_text_font(title, &lv_font_montserrat_20, 0);
-        lv_obj_align(title, LV_ALIGN_TOP_LEFT, 10, 4);
-        bodies[i] = lv_label_create(tiles[i]);
-        lv_obj_set_width(bodies[i], 220);
-        lv_label_set_long_mode(bodies[i], LV_LABEL_LONG_WRAP);
-        lv_obj_set_style_text_font(bodies[i], &lv_font_montserrat_16, 0);
-        lv_obj_align(bodies[i], LV_ALIGN_TOP_LEFT, 10, 36);
-    }
-    setBody(P_HOME, String("Version " WEB4_FW_VERSION " (") + WEB4_FW_SEQ + ")\nbuild " WEB4_GIT_SHA
-                    "\n\nSwipe or tap: next page\nSide button: action\n(never hold it: 4 s = off)");
-    setBody(P_SOUND, "Press the side button\nto play a tone");
-    setBody(P_MIC, MIC_HINT);
-    micBar = lv_bar_create(tiles[P_MIC]);
-    lv_obj_set_size(micBar, 200, 20);
-    lv_bar_set_range(micBar, 0, 100);
-    lv_obj_align(micBar, LV_ALIGN_BOTTOM_MID, 0, -16);
-    lv_obj_add_flag(micBar, LV_OBJ_FLAG_HIDDEN);
-
-    updateLbl = lv_label_create(lv_layer_top());  // over every page while an update runs
-    lv_obj_set_size(updateLbl, 240, 200);
-    lv_obj_align(updateLbl, LV_ALIGN_BOTTOM_MID, 0, 0);
-    lv_obj_set_style_bg_color(updateLbl, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(updateLbl, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_font(updateLbl, &lv_font_montserrat_20, 0);
-    lv_obj_set_style_pad_all(updateLbl, 12, 0);
-    lv_label_set_long_mode(updateLbl, LV_LABEL_LONG_WRAP);
-    lv_obj_add_flag(updateLbl, LV_OBJ_FLAG_HIDDEN);
-}
-
-// ---------- events, sleep ----------
-static void onDeviceEvent(const DeviceEvent &event, void *)
-{
-    if (event.type == POWER_EVENT && instance.getPMUEventType(event) == PMU_EVENT_KEY_CLICKED) {
-        Serial.printf("EVENT button page=%s\n", PAGE_TITLES[pageNow()]);
-        buttonPressed = true;
-    } else if (event.type == SENSOR_EVENT) {
-        switch (instance.getSensorEventType(event)) {
-        case SENSOR_TILT_DETECTED: lastMotion = "tilt"; break;
-        case SENSOR_DOUBLE_TAP_DETECTED: lastMotion = "double-tap"; break;
-        default: return;
-        }
-        Serial.printf("EVENT motion %s\n", lastMotion.c_str());
-    }
-}
-
-static void wakeScreen(const char *source)
-{
-    screenOff = false;
-    wakeMs = millis();
-    lv_display_trigger_activity(NULL);
-    instance.incrementalBrightness(255);
-    refreshPages();  // pages are not redrawn while the screen is off
-    Serial.printf("EVENT wake source=%s\n", source);
-}
-
-// On battery with the screen off: Wi-Fi off and a slower processor; the Bluetooth link stays held, so no
-// light sleep (the maker's lightSleep stops the radio, and the prebuilt Arduino core has no automatic light sleep).
-static void saveBattery(bool on)
-{
-    if (on == batterySaving) return;
-    batterySaving = on;
-    Serial.printf("EVENT battery_saver %s\n", on ? "on" : "off");
-    if (on) {
-        wifiOff();
-        setCpuFrequencyMhz(80);
+    static int lastMinute = -2, lastPct = -2;
+    static bool lastCharging = false;
+    time_t now = time(nullptr);
+    struct tm tm;
+    gmtime_r(&now, &tm);  // UTC, said on the date: the pipe does not carry his zone yet
+    int minute = tm.tm_year + 1900 >= 2025 ? tm.tm_hour * 60 + tm.tm_min : -1;
+    int pct = hasBattery() ? (int)instance.getBatteryPercent() : -1;
+    bool charging = instance.isCharging();
+    if (minute == lastMinute && pct == lastPct && charging == lastCharging) return;
+    lastMinute = minute;
+    lastPct = pct;
+    lastCharging = charging;
+    if (minute < 0) {
+        web4Copy(web4Store.clock, "--:--");
+        web4Copy(web4Store.date, "Clock not set");
     } else {
-        setCpuFrequencyMhz(240);
-        wifiStart();
+        static const char *DAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+        static const char *MONTHS[] = {"January", "February", "March", "April", "May", "June", "July",
+                                       "August", "September", "October", "November", "December"};
+        snprintf(web4Store.clock, sizeof(web4Store.clock), "%d:%02d", tm.tm_hour, tm.tm_min);
+        snprintf(web4Store.date, sizeof(web4Store.date), "%s %d %s UTC", DAYS[tm.tm_wday], tm.tm_mday, MONTHS[tm.tm_mon]);
     }
+    web4Store.battery = pct >= 0 && pct <= 100 ? pct : -1;
+    web4Store.charging = charging;
+    web4Touch();
 }
 
-static void sleepCheck()
+// The Watch screen's text: what v1a showed on its Home, Phone, Wi-Fi and Power pages.
+static void sysToStore()
 {
-    if (!screenOff && lv_display_get_inactive_time(NULL) >= IDLE_MS) {
-        screenOff = true;
-        instance.decrementBrightness(0);
-        Serial.println("EVENT screen_off");
-    }
+    float pct = instance.getBatteryPercent();
+    String s = String("Version " WEB4_FW_VERSION " (") + WEB4_FW_SEQ + "), build " WEB4_GIT_SHA "\n" +
+               (hasBattery() ? String("Battery ") + String((int)pct) + "%, " + String(battMv() / 1000.0f, 2) + " V"
+                             : String("No battery (switch inside off?)")) +
+               (instance.isCharging() ? ", charging" : "") + "\n\nPhone: " + bleText() + "\n\nWi-Fi: " + wifiText() + "\n\n" +
+               otaText() + "\n" + selftestSummary;
+    char buf[sizeof(web4Store.sys)];
+    web4Ascii(buf, sizeof(buf), s.c_str());
+    if (strcmp(buf, web4Store.sys) == 0) return;
+    memcpy(web4Store.sys, buf, sizeof(buf));
+    web4Touch();
 }
 
 // ---------- battery log ----------
@@ -715,6 +526,15 @@ static void powerSample()
     powerCount++;
     Serial.printf("POWER t=%u mv=%u pct=%u usb=%s link=%s screen=%s cpu=%u\n", (unsigned)p.s, p.mv, p.pct, yn(p.flags & 1),
                   yn(p.flags & 2), (p.flags & 4) ? "off" : "on", (unsigned)getCpuFrequencyMhz());
+    // v1a read, should 7: power off softly before the power chip's own cut at 2.6 V
+    static int low = 0;
+    low = hasBattery() && !(p.flags & 1) && p.mv < LOW_MV ? low + 1 : 0;
+    if (low >= 3) {
+        Serial.printf("EVENT power_off low_battery mv=%u\n", p.mv);
+        Serial.flush();
+        delay(200);
+        instance.shutdown();
+    }
 }
 
 // Prints the log and the average current over the latest unbroken stretch on battery, link held, screen off.
@@ -734,12 +554,10 @@ static void powerDump()
         }
         prevS = p.s;
     }
-    float ma = -1;
-    uint32_t secs = 0;
     if (start >= 0) {
         const PowerSample &a = powerLog[start % POWER_N], &b = powerLog[end % POWER_N];
-        secs = b.s - a.s;
-        ma = web4AvgMa(a.pct, b.pct, secs, BATTERY_MAH);
+        uint32_t secs = b.s - a.s;
+        float ma = web4AvgMa(a.pct, b.pct, secs, BATTERY_MAH);
         Serial.printf("POWER estimate held_link_screen_off minutes=%u pct_from=%u pct_to=%u mv_from=%u mv_to=%u avg_ma=%.1f%s\n",
                       (unsigned)(secs / 60), a.pct, b.pct, a.mv, b.mv, ma, ma < 0 ? " (too short or no drop yet)" : "");
     } else {
@@ -748,53 +566,158 @@ static void powerDump()
     Serial.printf("POWER done samples=%u\n", (unsigned)n);
 }
 
-// ---------- Bluetooth hooks (called from bleLoop) ----------
-static void showPhonePage()
-{
-    if (screenOff) wakeScreen("phone");
-    lv_display_trigger_activity(NULL);
-    lv_tileview_set_tile_by_index(tileview, P_PHONE, 0, LV_ANIM_OFF);
-    refreshPages();
-}
-
+// ---------- Bluetooth and update hooks ----------
 void web4OnPairPrompt(uint32_t pin)
 {
     if (!pin) {
-        refreshPages();
+        if (sysPairing) lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
+        sysPairing = false;
         return;
     }
-    showPhonePage();
-    buzz();
+    char t[160];
+    snprintf(t, sizeof(t), "Pair with this phone?\n\n%06u\n\nSame number on your phone?\nPress the side button\n(within 30 s).", (unsigned)pin);
+    sysShow(t, true);
+    web4HwBuzz(WEB4_BUZZ_KNOW);
 }
 
-void web4OnUpdating(const String &text)
-{
-    if (screenOff) wakeScreen("update");
-    lv_display_trigger_activity(NULL);
-    lv_label_set_text(updateLbl, text.c_str());
-    lv_obj_remove_flag(updateLbl, LV_OBJ_FLAG_HIDDEN);
-    lv_timer_handler();
-}
+void web4OnUpdating(const String &text) { sysShow(text.c_str(), false); }
 
-void web4OnNotification(const char *app, const char *title, const char *line, bool buzzIt)
+// ---------- buttons, touch, sleep ----------
+static void onDeviceEvent(const DeviceEvent &event, void *)
 {
-    lastNotice = String(app) + "\n" + title + "\n" + line;
-    showPhonePage();
-    if (buzzIt) buzz();
-}
-
-static void doAction()
-{
-    buzz();
-    switch (pageNow()) {
-    case P_SOUND: playTone(); break;
-    case P_MIC: recordAndPlay(); break;
-    case P_WIFI: if (wifiState != W_PORTAL) wifiStart(); break;
-    case P_POWER: runSelfTest(); break;
-    case P_PHONE: break;
-    default: break;
+    if (event.type == POWER_EVENT && instance.getPMUEventType(event) == PMU_EVENT_KEY_CLICKED) {
+        buttonClicked = true;
+    } else if (event.type == SENSOR_EVENT && instance.getSensorEventType(event) == SENSOR_TILT_DETECTED) {
+        tilted = true;  // the accelerometer's tilt: the nearest it has to a raise of the wrist
     }
-    lv_display_trigger_activity(NULL);
+}
+
+static void onTouchPressed(lv_event_t *)
+{
+    lv_point_t pt = {0, 0};
+    lv_indev_get_point(touchIn, &pt);
+    Serial.printf("EVENT touch x=%d y=%d page=%s\n", (int)pt.x, (int)pt.y, web4UiName(web4UiCurrent()));
+}
+
+static void buttonLoop()
+{
+    uint32_t now = millis();
+    if (buttonClicked) {
+        buttonClicked = false;
+        Serial.printf("EVENT button page=%s\n", web4UiName(web4UiCurrent()));
+        if (blePairPending()) {
+            bleConfirm(true);  // the watch's half of numeric comparison: this press is only that
+        } else if (now - wakeMs < WAKE_IGNORE_MS) {
+            // the click that woke the chip, reported late: already counted
+        } else if (screenOff) {
+            wakeScreen("button");
+            press.click(now);
+            wakeClick = true;
+        } else if (press.click(now) == WEB4_PRESS_DOUBLE) {
+            wakeClick = false;
+            web4UiPressDouble();
+        }
+    }
+    if (press.poll(now) == WEB4_PRESS_SINGLE) {
+        if (wakeClick) wakeClick = false;  // one press on a dark screen only wakes it
+        else web4UiPressSingle();
+    }
+    if (tilted) {
+        tilted = false;
+        if (screenOff) wakeScreen("tilt");
+    }
+    if (secondBuzzAt && (int32_t)(now - secondBuzzAt) >= 0) {
+        secondBuzzAt = 0;
+        instance.setHapticEffects(HAPTIC_SHORT);
+        instance.vibrator();
+    }
+}
+
+// v1b read, must 1: while the screen is dark LVGL gets no touch at all; a touch only wakes the screen.
+static void darkTouchLoop()
+{
+    if (!screenOff) return;
+    int16_t x, y;
+    if (instance.getPoint(&x, &y, 1)) wakeScreen("touch");
+}
+
+// On battery with the screen off: Wi-Fi off and a slower processor; the Bluetooth link stays held.
+static void saveBattery(bool on)
+{
+    if (on == batterySaving) return;
+    batterySaving = on;
+    Serial.printf("EVENT battery_saver %s\n", on ? "on" : "off");
+    if (on) {
+        wifiOff();
+        setCpuFrequencyMhz(80);
+    } else {
+        setCpuFrequencyMhz(240);
+        wifiStart();
+    }
+}
+
+static void sleepCheck()
+{
+    uint32_t idle = lv_display_get_inactive_time(NULL);
+    if (web4UiCurrent() == WEB4_SCR_LISTEN) {  // never dark while he is speaking
+        lv_display_trigger_activity(NULL);
+        return;
+    }
+    if (!screenOff && idle >= SCREEN_IDLE_MS) {
+        screenOff = true;
+        if (touchIn) lv_indev_enable(touchIn, false);
+        instance.decrementBrightness(0);
+        Serial.println("EVENT screen_off");
+    }
+    // Light sleep stops the radio: the pen's ruling is that the link and the buzz come before battery life, so
+    // never while a phone is linked, or bonded and gone less than 10 minutes. On USB never (rescue, serial).
+    if (!screenOff || idle < SLEEP_IDLE_MS || instance.isUsbIn() || wifiState == W_PORTAL || blePairPending()) return;
+    int bonds = bleBonds();
+    if (bleLinkHeld() || (bonds > 0 && millis() - linkSeenMs < LINK_GONE_MS)) return;
+    Serial.printf("EVENT sleep reason=%s\n", bonds ? "link_gone_10min" : "no_phone_bonded");
+    instance.lightSleep((WakeupSource_t)(WAKEUP_SRC_TOUCH_PANEL | WAKEUP_SRC_POWER_KEY));
+    uint64_t pins = esp_sleep_get_ext1_wakeup_status();
+    instance.getPoint(nullptr, nullptr, 0);  // drop the touch that woke us
+    bool byButton = pins & (1ULL << PMU_INT);
+    wakeScreen(byButton ? "button" : (pins & (1ULL << TP_INT)) ? "touch" : "unknown");
+    bleWake();
+    linkSeenMs = millis();  // ten more minutes for the phone to come back before the next sleep
+    if (byButton) {  // the waking press is the first click: a second one now starts listening
+        press.click(millis());
+        wakeClick = true;
+    }
+}
+
+// A warm restart can leave a chip on the shared I2C bus holding SDA low mid-byte; the maker's begin() then
+// fails to find the power chip and aborts (seen on his watch, LilyGoWatchS3.cpp:215, 19 Dec). Clock the bus
+// free and look for the power chip ourselves first; if it still does not answer, start without it rather
+// than abort (an abort on a new image's first boot is a rollback).
+static bool pmuReachable()
+{
+    for (int attempt = 0; attempt < 5; attempt++) {
+        pinMode(SDA, INPUT_PULLUP);
+        pinMode(SCL, OUTPUT_OPEN_DRAIN);
+        for (int i = 0; i < 16 && digitalRead(SDA) == LOW; i++) {  // up to 16 clocks until the slave lets go
+            digitalWrite(SCL, LOW);
+            delayMicroseconds(10);
+            digitalWrite(SCL, HIGH);
+            delayMicroseconds(10);
+        }
+        pinMode(SDA, OUTPUT_OPEN_DRAIN);  // a STOP: SDA rises while SCL is high
+        digitalWrite(SDA, LOW);
+        delayMicroseconds(10);
+        digitalWrite(SCL, HIGH);
+        delayMicroseconds(10);
+        digitalWrite(SDA, HIGH);
+        delayMicroseconds(10);
+        Wire.begin(SDA, SCL);
+        Wire.beginTransmission(0x34);  // AXP2101
+        bool ok = Wire.endTransmission() == 0;
+        Wire.end();
+        if (ok) return true;
+        delay(50 * (attempt + 1));
+    }
+    return false;
 }
 
 void setup()
@@ -807,36 +730,61 @@ void setup()
     LilyGoDeviceInitOptions opts = instance.getDefaultInitOptions();
     opts.initFatfs = false;  // no USB drive: Wi-Fi settings live in NVS
     opts.initGps = false;    // not fitted on the plain T-Watch S3
-    instance.begin(opts);    // before the serial wait, so the charge limit lands at once (READ should 4)
-    instance.setChargeCurrent(CHARGE_LIMIT_MA);
+    opts.initAudio = false;  // v1b read, must 4: no microphone driver unless the pipe streams sound (it does not)
+    bool pmuOk = pmuReachable();
+    opts.initPmu = pmuOk;
+    instance.begin(opts);    // before the serial wait, so the charge limit lands at once
+    if (pmuOk) instance.setChargeCurrent(CHARGE_LIMIT_MA);
     for (uint32_t t0 = millis(); !Serial && millis() - t0 < 1500;) delay(10);
 
-    Serial.printf("WEB4 charge_limit set_ma=%u read_ma=%u\n", CHARGE_LIMIT_MA, instance.getChargeCurrent());
+    if (pmuOk) Serial.printf("WEB4 charge_limit set_ma=%u read_ma=%u\n", CHARGE_LIMIT_MA, instance.getChargeCurrent());
+    else Serial.println("WEB4 pmu_absent (did not answer after 5 tries; started without it: no button, no battery, the chip keeps its last charge limit)");
 
-    instance.setHapticEffects(HAPTIC_EFFECT);
+    instance.setHapticEffects(HAPTIC_SHORT);
     instance.onEvent(onDeviceEvent);
     beginLvglHelper(instance);
-    buildUi();
-    instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
+    touchIn = lv_indev_get_next(NULL);
+    if (touchIn) lv_indev_add_event_cb(touchIn, onTouchPressed, LV_EVENT_PRESSED, NULL);
 
     WiFi.persistent(false);  // the watch's own NVS namespace holds the network, nowhere else
     sntp_set_time_sync_notification_cb([](struct timeval *) { timeSynced = true; });
     bleBegin();
+    web4BackendBegin();
+    deviceToStore();
+    sysToStore();
+    web4UiBegin();
+
+    sysLbl = lv_label_create(lv_layer_top());  // pairing digits and update progress, over every screen
+    lv_obj_set_size(sysLbl, 240, 240);
+    lv_obj_set_style_bg_color(sysLbl, lv_color_hex(0x16161F), 0);
+    lv_obj_set_style_bg_opa(sysLbl, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(sysLbl, lv_color_hex(0xE8E8ED), 0);
+    lv_obj_set_style_text_font(sysLbl, &lv_font_montserrat_20, 0);
+    lv_obj_set_style_text_align(sysLbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_pad_all(sysLbl, 16, 0);
+    lv_obj_set_style_pad_top(sysLbl, 36, 0);
+    lv_label_set_long_mode(sysLbl, LV_LABEL_LONG_MODE_WRAP);
+    lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(sysLbl, [](lv_event_t *) {  // a tap clears an update message; pairing waits for the button
+        if (!sysPairing) lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
+    }, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
+
+    instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
     wifiStart();
-    refreshPages();
+    linkSeenMs = millis();
     lv_timer_handler();
     runSelfTest();
-    refreshPages();
+    sysToStore();
 }
 
 void loop()
 {
-    static uint32_t lastRefresh = 0, lastPower = 0;
+    static uint32_t lastSecond = 0, lastPower = 0;
     static String line;
     instance.loop();
-    lv_timer_handler();
-    // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds);
-    // "ota ..." lines end with a newline. Nothing typed is ever echoed back.
+    // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds); lines ending in a
+    // newline: "ota ...", "demo on", "demo off". Nothing typed is ever echoed back.
     while (Serial.available()) {
         char ch = Serial.read();
         if (line.isEmpty() && (ch == 't' || ch == 'p' || ch == 'f')) {
@@ -844,19 +792,19 @@ void loop()
             else if (ch == 'p') powerDump();
             else bleForget();
         } else if (ch == '\n' || ch == '\r') {
+            line.trim();
             if (line.startsWith("ota")) otaCommand(line.substring(3));
+            else if (line == "demo on") web4DemoSet(true);
+            else if (line == "demo off") web4DemoSet(false);
             line = "";
         } else if (line.length() < 4096) {
             line += ch;
         }
     }
-    if (buttonPressed) {
-        buttonPressed = false;
-        if (blePairPending()) bleConfirm(true);  // the watch's half of numeric comparison
-        else if (screenOff) wakeScreen("button");
-        else doAction();
-    }
+    buttonLoop();
+    darkTouchLoop();
     bleLoop();
+    if (bleLinkHeld()) linkSeenMs = millis();
     wifiLoop();
 #ifdef WEB4_OTA_TEST_CRASH
     // Test image only (env ota_test_crash): restarts before it is healthy, so the bootloader must roll back.
@@ -866,19 +814,23 @@ void loop()
         esp_restart();
     }
 #else
-    if (bleAlive()) otaHealthy();  // the screen came up in setup(); Bluetooth now advertises or holds a link
+    if (bleAlive()) otaHealthy();  // the screens were built in setup(); Bluetooth now advertises or holds a link
 #endif
-    if (millis() - lastRefresh > 1000) {
-        lastRefresh = millis();
-        if (!screenOff) refreshPages();
+    if (millis() - lastSecond > 1000) {
+        lastSecond = millis();
+        deviceToStore();
+        if (!screenOff) sysToStore();
         bool usb = instance.isUsbIn();
-        saveBattery(screenOff && !usb && wifiState != W_PORTAL);  // also catches USB pulled out (READ should 5)
+        saveBattery(screenOff && !usb && wifiState != W_PORTAL);  // also catches USB pulled out
         otaLoop(wifiState == W_JOINED, usb);
     }
     if (millis() - lastPower > POWER_EVERY_MS) {
         lastPower = millis();
         powerSample();
     }
+    web4BackendLoop(millis());
+    web4UiLoop();
+    lv_timer_handler();
     sleepCheck();
     delay(screenOff ? 20 : 5);
 }
