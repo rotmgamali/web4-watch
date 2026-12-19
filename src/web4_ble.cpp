@@ -48,7 +48,7 @@ static NimBLEServer *server;
 static NimBLECharacteristic *upChr;
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile uint16_t mtu = 23;
-static volatile bool encrypted, upReady, restartAdv = true, authDone, authOk, authBonded, authJustWorks, pairPending;
+static volatile bool encrypted, upReady, restartAdv = true, authDone, authOk, authBonded, authJustWorks, authPaired, authPressed, pairPending;
 static volatile uint32_t pairPin;
 static volatile uint16_t pairConn, authConn;
 // v1d read, must 1: the link a pairing ran on (NimBLE asked for a passkey or a yes/no), and the link his press
@@ -145,6 +145,9 @@ class ServerCb : public NimBLEServerCallbacks {
         // would pass): only a bond made with the six digits confirmed on both sides counts.
         authOk = ci.isEncrypted() && ci.isAuthenticated() && ci.isBonded();
         authJustWorks = ci.isEncrypted() && !ci.isAuthenticated();  // a bond made with no digits: never kept
+        // Smooth read, must 1: taken here, before a drop's onDisconnect can clear pairedOn and confirmedOn.
+        authPaired = pairedOn == authConn;
+        authPressed = confirmedOn == authConn;
         authDone = true;
     }
 };
@@ -573,15 +576,21 @@ void bleLoop()
     if (authDone) {
         authDone = false;
         bool live = conn != BLE_HS_CONN_HANDLE_NONE && conn == authConn;
-        bool paired = pairedOn == authConn, pressed = confirmedOn == authConn;  // a new bond here, his press here
+        bool paired = authPaired, pressed = authPressed;  // a new bond on that link, his press on that link
         bool keep = web4KeepBond(authOk, paired, pressed);
+        bool drop = web4DropBond(authJustWorks, authOk, paired, pressed) && NimBLEDevice::isBonded(authAddr);
         Serial.printf("BLE auth encrypted=%s bonded=%s mtu=%u live=%s new_bond=%s pressed=%s\n", authOk ? "yes" : "no",
                       authBonded ? "yes" : "no", (unsigned)mtu, live ? "yes" : "no", paired ? "yes" : "no", pressed ? "yes" : "no");
         if (live && keep && encrypted) {
             // the same link again (NimBLE's 30 s security timer, a key refresh): nothing to redo
         } else if (!live) {
-            // Must 2 of the v1c read: the link is already gone (a drop with security pending, or a timer): never
-            // touch a bond for it; the disconnect path re-advertises.
+            // Must 2 of the v1c read: the link is already gone (a drop with security pending, or a timer); the
+            // disconnect path re-advertises. Only a bond made on it without his press goes (smooth read, must 1):
+            // his phone's stored bond reconnecting has no pairing on the link, so it is never touched.
+            if (drop) {
+                NimBLEDevice::deleteBond(authAddr);
+                Serial.println("BLE bond_deleted why=new_bond_without_press link=gone");
+            }
         } else if (keep) {
             encrypted = true;
             authFails = 0;
@@ -599,7 +608,7 @@ void bleLoop()
             // (Just Works, or one made on this link that his press did not confirm): his phone's bond is never
             // deleted by a failed or dropped attempt.
             encrypted = false;
-            if ((authJustWorks || (authOk && paired)) && NimBLEDevice::isBonded(authAddr)) NimBLEDevice::deleteBond(authAddr);
+            if (drop) NimBLEDevice::deleteBond(authAddr);
             server->disconnect(authConn);
             if (authFails < 5) authFails++;
             advHoldUntil = millis() + (authFails < 5 ? 1000u << authFails : 30000u);

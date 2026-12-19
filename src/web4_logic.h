@@ -113,6 +113,12 @@ inline bool web4HexSha(const char *hex, uint8_t out[32])
 // v1d read, must 1: a link is trusted only if it is encrypted, authenticated and bonded, and a bond made on this
 // link (a pairing ran on it) only if his press on the watch confirmed this same link. A bond from before needs no press.
 inline bool web4KeepBond(bool authOk, bool pairedHere, bool pressedHere) { return authOk && (!pairedHere || pressedHere); }
+// Smooth read, must 1: the bonds to delete, whether the link is still up or already gone: one made with no digits
+// (Just Works), or one made on that link that his press did not confirm. A bond from before is never deleted.
+inline bool web4DropBond(bool justWorks, bool authOk, bool pairedHere, bool pressedHere)
+{
+    return justWorks || (authOk && pairedHere && !pressedHere);
+}
 
 // An update is taken only if it is newer than what runs, is not the one that already failed, fits the slot,
 // and comes over https.
