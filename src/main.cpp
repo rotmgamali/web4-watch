@@ -39,6 +39,11 @@ static const uint32_t PORTAL_MS = 300000;         // the open setup network clos
 static const float BATTERY_MAH = 470;
 static const uint32_t POWER_EVERY_MS = 60000;
 static const float LOW_MV = 3300;                 // three samples in a row below this on battery: soft power-off
+// LVGL draws in strips held in internal DMA memory: the maker's full-screen PSRAM buffers make the SPI driver borrow
+// a 38,400-byte internal copy per piece, which fails once Wi-Fi and Bluetooth are up, and the rest of the paint is dropped.
+// 10 rows: two strips take 9,600 bytes, leaving about 21 KB of the 31 KB internal_min v1c read with Wi-Fi and Bluetooth up.
+static const uint32_t STRIP_ROWS = 10;
+static const uint32_t STRIP_BYTES = 240 * STRIP_ROWS * 2;
 
 // ---------- state ----------
 static volatile bool buttonClicked = false, tilted = false;
@@ -47,6 +52,8 @@ static uint32_t wakeMs = 0, secondBuzzAt = 0, linkSeenMs = 0;
 static Web4PressDetector press;
 static lv_indev_t *touchIn;
 static lv_obj_t *sysLbl;        // over every screen: the pairing digits and update progress (v1a's)
+static void *strip[2];          // LVGL's draw strips (STRIP_ROWS); both null: the maker's PSRAM buffers stay in use
+static bool strips = false;
 static bool sysPairing = false;
 static String selftestSummary = "Self-test not run yet";
 
@@ -437,7 +444,8 @@ static void runSelfTest()
     Serial.printf("SELFTEST charge_limit %s set_ma=%u read_ma=%u\n", (ma > 0 && ma <= CHARGE_LIMIT_MA) ? "ok" : "fail", CHARGE_LIMIT_MA, ma);
 
     // The display's read line is not wired, so the panel cannot be read back: ok means it was set up.
-    Serial.printf("SELFTEST display ok driver=st7789v3 readback=none brightness=%u\n", instance.getBrightness());
+    Serial.printf("SELFTEST display ok driver=st7789v3 readback=none brightness=%u strips=%s rows=%u\n", instance.getBrightness(),
+                  yn(strips), strips ? (unsigned)STRIP_ROWS : 240u);
     Serial.printf("SELFTEST touch %s chip=ft6336u\n", instance.hasTouch() ? "ok" : "fail");
     Serial.printf("SELFTEST haptic %s chip=drv2605 effect=%u\n", (probe & HW_DRV_ONLINE) ? "ok" : "fail", HAPTIC_SHORT);
 
@@ -745,6 +753,9 @@ static bool pmuReachable()
 
 void setup()
 {
+    // first, before the drivers, Bluetooth and Wi-Fi split the internal heap
+    strip[0] = heap_caps_aligned_alloc(16, STRIP_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    strip[1] = heap_caps_aligned_alloc(16, STRIP_BYTES, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     pinMode(IR_SEND, OUTPUT);
     digitalWrite(IR_SEND, LOW);  // IR emitter unused: a shop review reports heat when it is driven
 
@@ -766,6 +777,17 @@ void setup()
     instance.setHapticEffects(HAPTIC_SHORT);
     instance.onEvent(onDeviceEvent);
     beginLvglHelper(instance);
+    // Two strips, never one: the panel sends while LVGL draws the next strip into the other; esp_lcd waits for the
+    // earlier colour transfer before the next draw's commands, so a strip is never rewritten while it is still going out.
+    // The helper's rounder (an event on the display) and colour format (read here into the new buffers) both stay.
+    strips = strip[0] && strip[1];
+    if (strips) {
+        lv_display_set_buffers(lv_display_get_default(), strip[0], strip[1], STRIP_BYTES, LV_DISPLAY_RENDER_MODE_PARTIAL);
+    } else {
+        heap_caps_free(strip[0]);
+        heap_caps_free(strip[1]);
+        Serial.println("WEB4 display strips=no");
+    }
     touchIn = lv_indev_get_next(NULL);
     if (touchIn) lv_indev_add_event_cb(touchIn, onTouchPressed, LV_EVENT_PRESSED, NULL);
 

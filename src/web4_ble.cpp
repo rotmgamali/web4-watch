@@ -5,6 +5,7 @@
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <freertos/idf_additions.h>  // xQueueCreateWithCaps
+#include "nimble/nimble/host/include/host/ble_store.h"
 #include "web4_ancs.h"
 #include "web4_pipe.h"
 
@@ -43,7 +44,7 @@ static NimBLEServer *server;
 static NimBLECharacteristic *upChr;
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
 static volatile uint16_t mtu = 23;
-static volatile bool encrypted, upWanted, restartAdv = true, authDone, authOk, authBonded, authJustWorks, pairPending;
+static volatile bool encrypted, upReady, restartAdv = true, authDone, authOk, authBonded, authJustWorks, pairPending;
 static volatile uint32_t pairPin;
 static volatile uint16_t pairConn, authConn;
 static uint32_t rxDropped;  // counted from both tasks; a lost count is harmless
@@ -86,7 +87,7 @@ class ServerCb : public NimBLEServerCallbacks {
     {
         connAt = millis();  // before conn: bleLoop must never see the new link with an old time
         encrypted = false;
-        upWanted = false;
+        upReady = false;
         conn = ci.getConnHandle();
         NimBLEDevice::startSecurity(conn);  // encryption first: the pipe and ANCS both need it
         s->setDataLen(conn, 251);
@@ -96,7 +97,6 @@ class ServerCb : public NimBLEServerCallbacks {
     {
         conn = BLE_HS_CONN_HANDLE_NONE;
         encrypted = false;
-        upWanted = false;
         pairPending = false;
         restartAdv = true;
         Serial.printf("BLE disconnected reason=%d\n", reason);
@@ -139,11 +139,12 @@ class DownCb : public NimBLECharacteristicCallbacks {
 class UpCb : public NimBLECharacteristicCallbacks {
     void onSubscribe(NimBLECharacteristic *, NimBLEConnInfo &ci, uint16_t sub) override
     {
-        // Remember what the phone asked; the watch sends on UP only once the link is held (bleLinkHeld), so a
-        // subscription written before the pairing finished (iOS does that) still counts afterwards.
-        // No second startSecurity here (v1c read, should 3): onConnect asked once; a surplus request timed out
+        // No flag kept here: a bonded iPhone that reconnects need not write the CCCD again, and the watch never
+        // PINGed (FAULTS 431). UP is sent whenever the link is held (bleLinkHeld); a fresh PONG says the app is there.
+        // No second startSecurity either (v1c read, should 3): onConnect asked once; a surplus request timed out
         // after 30 s and came back as a second auth event.
-        upWanted = sub & 1;
+        (void)ci;
+        (void)sub;
     }
 };
 
@@ -173,6 +174,27 @@ static void setBusy(bool b)
 }
 
 bool bleLinkHeld() { return conn != BLE_HS_CONN_HANDLE_NONE && encrypted; }
+
+// The stack's own record of the phone's subscription to UP (persisted for a bonded link), for the self-test only.
+static bool upSubscribed(uint16_t h)
+{
+    if (h == BLE_HS_CONN_HANDLE_NONE) return false;
+    ble_store_key_cccd k = {};
+    k.peer_addr = *server->getPeerInfoByHandle(h).getIdAddress().getBase();
+    k.chr_val_handle = upChr->getHandle();
+    ble_store_value_cccd v;
+    return ble_store_read_cccd(&k, &v) == 0 && (v.flags & 1);
+}
+
+static void upSent()
+{
+    txFrames++;
+    if (!upReady) {
+        upReady = true;
+        Serial.println("PIPE up ready");
+    }
+}
+
 bool blePairPending() { return pairPending; }
 bool bleAlive() { return bleUp && (NimBLEDevice::getAdvertising()->isAdvertising() || conn != BLE_HS_CONN_HANDLE_NONE); }
 
@@ -194,12 +216,12 @@ void bleForget()
 // ---------- the pipe ----------
 static bool sendFrame(uint8_t stream, uint8_t type, uint16_t seq, const uint8_t *data, size_t len)
 {
-    if (!bleLinkHeld() || !upWanted) return false;
+    if (!bleLinkHeld()) return false;  // the wall: encrypted, authenticated (digits confirmed) and bonded
     uint8_t out[251];
     size_t n = web4PipeBuild(out, sizeof(out), stream, type, seq, data, len);
     if (!n || n > (size_t)mtu - 3) return false;
-    if (!upChr->notify(out, n, conn)) return false;
-    txFrames++;
+    if (!upChr->notify(out, n, conn)) return false;  // NimBLE sends this whatever the CCCD says
+    upSent();
     return true;
 }
 
@@ -529,7 +551,7 @@ void bleLoop()
     burstPump();
     if (ancsOn) ancsLoop();
     if (busy && !burstLeft && (int32_t)(millis() - busyUntil) > 0) setBusy(false);
-    if (bleLinkHeld() && upWanted && millis() - pingAt >= PING_EVERY_MS) {
+    if (bleLinkHeld() && millis() - pingAt >= PING_EVERY_MS) {
         pingAt = millis();
         const uint8_t p[2] = {'w', '4'};
         sendFrame(PIPE_PING_STREAM, PIPE_PING, ++pingSeq, p, 2);
@@ -542,7 +564,7 @@ void bleWake() { if (conn == BLE_HS_CONN_HANDLE_NONE) restartAdv = true; }
 Web4Conn web4LinkConn()
 {
     if (!bleLinkHeld()) return WEB4_NO_LINK;
-    return upWanted && pongAt && millis() - pongAt < APP_GONE_MS ? WEB4_LINKED : WEB4_NO_APP;
+    return pongAt && millis() - pongAt < APP_GONE_MS ? WEB4_LINKED : WEB4_NO_APP;
 }
 
 bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *text)
@@ -553,8 +575,8 @@ bool web4LinkSendAct(uint16_t seq, uint8_t kind, const char *id, const char *tex
     for (uint8_t part = 0; !last; part++) {
         uint8_t out[251];
         size_t n = web4PipeActPiece(out, sizeof(out), seq, kind, id, text, room, part, last);
-        if (!n || !upWanted || !bleLinkHeld() || !upChr->notify(out, n, conn)) return false;
-        txFrames++;
+        if (!n || !bleLinkHeld() || !upChr->notify(out, n, conn)) return false;
+        upSent();
     }
     return true;
 }
@@ -577,8 +599,11 @@ String bleText()
 
 void bleSelfTest()
 {
-    Serial.printf("SELFTEST ble %s addr=%s bonds=%d conn=%s encrypted=%s mtu=%u pipe_rx=%u pipe_tx=%u bad=%u dropped=%u no_credit=%u ancs=%s\n",
+    uint16_t h = conn;  // read once: the radio task can drop the link meanwhile
+    bool c = h != BLE_HS_CONN_HANDLE_NONE;
+    Serial.printf("SELFTEST ble %s addr=%s bonds=%d conn=%s encrypted=%s authed=%s up_sub=%s mtu=%u pipe_rx=%u pipe_tx=%u bad=%u dropped=%u no_credit=%u ancs=%s\n",
                   bleUp ? "ok" : "fail", NimBLEDevice::getAddress().toString().c_str(), NimBLEDevice::getNumBonds(),
-                  conn != BLE_HS_CONN_HANDLE_NONE ? "yes" : "no", encrypted ? "yes" : "no", (unsigned)mtu, (unsigned)rxFrames,
+                  c ? "yes" : "no", encrypted ? "yes" : "no", c && server->getPeerInfoByHandle(h).isAuthenticated() ? "yes" : "no",
+                  upSubscribed(h) ? "yes" : "no", (unsigned)mtu, (unsigned)rxFrames,
                   (unsigned)txFrames, (unsigned)badFrames, (unsigned)rxDropped, (unsigned)noCredit, ancsOn ? "on" : "off");
 }

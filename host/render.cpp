@@ -127,7 +127,7 @@ int main(int argc, char **argv)
     web4Copy(web4Store.clock, "9:41");  // what main.cpp writes from the clock chip on the watch
     web4Copy(web4Store.date, "Friday 18 December UTC");
     web4Store.battery = 82;
-    web4Copy(web4Store.sys, "Version 0.4.0 (5), build 00000000\nBattery 82%, 4.02 V\n\nPhone: paired, Web4 Relay app answers. "
+    web4Copy(web4Store.sys, "Version 0.4.0 (6), build 00000000\nBattery 82%, 4.02 V\n\nPhone: paired, Web4 Relay app answers. "
                             "Pipe in 12 out 12, MTU 247. Notifications: on\n\nWi-Fi: none saved: tap Set up Wi-Fi\n\n"
                             "Update: no check yet\nSelf-test: PMU ok, touch ok, haptic ok, accel BMA423, RTC ok, art ok, charge limit 125 mA");
     web4Touch();
