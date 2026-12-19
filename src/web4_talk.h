@@ -252,7 +252,7 @@ inline void web4TalkStopLine(TalkStop s, const TalkRules &r, bool linkHeld, cons
     case TALK_STOP_PHONE_CLOSED: t = "Stopped: the phone ended the talk"; break;
     case TALK_STOP_LINK: t = "Stopped: phone out of reach"; break;
     case TALK_STOP_MIC: t = "Stopped: the microphone did not start"; break;
-    case TALK_STOP_MTU: t = "Not started: the link to your phone is too small for sound. Open Web4 Relay and try again."; break;
+    case TALK_STOP_MTU: t = "Not started: the link to your phone is still setting up. Try again in a minute."; break;
     default: break;
     }
     snprintf(out, cap, "%s", t);

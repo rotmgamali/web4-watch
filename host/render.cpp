@@ -264,7 +264,7 @@ int main(int argc, char **argv)
         talkBar(WEB4_TALK_LIVE, "", 0, 0, 0, 10);  // the fallback road: sent, never taken
         talkBar(WEB4_TALK_LIVE, "send it to the bank", 3, 3, 0, 40);
         snap("talk-live-card-sent-not-taken");
-        talkBar(WEB4_TALK_STOPPED, "Not started: the link to your phone is too small for sound. Open Web4 Relay and try again.", 0, 0, 0, 0);
+        talkBar(WEB4_TALK_STOPPED, "Not started: the link to your phone is still setting up. Try again in a minute.", 0, 0, 0, 0);
         snap("talk-stopped-longest-line");
         talkBar(WEB4_TALK_OFF, "", 0, 0, 0, 0);
         snap("talk-off-card-back-again");

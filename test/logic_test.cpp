@@ -210,9 +210,10 @@ int main()
         assert(web4PipeParse(ack, 5, f) && web4PipeAck(f, res) && res == 0 && f.seq == 9);
         assert(!web4PipeParse(ackOn0, 5, f));
         assert(web4PipeParse(ackBad, 5, f) && !web4PipeAck(f, res));
-        const uint8_t ten[] = {0xFF, 10, 0, 0}, tenOn0[] = {0, 10, 0, 0}, eleven[] = {0xFF, 11, 0, 0};
+        const uint8_t ten[] = {0xFF, 10, 0, 0}, tenOn0[] = {0, 10, 0, 0}, twelve[] = {0xFF, 12, 0, 0}, thirteen[] = {0xFF, 13, 0, 0};
         assert(web4PipeParse(ten, 4, f) && f.type == PIPE_SYNC);  // v1d: SYNC on the link stream only
-        assert(!web4PipeParse(tenOn0, 4, f) && !web4PipeParse(eleven, 4, f));
+        // live talk: TALK (11) and VIEW (12) are link frames; 13 is still unknown
+        assert(!web4PipeParse(tenOn0, 4, f) && web4PipeParse(twelve, 4, f) && !web4PipeParse(thirteen, 4, f));
         const uint8_t line[] = {0xFF, PIPE_LINE, 0, 0, 2, 2, 'O', 'S', 'h', 'i'};
         uint8_t b;
         char from[8], text[8], tiny[2];
