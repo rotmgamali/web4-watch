@@ -251,3 +251,71 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 - Phrases not yet sent are kept in memory 10 minutes at most, then dropped and counted.
 - During a talk the phone holds `watch_sync {waitMs: 8000, after: <last line.n>}` open back to back, so a reply reaches
   the watch as a `SYNC` within about a second.
+
+## Update 20 (watch firmware 0.6.0, seq 20): a talk holds through a gap; why it ended; the conversation page
+
+Built in the watch (`watch/fw-update-20`), not yet in the app. Brief: `pen/briefs/BRIEF-WATCH-UPDATE-20.md`. Each line
+says what today's app (`ios/relay-6` at `ae90214`) does with it, so the firmware works with that app no worse than
+update 19 did, and what the next app must do. A new app must also work with update 19 (rule 13).
+
+1. **`OPEN` target 4 is 9 bytes:** `target(1)=4 format(1) talk(4, big-endian, never 0) resume(1) held(2, big-endian)`.
+   `talk` is the watch's number for this talk, the same on every `OPEN` of it; `resume` is 0 on the first `OPEN`, 1 on
+   every later one; `held` is the seconds of sound the watch holds at that moment. Today's app reads only target and
+   format (extra bytes ignored).
+2. **A gap never ends a talk before 2 minutes.** No frame accepted for 3 s, or the link dropped: the watch keeps the
+   microphone on, keeps up to 126 s of encoded frames in its memory (the oldest dropped and counted in `lost` past
+   that), and its bar says "Holding: phone out of reach. N s held" (or "phone not taking sound"). It ends the talk only
+   when no frame has been accepted for **120 s**; his double press still ends it at once.
+3. **The watch opens the talk again** on stream 1 with the same `talk` and `resume` 1 when its stream is gone (the link
+   dropped, or the phone sent `CLOSE` reason 3 on the talk stream) and the link is back with a fresh `PONG`, at most
+   every 2 s, and only at an MTU that carries the frames it holds. It then sends `VIEW` again and the held frames in
+   order, then live sound, at most **twice real time** after a burst of about 2 s of sound. With the stream still open
+   (the app was only suspended), it simply goes on when credit comes back.
+4. **The next app, at a link drop during a talk whose `OPEN` had a `talk` number** (9 bytes): do not end the
+   talk. Keep its door talk (`watch_talk`'s `talk` and `seq`), its sender and its recogniser, and wait up to **150 s**
+   for an `OPEN` 4 with `resume` 1 and the same `talk`. On it: continue the SAME door talk (same `talk`, next `seq`), grant
+   `CREDIT 32` as for any `OPEN`, take the stream's frames from seq 1 as for a new stream, and feed them to the same
+   recogniser in order. No such `OPEN` in 150 s: end the talk with why `lost`, as today. An `OPEN` with `resume` 1 and a
+   `talk` it does not hold (the app restarted, or it already ended it): start a new talk, as today (the held sound goes
+   into it). An `OPEN` of 2 bytes (update 19): end at a link drop at once, exactly as today.
+   *Today's app:* ends the talk at the drop (door why `lost`), and takes the reopening as a new talk: the held sound
+   reaches his chat as a second talk message. No worse than update 19, where the talk was simply over.
+5. **`DATA` on a talk stream the phone does not hold** (the app was restarted while iOS kept the link up for
+   notifications): the next app answers `CLOSE` reason 3 on that stream, once; the watch then opens the talk again (rule 3).
+   *Today's app* drops such `DATA` without a word; the watch then holds and ends the talk after 2 minutes (cause 6).
+6. **Catching up and the recogniser.** Today's app on iOS 26 stops a talk (why 8) when more than 30 s of sound wait for
+   the analyzer. Held sound arrives at up to twice real time, so an analyzer slower than that can still trip it on a
+   long hold. The next app should, for a resumed talk, allow a backlog as long as the hold (150 s), or grant credit as the
+   recogniser takes sound rather than on arrival (the watch never outruns credit).
+7. **`CLOSE` reasons from the watch on a talk stream:** 0 his double press, 4 quiet 10 minutes, 5 the 60-minute cap,
+   **6 changed: the phone took no sound for 2 minutes** (was 3 s), 7 battery or heat, **8 new: Web4 not reached** (heard
+   but not sent for 30 s; update 19 sent it as 6). Today's app maps 8, like any reason it does not know, to door why
+   `lost`; the next app should do the same unless the door gains a why for it. A talk that ends while the link is gone
+   sends no `CLOSE`: the phone learns it from its own 150 s wait (rule 4) and from `TALKLOG` (rule 9).
+8. **`TALK` state 2 whys the watch words itself** when the phone sends no text: 11, 12, 13 as relay 6 sends them, and
+   **14 new: "Stopped: your phone put Web4 Relay to sleep"**, for the phone to send when it knows iOS suspended or ended
+   it mid-talk and it cannot take the sound. Prefer rule 5 (reopen) whenever the app can take the sound.
+9. **`TALKLOG` = 13, watch to phone** (stream `0xFF`, `seq` = the `SYNC`'s), sent right after the watch's `ACK` of every
+   `SYNC`: `version(1)=1 count(1)` then `count` x 12 bytes, newest first: `cause(1) phoneWhy(1) seconds(2) held(2)
+   unsent(2) at(4)`, big-endian. `cause`: 0 his press, 4 quiet, 5 cap, 6 the phone took no sound for 2 minutes, 7 battery,
+   8 the phone stopped it (`phoneWhy` = its `TALK` why), 9 the phone closed the stream, 10 out of reach 2 minutes,
+   11 the microphone did not start, 12 the link too small, 13 the app too old, 14 Web4 not reached. `seconds` the talk's
+   length, `held` the seconds the watch spent holding in it, `unsent` the seconds of sound that never went, `at` the
+   watch's clock (Unix seconds, UTC; 0 when not set). The last 8, kept in the watch's NVS across restarts; as many as fit
+   `MTU - 7` (all 8 from MTU 105). No words, no sound. *Today's app* drops type 13 unread. The next app shows the last few
+   on its Live talk screen with the time and plain words for the cause, so a lost talk names its cause without the cable.
+10. **`VIEW`:** pages 0 to 6 as before; **7 = the conversation page** (new); 8 and up are other screens. `row` 0 to 29 is a
+    card's place in the last `SYNC`'s `cards` (was 0 to 9); the handle in `id` is what to trust. Today's app passes page 7
+    as "Other" and finds the card by its handle.
+11. **`SYNC`:** the watch reads the first **30** `cards` (was 10) and each card's **`kind`**. `"An answer"` and `"You said"`
+    go on the conversation page, in the order sent (release 28 sends them newest first); every other kind, or none, on
+    Needs you. Needs you's header and its "+N more on your phone" count only those (`waiting` minus the cards on Needs
+    you). An answer's `yes` ("Got it") is pressed as any one-button card: `ACT` kind 1, choice `"yes"`, `id` = its handle.
+    Buzz: a new card that needs him two short; a new answer one short; a new "You said" none.
+12. **A card answer leaves the screen at the press** (the answer and, for an answer card, the "You said" cards listed
+    right after it). It comes back if he undoes it, or the `ACK` is 1 or 2, or no `ACK` comes in 10 s; a later `SYNC` that
+    still lists it does not bring it back for 10 minutes (one sent before the press landed). So `ACK` 0 must mean the door
+    took it, as above.
+13. **The new app with update 19:** update 19 sends a 2-byte `OPEN`, so rule 4 does not apply (end at the drop, as
+    today); it sends no `TALKLOG` and no `CLOSE` 8; it reads only 10 cards and no `kind`. Nothing in rules 1 to 12 asks
+    update 19 for anything it does not send.
