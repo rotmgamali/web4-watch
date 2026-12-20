@@ -48,7 +48,21 @@ final class Relay: NSObject, ObservableObject {
         case connecting = "Waiting for the watch"
         case connected = "Connected"   // the radio link only
         case paired = "Paired"         // encrypted, and the watch accepted: its PING arrived
+        var pairButton: String { "Pair with the watch" }   // RED STUB
     }
+
+    // RED STUBS
+    enum EndCause {
+        static let watchStopped = "a", notReached = "b", linkDropped = "c", suspended = "d"
+    }
+    static func endCause(reason: UInt8, linkDropped: Bool, appAsleep: Bool, doorBehind: Bool) -> String {
+        endWords[TalkSender.whyFor[reason] ?? "lost"] ?? "Ended"
+    }
+    static func syncArgs(lineN: Int, wait: Bool, zone: String?) -> [String: AnyHashable] {
+        wait ? ["waitMs": 8000, "after": lineN] : [:]
+    }
+    static func takesZone(_ syncResult: Data) -> Bool { false }
+    static func doorTalk(_ syncResult: Data) -> (id: String, taken: Int)? { nil }
 
     enum Account: Equatable {
         case none, paired(String), unpaired, switchedOff

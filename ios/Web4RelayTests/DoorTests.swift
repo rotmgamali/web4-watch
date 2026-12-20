@@ -41,23 +41,33 @@ final class MappingTests: XCTestCase {
         "evt_a": CardButtons(yes: "Yes, land it now", no: "Don\u{2019}t \u{2014} wait"),
         "evt_c": CardButtons(options: ["Monday", "Tuesday", "Thursday"]),
         "evt_d": CardButtons(yes: "Same", no: "Same"),
+        "answer-12": CardButtons(yes: "Got it"),   // an answer card: one button, no "no"
     ]
 
-    func testCardAnswersMapToTheDoorsChoice() {
+    /// Piece 7 item 1 (READ-WATCH-REPLIES-FIX1 M2): the watch sends the CHOICE ("yes", "no", "1" to "3", PIPE.md v1d),
+    /// never the button's words; the phone maps it to the card's button and refuses anything else as before.
+    func testCardAnswersMapTheWatchsChoiceNotTheWords() {
         var n = NonceBook()
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 1, kind: 1, id: "evt_a", text: "Yes, land it now"), cards: cards, nonces: &n),
-                       .door(command: "watch_card_answer", args: ["cardHandle": "evt_a", "choice": "yes"], nonceKey: nil))
-        // the watch sends the words folded to its ASCII
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 2, kind: 1, id: "evt_a", text: "Don't - wait"), cards: cards, nonces: &n),
-                       .door(command: "watch_card_answer", args: ["cardHandle": "evt_a", "choice": "no"], nonceKey: nil))
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 3, kind: 1, id: "evt_c", text: "Tuesday"), cards: cards, nonces: &n),
-                       .door(command: "watch_card_answer", args: ["cardHandle": "evt_c", "choice": 2], nonceKey: nil))
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 4, kind: 1, id: "evt_c", text: "Friday"), cards: cards, nonces: &n),
-                       .refuse(DoorStep.notOnCard))
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 5, kind: 1, id: "evt_d", text: "Same"), cards: cards, nonces: &n),
-                       .refuse(DoorStep.notOnCard))   // two buttons with the same words: never guess
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 6, kind: 1, id: "evt_zz", text: "Yes"), cards: cards, nonces: &n),
-                       .refuse("That card is not on your account."))
+        func step(_ id: String, _ text: String) -> DoorStep {
+            DoorStep.step(for: WatchAction(seq: 1, kind: 1, id: id, text: text), cards: cards, nonces: &n)
+        }
+        func sent(_ id: String, _ choice: AnyHashable) -> DoorStep {
+            .door(command: "watch_card_answer", args: ["cardHandle": id, "choice": choice], nonceKey: nil)
+        }
+        XCTAssertEqual(step("answer-12", "yes"), sent("answer-12", "yes"), "Got it is pressed from the watch")
+        for refused in ["no", "1", "Got it", "Yes", ""] {
+            XCTAssertEqual(step("answer-12", refused), .refuse(DoorStep.notOnCard), refused)
+        }
+        XCTAssertEqual(step("evt_a", "yes"), sent("evt_a", "yes"))
+        XCTAssertEqual(step("evt_a", "no"), sent("evt_a", "no"))
+        XCTAssertEqual(step("evt_a", "Yes, land it now"), .refuse(DoorStep.notOnCard), "words are not a choice")
+        XCTAssertEqual(step("evt_c", "1"), sent("evt_c", 1))
+        XCTAssertEqual(step("evt_c", "3"), sent("evt_c", 3))
+        for refused in ["0", "4", "01", "+2", "yes", "no", "Tuesday"] {
+            XCTAssertEqual(step("evt_c", refused), .refuse(DoorStep.notOnCard), refused)
+        }
+        XCTAssertEqual(step("evt_d", "no"), sent("evt_d", "no"), "two buttons with the same words are told apart by the choice")
+        XCTAssertEqual(step("evt_zz", "yes"), .refuse("That card is not on your account."))
     }
 
     func testWordsKeepTheirNonceUntilTheDoorAnswers() {
@@ -151,8 +161,8 @@ final class MappingTests: XCTestCase {
         let cards = CardButtons.from(syncResult: json)
         XCTAssertEqual(cards["h2"]?.phone, true)
         XCTAssertEqual(cards["h3"]?.phone, true, "anything but here is phone, as the watch reads it")
-        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 1, kind: 1, id: "h2", text: "Approve"), cards: cards, nonces: &n), .refuse(DoorStep.onPhone))
-        guard case .door = DoorStep.step(for: WatchAction(seq: 2, kind: 1, id: "h1", text: "Approve"), cards: cards, nonces: &n) else { return XCTFail() }
+        XCTAssertEqual(DoorStep.step(for: WatchAction(seq: 1, kind: 1, id: "h2", text: "yes"), cards: cards, nonces: &n), .refuse(DoorStep.onPhone))
+        guard case .door = DoorStep.step(for: WatchAction(seq: 2, kind: 1, id: "h1", text: "yes"), cards: cards, nonces: &n) else { return XCTFail() }
         for (code, message) in [("approve_on_phone", "Approve this on your phone"),
                                 ("change_on_phone", "Change your answer on your phone."),
                                 ("open_on_phone", "This card could not be answered from the watch. Open it on your phone.")] {
@@ -384,5 +394,29 @@ final class CredentialTests: XCTestCase {
 
         store.delete()
         XCTAssertNil(store.load())
+    }
+}
+
+/// Piece 7 items 4 and 5: the Pair button with the watch connected, and what every sync carries.
+final class Piece7RelayTests: XCTestCase {
+    /// FAULTS 448: connected, the button never starts a search the watch cannot answer; it says so and offers Pair again.
+    func testThePairButtonSaysConnectedAndOffersPairAgain() {
+        XCTAssertEqual(Relay.Link.paired.rawValue, "Connected")
+        XCTAssertEqual(Relay.Link.paired.pairButton, "Pair again")
+        XCTAssertEqual(Relay.Link.connected.pairButton, "Pair again")
+        for l in [Relay.Link.unpaired, .searching, .connecting, .off, .unauthorized] {
+            XCTAssertEqual(l.pairButton, "Pair with the watch", l.rawValue)
+        }
+    }
+
+    /// `after` on every sync; the 8 s wait only in a talk; the phone's zone only once the door said `takesZone: true`
+    /// (today's door refuses an unknown key).
+    func testEverySyncSendsAfterAndTheZoneOnlyWhenTheDoorTakesIt() {
+        XCTAssertEqual(Relay.syncArgs(lineN: 7, wait: false, zone: nil), ["after": 7])
+        XCTAssertEqual(Relay.syncArgs(lineN: 7, wait: true, zone: nil), ["waitMs": 8000, "after": 7])
+        XCTAssertEqual(Relay.syncArgs(lineN: 0, wait: false, zone: "Asia/Makassar"), ["after": 0, "zone": "Asia/Makassar"])
+        XCTAssertFalse(Relay.takesZone(Data(#"{"ok":true,"nextPollSec":300}"#.utf8)))
+        XCTAssertFalse(Relay.takesZone(Data(#"{"takesZone":"yes"}"#.utf8)))
+        XCTAssertTrue(Relay.takesZone(Data(#"{"takesZone":true}"#.utf8)))
     }
 }

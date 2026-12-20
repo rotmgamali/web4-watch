@@ -59,6 +59,8 @@ final class TalkSender {
     private var says: [Date] = []
     private var firstView: [String: String] = [:]
     private var takenSeq = 0, ackedThisTalk = 0, takenBefore = 0
+    var behind: Bool { false }   // RED STUB
+    func noteTaken(_ seq: Int, talk id: String) {}   // RED STUB
 
     init(call: @escaping Call, now: @escaping () -> Date = Date.init) {
         self.call = call
@@ -297,4 +299,14 @@ final class TalkSender {
         }
         pump()
     }
+}
+
+/// RED STUB
+struct TalkEnds {
+    struct End: Codable, Equatable { var at: Date; var cause: String }
+    static let suspended = "RED STUB"
+    private(set) var list: [End] = []
+    init(defaults: UserDefaults = .standard, now: Date = Date()) {}
+    func opened(at t: Date) {}
+    mutating func add(_ cause: String, at t: Date) {}
 }

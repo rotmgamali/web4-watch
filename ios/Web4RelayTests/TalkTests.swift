@@ -741,4 +741,97 @@ final class TalkSenderTests: XCTestCase {
         XCTAssertEqual(DoorOutcome.late.ack.code, 2)
         XCTAssertNotNil(DoorOutcome.late.ack.line)
     }
+
+    /// Piece 7 item 2 (FAULTS 458): while he is quiet the phone makes no watch_talk call, so taken caught up only at his
+    /// next phrase. watch_sync's `talk` (the door's current talk, held back to back in a talk) now carries it.
+    func testTakenCatchesUpFromTheSyncWhileHeIsQuiet() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("one", view: [:])
+        door.ok(taken: 0)
+        s.phrase("two", view: [:])
+        door.ok(taken: 1)
+        XCTAssertTrue((s.sent, s.taken) == (2, 1))
+        XCTAssertTrue(s.behind, "sent is ahead of taken: keep asking")
+        s.noteTaken(2, talk: "tother")
+        XCTAssertEqual(s.taken, 1, "another talk's count is not this one's")
+        s.noteTaken(2, talk: s.talk)
+        XCTAssertEqual(s.taken, 2)
+        XCTAssertFalse(s.behind, "they agree: stop asking")
+        s.noteTaken(9, talk: s.talk)
+        XCTAssertEqual(s.taken, 2, "never above what this phone sent")
+        XCTAssertEqual(door.calls.count, 3, "the sender makes no call of its own for it")
+        s.phrase("three", view: [:])
+        door.ok(taken: 2)
+        XCTAssertTrue(s.behind)
+        s.end(why: "pressed")
+        XCTAssertFalse(s.behind, "the talk ended: stop asking")
+        let t = Relay.doorTalk(Data(#"{"ok":true,"talk":{"id":"tabc","open":true,"sent":3,"taken":2}}"#.utf8))
+        XCTAssertEqual(t?.id, "tabc")
+        XCTAssertEqual(t?.taken, 2)
+        XCTAssertNil(Relay.doorTalk(Data(#"{"ok":true,"talk":null}"#.utf8)))
+        XCTAssertNil(Relay.doorTalk(Data(#"{"ok":true}"#.utf8)), "a business off the talk switch gets no talk")
+    }
+
+    func testTheFallbackRoadNeverShowsTaken() {
+        let s = sender()
+        s.start(view: [:])
+        door.answer(.switchedOff)
+        s.phrase("one", view: [:])
+        s.noteTaken(1, talk: s.talk)
+        XCTAssertEqual(s.taken, 0, "nobody confirms reading watch_say words")
+        XCTAssertFalse(s.behind)
+    }
+}
+
+/// Piece 7 item 3 (FAULTS 453): why each talk ended, kept on the phone, newest first.
+final class TalkEndTests: XCTestCase {
+    private let suite = "web4.relay.test-talk-ends"
+    private var defaults: UserDefaults { UserDefaults(suiteName: suite)! }
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    override func setUp() { defaults.removePersistentDomain(forName: suite) }
+    override func tearDown() { defaults.removePersistentDomain(forName: suite) }
+
+    func testTheLast20EndsAreKeptNewestFirstAcrossLaunches() {
+        var e = TalkEnds(defaults: defaults, now: t0)
+        XCTAssertTrue(e.list.isEmpty)
+        for i in 0..<25 { e.add("cause \(i)", at: t0 + TimeInterval(i)) }
+        XCTAssertEqual(e.list.count, 20)
+        XCTAssertEqual(e.list.first, TalkEnds.End(at: t0 + 24, cause: "cause 24"))
+        XCTAssertEqual(e.list.last?.cause, "cause 5")
+        XCTAssertEqual(TalkEnds(defaults: defaults, now: t0 + 99).list, e.list, "kept on the phone, not in memory")
+    }
+
+    func testATalkTheAppNeverSawEndIsNamedAtTheNextLaunch() {
+        var e = TalkEnds(defaults: defaults, now: t0)
+        e.opened(at: t0)
+        e.add("You stopped it on the watch", at: t0 + 5)
+        XCTAssertEqual(TalkEnds(defaults: defaults, now: t0 + 60).list.count, 1, "an end was noted: nothing to add")
+        e.opened(at: t0 + 100)   // and then iOS ends the app
+        let next = TalkEnds(defaults: defaults, now: t0 + 900)
+        XCTAssertEqual(next.list.first, TalkEnds.End(at: t0 + 900, cause: TalkEnds.suspended))
+        XCTAssertEqual(TalkEnds(defaults: defaults, now: t0 + 901).list.count, 2, "said once")
+    }
+
+    func testEachCauseAsExactlyAsThePhoneKnowsIt() {
+        func cause(_ r: UInt8, link: Bool = false, asleep: Bool = false, behind: Bool = false) -> String {
+            Relay.endCause(reason: r, linkDropped: link, appAsleep: asleep, doorBehind: behind)
+        }
+        XCTAssertEqual(cause(0, asleep: true), "You stopped it on the watch", "his press is his press")
+        XCTAssertEqual(cause(4), "Quiet for 10 minutes")
+        XCTAssertEqual(cause(5), "60 minutes reached")
+        XCTAssertEqual(cause(7), "The watch's battery is low or it is warm")
+        XCTAssertEqual(cause(6), Relay.EndCause.watchStopped)
+        XCTAssertEqual(cause(6, behind: true), Relay.EndCause.notReached)
+        XCTAssertEqual(cause(6, link: true), Relay.EndCause.linkDropped)
+        XCTAssertEqual(cause(6, link: true, behind: true), Relay.EndCause.linkDropped)
+        XCTAssertEqual(cause(6, asleep: true), Relay.EndCause.suspended)
+        XCTAssertEqual(cause(6, link: true, asleep: true), Relay.EndCause.suspended)
+        XCTAssertEqual(cause(2), "The watch ended the talk (reason 2)")
+        XCTAssertEqual(Set([Relay.EndCause.watchStopped, Relay.EndCause.notReached, Relay.EndCause.linkDropped,
+                            Relay.EndCause.suspended, TalkEnds.suspended]).count, 5, "each told apart")
+        XCTAssertEqual(TalkSender.whyFor[6], "lost", "the door takes only its five whys: every other cause stays on the phone")
+    }
 }
