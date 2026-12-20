@@ -128,8 +128,10 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 - **Why a talk ended, on the phone** (piece 7, FAULTS 453): the app keeps the last 20 ends (time and cause, never a
   word) in its own storage and shows them newest first under "Why talks ended". It tells reason 6 apart as well as it
   can: the link dropped (the phone saw it), the app suspended (its 1 s talk timer missed 5 s), "Web4 not reached" (words
-  heard but not sent, state 1, for 25 s or more: the watch's 30 s rule), else "the watch stopped sending". Its own stops
-  are named by their `TALK` why; a talk still open when iOS ends the app is named at the next launch.
+  heard but not sent, state 1, for 25 s or more: the watch's 30 s rule), else "the watch stopped sending"; a link drop
+  is named before a sleep (FIX1). Its own stops are named by their `TALK` why; a talk still open when the app was closed
+  (by iOS or his swipe) is named at the next launch. A talk stream whose frames broke order (the phone's `CLOSE` 3) is
+  held on a numbered talk (update 20 opens it again) and otherwise named "The phone lost the sound's order".
 - After it sends `TALK` state 2 the phone sends `CLOSE` reason 0 on the talk stream; the watch has already stopped the
   microphone on the `TALK`.
 
@@ -157,11 +159,14 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 | 8 | 2 | "Stopped: speech failed on your phone" |
 | 9 | 2 | "Stopped: live talk is off in Web4 Relay" |
 | 10 | 2 | "Stopped: an hour is the most for one talk" (the phone's own backstop at 62 minutes, for a watch that missed its 60) |
-| 11 | 3 | "Words wait on your phone until Web4 is ready" (FIX1: held by a 429, the door's rate limit, the 60 messages an hour or the phone's 60 calls a minute; they go when it ends, 10 minutes at most) |
+| 11 | 3 | "Words wait on your phone until Web4 is ready" (FIX1: held by a 429, the door's rate limit, the 60 messages an hour or the phone's 60 calls a minute; piece 7 FIX1: or the door not reached for 20 s, counted from the first try that failed; they go when it ends, 10 minutes at most) |
 | 12 | 2 | "Stopped: Web4 has not turned the watch on for this account. Unsent words are dropped." (FIX1: a 501; true, the phone keeps none) |
 | 13 | 2 | "Stopped: a newer talk took over. Its words went as messages." (FIX1: `closed: "lost"`, sent before the `CLOSE`) |
+| 15 | 2 | "Stopped: Web4 was not reached for 10 minutes" (piece 7 FIX1: the end of why 11's hold; 14 is the watch's own) |
 
-- **heard**: phrases the phone made into words. **sent**: phrases the door answered ok. **taken**: phrases the OS agent's
+- **heard**: phrases the phone made into words and sent or still sending (piece 7 FIX1: never one the door refused or
+  the phone dropped, nor a thought still gathering on the message road; the phone's own screen counts every phrase).
+  **sent**: phrases the door answered ok. **taken**: phrases the OS agent's
   reader has read (from the door's `taken` on each `watch_talk` answer, and from `watch_sync`'s `talk.taken` when
   `talk.id` is this talk: piece 7, so the count catches up while he is quiet, FAULTS 458). **On the fallback road, below, taken is 0**: nobody confirms reading
   `watch_say` words, so the watch shows "sent", never "taken".
@@ -238,6 +243,8 @@ being read by a different mind, so it may change). What the app does with each:
   does 150 s with no re-OPEN ("The watch did not come back within 150 seconds"). With no number: ended at the drop.
 - **Rule 5:** `DATA` on stream 0 or 1 that the phone does not hold gets `CLOSE` 3 (seq 0), once per stream until its
   next `OPEN` or a link drop; never after the phone's own `CLOSE` of that stream (frames in flight), never on `0xFF`.
+  FIX1: also once at the first `PING` after a launch, before its `PONG`, on stream 1 when the app holds no talk, so a
+  watch holding one with no credit opens it again at once instead of after 2 minutes.
 - **Rule 6:** a resumed talk lets the iOS 26 analyzer fall up to 150 s behind (30 s otherwise; the next fresh talk sets
   30 again). That sound is in memory only, never on disk.
 - **Rule 7:** `CLOSE` 8 is "Web4 not reached"; on a numbered talk 6 is "the phone took no sound for 2 minutes" (or "the
@@ -248,7 +255,8 @@ being read by a different mind, so it may change). What the app does with each:
   under "Why talks ended, as the watch saw it", each with its time (or "Watch clock not set"), its cause in words (cause
   8 with the phone's `TALK` why words), its length, its hold and the seconds not sent. Malformed or another version:
   dropped.
-- **Rule 10:** `VIEW` page 7 is "Conversation" for the door; the card is still found by its handle.
+- **Rule 10:** `VIEW` page 7 is "Conversation" for the door when the last talk came numbered, else "A notice" (update
+  19's notice overlay, FIX1); the card is still found by its handle.
 - **Rules 11 and 12:** kind 1 choice `yes` is Got it (item 1); `ACK` 0 only when the door answered ok, as before.
 - **Rule 13:** with update 19 nothing changes except rule 5's `CLOSE` 3, which update 19 can only meet after the app was
   restarted mid-talk (it then ends the talk as "the phone closed it" at once instead of after its 3 s stall).

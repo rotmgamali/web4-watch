@@ -237,7 +237,7 @@ final class PipeRouter {
     var speechAllowed: () -> Bool = { false }
     static let talkFormats: Set<UInt8> = [1, 2]   // 1 Opus, 2 IMA-ADPCM
     static let talkLost: UInt8 = 6                // a talk ended by a link drop: the watch's "lost"
-    static let talkBroken: UInt8 = 0xFE           // FIX1 red stub: not yet used
+    static let talkBroken: UInt8 = 0xFE           // the phone lost a talk stream's order (FIX1 S3); never sent by the watch
 
     private struct Stream {
         var target: Target
@@ -251,8 +251,16 @@ final class PipeRouter {
 
     func isOpen(_ s: UInt8) -> Bool { open[s] != nil }
 
-    /// FIX1 red stub: nothing.
-    func closeOrphanTalkOnce() -> [PipeAction] { [] }
+    private var orphanChecked = false
+    /// At each PING, before its PONG (READ-WATCH-UPDATE-20 should 4): the first after a launch, a watch still holding a talk
+    /// this app never saw (its stream open, no credit) gets CLOSE 3 on the talk stream once, and opens it again. Never a
+    /// stream this app holds or closed, and never again this launch (a talk held through a link drop is this app's own).
+    func closeOrphanTalkOnce() -> [PipeAction] {
+        guard !orphanChecked else { return [] }
+        orphanChecked = true
+        guard open[1] == nil, closed.insert(1).inserted else { return [] }   // 1: the watch's TALK_STREAM
+        return [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([CloseReason.protocolError.rawValue])))]
+    }
 
     /// Bytes from the watch's UP characteristic.
     func receive(_ bytes: Data) -> [PipeAction] {
@@ -398,10 +406,11 @@ final class PipeRouter {
         return [.send(frame)]
     }
 
-    /// The watch broke the rules on an open stream: tell it, and drop the far end.
+    /// The watch broke the rules on an open stream (a gap broke the frames' order): tell it, and drop the far end. A talk
+    /// gets a reason of its own: the app holds a numbered one (update 20 opens it again on the CLOSE 3) and names the rest.
     private func fail(_ s: UInt8) -> [PipeAction] {
         let target = open[s]!.target
-        return close(s, .protocolError) + [farEnd(s, target, reason: PipeRouter.talkLost)]
+        return close(s, .protocolError) + [farEnd(s, target, reason: PipeRouter.talkBroken)]
     }
 
     private func farEnd(_ s: UInt8, _ target: Target, reason: UInt8) -> PipeAction {

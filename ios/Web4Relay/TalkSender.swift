@@ -44,11 +44,16 @@ final class TalkSender {
     private(set) var note: String?          // the door's last plain sentence, or why words wait
     private(set) var talk = TalkSender.newTalk()
     var waiting: Int { queue.reduce(0) { $0 + $1.phrases } + (thought?.phrases ?? 0) }
-    /// FIX1 red stub: the watch's TALK `heard`, as before.
-    var heardForWatch: Int { heard }
+    /// The watch's TALK `heard`: phrases sent or on their way, never one the door refused or the phone dropped, nor a thought
+    /// still gathering on the message road (the watch ends a talk when heard stays above sent for 30 s). FIX1 S1.
+    var heardForWatch: Int { heard - dropped - (thought?.phrases ?? 0) }
+    /// After this long unreached the watch is told the words wait (TALK state 3, why 11), so its 30 s rule never ends the
+    /// talk (the pen's ruling 312; RULINGS 307: a gap never ends a talk). Ten minutes (`keep`) ends it, named.
     static let unreachedHold: TimeInterval = 20
-    /// FIX1 red stub: never unreached.
-    func unreached(for seconds: TimeInterval) -> Bool { false }
+    func unreached(for seconds: TimeInterval) -> Bool { unreachedSince.map { now().timeIntervalSince($0) >= seconds } ?? false }
+    /// When the first try that did not reach the door was made (a call can hang to its 20 s timeout); nil once it answers.
+    private(set) var unreachedSince: Date?
+    private var callAt = Date.distantPast
     var idle: Bool { ended && queue.isEmpty && thought == nil && !busy }
     /// Words wait because the door asked the phone to (a 429, its rate limit, the 60 an hour), not because it is unreached.
     var held: Bool { now() < heldUntil }
@@ -147,11 +152,21 @@ final class TalkSender {
         if let v = item.view { args["view"] = v }
         if item.op == "end" { args["why"] = item.why }
         busy = true
+        callAt = now()
         call("watch_talk", args) { [weak self] outcome, body in self?.talked(outcome, body) }
+    }
+
+    /// Any answer means the door was reached (a refusal too: else a refused last phrase would hold the watch for nothing).
+    private func answered(_ outcome: DoorOutcome) {
+        switch outcome {
+        case .unreached, .late, .held: break
+        default: unreachedSince = nil
+        }
     }
 
     private func talked(_ outcome: DoorOutcome, _ body: Data?) {
         busy = false
+        answered(outcome)
         guard road == .talk, let item = queue.first else { return pump() }
         let error = doorError(body)
         switch outcome {
@@ -234,6 +249,7 @@ final class TalkSender {
     }
 
     private func retry() {
+        if unreachedSince == nil { unreachedSince = callAt }
         retryAt = now().addingTimeInterval(backoff)
         backoff = min(backoff * 2, 30)
         note = "Web4 not reached. Trying again."
@@ -282,11 +298,13 @@ final class TalkSender {
         var args: [String: AnyHashable] = ["text": queue[0].text, "nonce": queue[0].nonce!]
         if let h = queue[0].view?["cardHandle"] { args["cardHandle"] = h }
         busy = true
+        callAt = now()
         call("watch_say", args) { [weak self] outcome, body in self?.said(outcome, body) }
     }
 
     private func said(_ outcome: DoorOutcome, _ body: Data?) {
         busy = false
+        answered(outcome)
         guard !queue.isEmpty else { return pump() }
         let code = doorError(body).code
         switch outcome {
@@ -323,7 +341,7 @@ final class TalkSender {
 struct TalkEnds {
     struct End: Codable, Equatable { var at: Date; var cause: String }
     static let cap = 20
-    static let suspended = "The app was stopped by iOS during the talk (seen when it next ran)"
+    static let suspended = "The app was closed during the talk (seen when it next ran)"   // iOS, or his swipe
     private static let key = "talkEnds", openKey = "talkOpenSince", watchKey = "watchTalkEnds"
     private(set) var list: [End] = []
     private(set) var watchLog: [WatchTalkEnd] = []   // the watch's own last ends (update 20's TALKLOG), newest first

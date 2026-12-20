@@ -89,8 +89,11 @@ enum DoorStep: Equatable {
 
     static let notOnCard = "That choice is not on this card."
     static let gone = "That card is no longer waiting."
-    /// FIX1 red stub: never syncs first.
-    static func syncFirst(_ a: WatchAction, cards: [String: CardButtons], synced: Bool) -> Bool { false }
+    /// A press on a card the phone has not seen, before its first sync since launch (iOS may have woken the app for this
+    /// very press): sync first, then look again (FIX1 S6).
+    static func syncFirst(_ a: WatchAction, cards: [String: CardButtons], synced: Bool) -> Bool {
+        a.kind == 1 && cards[a.id] == nil && !synced
+    }
     static let onPhone = "Answer this on your phone."
     /// A tap on a menu the door no longer has: the phone syncs again, so the watch draws the new menu.
     static let menuChanged = "That prompt is no longer on the menu. Your watch has the new menu now."
@@ -101,7 +104,7 @@ enum DoorStep: Equatable {
                      nonces: inout NonceBook) -> DoorStep {
         switch a.kind {
         case 1:
-            guard let card = cards[a.id] else { return .refuse("That card is not on your account.") }
+            guard let card = cards[a.id] else { return .refuse(gone) }   // answered or cleared since (synced first: Relay)
             guard !card.phone else { return .refuse(onPhone) }
             // the watch sends the CHOICE (PIPE.md v1d): "yes", "no", or the option's number "1" to "3", never the words
             let choice: AnyHashable
