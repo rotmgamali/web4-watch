@@ -211,7 +211,7 @@ final class TalkSender {
     /// The door's `taken` for its current talk, from a watch_sync answer: the count catches up while he is quiet.
     func noteTaken(_ seq: Int, talk id: String) {
         guard id == talk, road == .talk else { return }   // the fallback road shows sent, never taken
-        takenSeq = max(takenSeq, seq)
+        takenSeq = max(takenSeq, min(seq, nextSeq - 1))   // never past the last piece the door answered
         countTaken()
         onChange?()
     }
