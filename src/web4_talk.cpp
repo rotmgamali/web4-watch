@@ -9,6 +9,9 @@
 #include <esp_heap_caps.h>
 #include <esp_partition.h>
 #include <opus.h>
+#include <Preferences.h>
+#include <esp_random.h>
+#include <time.h>
 #include "web4_talk.h"
 #include "web4_ble.h"
 #include "web4_logic.h"
@@ -32,7 +35,7 @@ static const uint32_t BAR_EVERY_MS = 250, LINE_EVERY_MS = 10000, STOPPED_SHOW_MS
 static I2SClass mic;
 static OpusEncoder *enc;                     // PSRAM
 static int16_t *pcm;                         // PSRAM, one 20 ms block
-static uint8_t *ringBuf;                     // PSRAM, 2 s of frames
+static uint8_t *ringBuf;                     // PSRAM, TALK_RING_BYTES: up to 126 s of frames (update 20: a talk holds through a gap)
 static TalkRing ring;
 static SemaphoreHandle_t lock;               // the ring, between the encode task and the loop
 static TaskHandle_t task;
@@ -45,6 +48,10 @@ static uint8_t perFrame;
 static bool live;                            // a talk is on (the bar and the driver hang on this and micOn)
 static TalkRules rules;
 static uint32_t framesSent, lastLineMs, lastBarMs, stoppedAt, testStart;
+static uint32_t talkNo, reopenAt;            // this talk's number on every OPEN (PIPE.md update 20); the last try to open again
+static bool wasHolding;                      // for one serial line when a hold begins and ends
+static TalkPace pace;
+static TalkLog talkLog;                      // the last 8 ends, NVS web4talk/ends (no words, no sound)
 static uint8_t viewPage = 0xFE, viewRow;
 static char viewId[129];
 static char words[100];                      // the phone's text, ASCII; cleared at stop
@@ -152,7 +159,7 @@ static bool micAndEncoderOn(bool test)
 {
     if (!lock) lock = xSemaphoreCreateMutex();
     if (!pcm) pcm = (int16_t *)heap_caps_calloc(PCM_N, 2, MALLOC_CAP_SPIRAM);
-    if (!ringBuf) ringBuf = (uint8_t *)heap_caps_calloc(64, TALK_SLOT, MALLOC_CAP_SPIRAM);
+    if (!ringBuf) ringBuf = (uint8_t *)heap_caps_calloc(1, TALK_RING_BYTES, MALLOC_CAP_SPIRAM);
     int sz = opus_encoder_get_size(1);
     enc = (OpusEncoder *)heap_caps_malloc(sz, MALLOC_CAP_SPIRAM);
     if (!lock || !pcm || !ringBuf || !enc || opus_encoder_init(enc, 16000, 1, OPUS_APPLICATION_VOIP) != OPUS_OK) {
@@ -166,10 +173,9 @@ static bool micAndEncoderOn(bool test)
     opus_encoder_ctl(enc, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
     opus_encoder_ctl(enc, OPUS_SET_DTX(0));
     opus_encoder_ctl(enc, OPUS_SET_INBAND_FEC(0));
-    // ring: 2 s of frames (100 packets), at most 64
-    uint8_t cap = (uint8_t)((100 + perFrame - 1) / perFrame);
+    // the ring: up to TALK_RING_MS of sound, so a talk holds through 2 minutes out of reach (perFrame 3: 2,100 frames)
     xSemaphoreTake(lock, portMAX_DELAY);
-    ring.begin(ringBuf, cap > 64 ? 64 : cap);
+    ring.begin(ringBuf, TALK_RING_BYTES, perFrame ? perFrame : 1);
     xSemaphoreGive(lock);
     micMark = MIC_MARK;
     // The maker's PDM set-up for this watch (LilyGoLib src/audio/AudioDevice.h, the ESP-IDF 5 path).
@@ -198,7 +204,9 @@ static bool micAndEncoderOn(bool test)
         micAndEncoderOff();
         return false;
     }
-    Serial.printf("TALK mic on encoder=%d bytes stack=internal stack_bytes=%u per_frame=%u ring=%u\n", sz, (unsigned)TALK_STACK, perFrame, ring.cap);
+    Serial.printf("TALK mic on encoder=%d bytes stack=internal stack_bytes=%u per_frame=%u ring=%u hold_s=%u ring_bytes=%u psram_free=%u largest_psram=%u\n",
+                  sz, (unsigned)TALK_STACK, perFrame, ring.cap, (unsigned)web4TalkSeconds(ring.cap, perFrame ? perFrame : 1),
+                  (unsigned)TALK_RING_BYTES, (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
     return true;
 }
 
@@ -216,18 +224,45 @@ static void setBar(Web4TalkMode m, const char *text)
 static void heapLine(const char *what)
 {
     // every caller is the loop task (the BLE frames are taken from a queue in bleLoop), so NULL is the loop's own stack
-    Serial.printf("TALK %s frames=%u lost=%u credit=%u pkts=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u talk_stack_min=%u\n",
-                  what, (unsigned)framesSent, (unsigned)ring.droppedTotal, (unsigned)bleTalkCredit(), (unsigned)pkts,
+    Serial.printf("TALK %s frames=%u lost=%u held=%u held_ms=%u credit=%u pkts=%u enc_avg_us=%u enc_max_us=%u mic_short=%u enc_err=%u internal_free=%u internal_min=%u largest_internal=%u loop_stack_min=%u talk_stack_min=%u\n",
+                  what, (unsigned)framesSent, (unsigned)ring.droppedTotal, (unsigned)ring.count, (unsigned)rules.heldUpTo(millis(), bleLinkHeld()),
+                  (unsigned)bleTalkCredit(), (unsigned)pkts,
                   (unsigned)(pkts ? encUsSum / pkts : 0), (unsigned)encUsMax, (unsigned)micShort, (unsigned)encErr,
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                   (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL), (unsigned)uxTaskGetStackHighWaterMark(NULL),
                   (unsigned)(task ? uxTaskGetStackHighWaterMark(task) : talkStackMin));
 }
 
+// One end for the record (NVS, the TALKLOG frame): cause, the phone's why, length, time held, sound not sent.
+static void logEnd(TalkStop why, uint32_t now, uint32_t unsentS)
+{
+    TalkEnd e = {};
+    e.cause = (uint8_t)why;
+    e.phoneWhy = why == TALK_STOP_PHONE ? rules.phone.why : 0;
+    e.seconds = web4Sat16((now - rules.startMs) / 1000);
+    e.heldS = web4Sat16(rules.heldUpTo(now, bleLinkHeld()) / 1000);
+    e.unsentS = web4Sat16(unsentS);
+    time_t t = time(nullptr);
+    e.at = t > 1700000000 ? (uint32_t)t : 0;  // the clock not set: 0, never a made-up time
+    talkLog.add(e);
+    Preferences p;  // the microphone and its task are already off: a flash write cannot stall the sound
+    if (p.begin("web4talk", false)) {
+        p.putBytes("ends", &talkLog, sizeof(talkLog));
+        p.end();
+    }
+    Serial.printf("TALK end cause=%u phone_why=%u seconds=%u held_s=%u unsent_s=%u at=%u\n", e.cause, e.phoneWhy, e.seconds, e.heldS,
+                  e.unsentS, (unsigned)e.at);
+}
+
 static void stopTalk(TalkStop why)
 {
     if (!live) return;
     live = false;
+    uint32_t now = millis();
+    uint8_t pf = perFrame ? perFrame : 1;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    uint32_t unsentS = web4TalkSeconds(ring.count + ring.droppedTotal, pf);  // read before the ring is zeroed
+    xSemaphoreGive(lock);
     micAndEncoderOff();  // the microphone first, in every case
     int reason = web4TalkCloseReason(why);
     if (reason >= 0) bleTalkClose((uint8_t)reason);
@@ -235,23 +270,25 @@ static void stopTalk(TalkStop why)
     heap_caps_monitor_local_minimum_free_size_stop();
     Serial.printf("TALK stop why=%u\n", (unsigned)why);
     char line[100];
-    web4TalkStopLine(why, rules, bleLinkHeld(), words, line, sizeof(line));
+    web4TalkStopLine(why, rules, bleLinkHeld(), words, unsentS, line, sizeof(line));
     memset(words, 0, sizeof(words));
+    logEnd(why, now, unsentS);
     web4HwTalkEnded();  // main.cpp: Wi-Fi may come back
-    if (why == TALK_STOP_PRESSED) {
+    if (why == TALK_STOP_PRESSED && !unsentS) {
         setBar(WEB4_TALK_OFF, "");
         web4HwBuzz(WEB4_BUZZ_YOU);  // two short: he stopped it
     } else {
         setBar(WEB4_TALK_STOPPED, line);
         stoppedAt = millis() ? millis() : 1;  // never a time ahead of now (0 = none)
-        web4HwBuzz(WEB4_BUZZ_DOWN);  // one long: it stopped by itself
+        web4HwBuzz(why == TALK_STOP_PRESSED ? WEB4_BUZZ_YOU : WEB4_BUZZ_DOWN);  // one long: it stopped by itself
     }
 }
 
 static void refuse(TalkStop why)
 {
     char line[100];
-    web4TalkStopLine(why, rules, bleLinkHeld(), "", line, sizeof(line));
+    if (why == TALK_STOP_LINK) snprintf(line, sizeof(line), "Not started: phone out of reach");  // no talk to hold yet
+    else web4TalkStopLine(why, rules, bleLinkHeld(), "", 0, line, sizeof(line));
     Serial.printf("TALK refused why=%u\n", (unsigned)why);
     setBar(WEB4_TALK_STOPPED, line);
     stoppedAt = millis() ? millis() : 1;  // never a time ahead of now (0 = none)
@@ -267,7 +304,10 @@ static void startTalk()
     if (!bleLinkHeld()) return refuse(TALK_STOP_LINK);
     if (!perFrame) return refuse(TALK_STOP_MTU);  // v1d read, should 2: at MTU 23 not one packet fits
     if (!micAndEncoderOn(false)) return refuse(TALK_STOP_MIC);
-    if (!bleTalkOpen(TALK_FORMAT_OPUS)) {
+    do talkNo = esp_random();
+    while (!talkNo);
+    uint8_t op[TALK_OPEN_LEN];
+    if (!bleTalkOpen(op, web4TalkOpenPayload(op, sizeof(op), TALK_FORMAT_OPUS, talkNo, false, 0))) {
         micAndEncoderOff();
         return refuse(TALK_STOP_LINK);
     }
@@ -276,6 +316,9 @@ static void startTalk()
     live = true;
     framesSent = 0;
     rules.begin(millis());
+    pace.begin(millis());
+    reopenAt = 0;
+    wasHolding = false;
     lastLineMs = lastBarMs = millis();
     stoppedAt = 0;
     viewPage = 0xFE;  // VIEW goes right after the OPEN
@@ -307,14 +350,17 @@ void web4OnTalk(const TalkState &t)
 void web4OnTalkClosed(uint8_t reason)
 {
     Serial.printf("TALK closed_by_phone reason=%u\n", reason);
-    if (live) stopTalk(web4TalkClosedWhy(reason, rules.phone.state == TALK_PHONE_STOP, framesSent, bleTalkCredit()));
+    if (!live) return;
+    TalkStop why = web4TalkClosedWhy(reason, rules.phone.state == TALK_PHONE_STOP, framesSent, bleTalkCredit());
+    if (why != TALK_GO) return stopTalk(why);
+    reopenAt = millis();  // the phone lost the stream (reason 3): a gap; the sound is held and the talk opened again
 }
 
 // ---------- the loop (core 1) ----------
 static void sendFrames(uint32_t now)
 {
     uint8_t out[1 + TALK_SLOT];
-    while (bleTalkCredit()) {
+    while (bleTalkCredit() && pace.may(now)) {
         xSemaphoreTake(lock, portMAX_DELAY);  // held across the send, so the encoder cannot drop the frame being sent
         size_t n = ring.peek(out, sizeof(out));
         bool sent = n && bleTalkSend(out, n);
@@ -325,12 +371,33 @@ static void sendFrames(uint32_t now)
         rules.onDropped(dropped, now);
         if (!sent) return;  // nothing waiting, or the radio is full: next loop
         framesSent++;
+        pace.sent(now, perFrame);
         rules.onAccepted(now);
     }
     xSemaphoreTake(lock, portMAX_DELAY);
     uint32_t dropped = ring.droppedTotal;
     xSemaphoreGive(lock);
     rules.onDropped(dropped, now);
+}
+
+// After the link came back (or the phone lost the stream), the talk is opened again with the same number, resume 1: a new
+// app goes on in the same talk; today's app starts a new talk at its door, and the held sound goes into it.
+static void reopen(uint32_t now)
+{
+    if (bleTalkStreamOpen() || web4LinkConn() != WEB4_LINKED) return;  // the app must answer PING first: it is listening
+    if (web4TalkPerFrame(bleMtu()) < perFrame) return;  // the held frames are packed for the first link's MTU: wait for it
+    if (reopenAt && now - reopenAt < TALK_REOPEN_MS) return;
+    reopenAt = now ? now : 1;
+    uint8_t op[TALK_OPEN_LEN];
+    xSemaphoreTake(lock, portMAX_DELAY);
+    uint32_t heldS = web4TalkSeconds(ring.count, perFrame);
+    xSemaphoreGive(lock);
+    bool ok = bleTalkOpen(op, web4TalkOpenPayload(op, sizeof(op), TALK_FORMAT_OPUS, talkNo, true, heldS));
+    Serial.printf("TALK reopen %s held_s=%u\n", ok ? "sent" : "not_sent", (unsigned)heldS);
+    if (ok) {
+        viewPage = 0xFE;  // VIEW goes again right after the OPEN
+        pace.begin(now);
+    }
 }
 
 void web4TalkLoop()
@@ -357,7 +424,13 @@ void web4TalkLoop()
         }
         return;
     }
+    reopen(now);
     sendFrames(now);
+    bool linkHeld = bleLinkHeld(), holding = rules.holding(now, linkHeld);
+    if (holding != wasHolding) {
+        wasHolding = holding;
+        Serial.printf("TALK %s link=%s held=%u\n", holding ? "hold_start" : "hold_end", linkHeld ? "yes" : "no", (unsigned)ring.count);
+    }
     // VIEW: what he is looking at, at the start and on every change
     uint8_t page, row;
     const char *id;
@@ -368,12 +441,15 @@ void web4TalkLoop()
         web4Copy(viewId, id);
     }
     web4UiTalkLevel();
-    TalkStop why = rules.check(now, bleLinkHeld(), web4Store.battery, web4Store.charging);
+    TalkStop why = rules.check(now, linkHeld, web4Store.battery, web4Store.charging);
     if (why != TALK_GO) return stopTalk(why);
     if (now - lastBarMs >= BAR_EVERY_MS) {
         lastBarMs = now;
         char t[100];
-        bool amber = web4TalkBarWords(rules, now, words, t, sizeof(t));
+        xSemaphoreTake(lock, portMAX_DELAY);
+        uint32_t heldS = web4TalkSeconds(ring.count, perFrame);
+        xSemaphoreGive(lock);
+        bool amber = web4TalkBarWords(rules, now, words, linkHeld, heldS, t, sizeof(t));
         Web4TalkMode m = amber ? WEB4_TALK_AMBER : WEB4_TALK_LIVE;
         const Web4TalkBar &b = web4Store.talk;
         if (b.mode != m || strcmp(b.text, t) || b.heard != rules.phone.heard || b.sent != rules.phone.sent || b.taken != rules.phone.taken)
@@ -389,6 +465,13 @@ bool web4TalkLive() { return live; }
 
 void web4TalkBoot()
 {
+    Preferences p;
+    if (p.begin("web4talk", true)) {
+        if (p.getBytesLength("ends") != sizeof(talkLog) || p.getBytes("ends", &talkLog, sizeof(talkLog)) != sizeof(talkLog))
+            memset(&talkLog, 0, sizeof(talkLog));
+        p.end();
+    }
+    if (talkLog.n > TALK_LOG_N) memset(&talkLog, 0, sizeof(talkLog));
     if (micMark != MIC_MARK) return;
     micMark = 0;
     const esp_partition_t *p = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_COREDUMP, NULL);
@@ -422,4 +505,11 @@ void web4TalkSelfTest()
 {
     Serial.printf("SELFTEST mic %s driver=%s talk=%s test=%s\n", micOn ? "on" : "off", micOn ? "installed" : "not_installed",
                   live ? "live" : "off", testStart ? "running" : "no");
+    for (uint8_t i = 0; i < talkLog.n && i < TALK_LOG_N; i++) {
+        const TalkEnd &e = talkLog.e[i];
+        Serial.printf("SELFTEST talk_end %u cause=%u phone_why=%u seconds=%u held_s=%u unsent_s=%u at=%u\n", i, e.cause, e.phoneWhy,
+                      e.seconds, e.heldS, e.unsentS, (unsigned)e.at);
+    }
 }
+
+size_t web4TalkLogFrame(uint8_t *out, size_t cap, uint16_t seq, size_t maxPayload) { return web4PipeTalkLog(out, cap, seq, talkLog, maxPayload); }

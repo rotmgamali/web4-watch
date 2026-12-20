@@ -11,6 +11,7 @@
 #include "../src/web4_ui.h"
 #include "../src/web4_art.h"
 #include "../src/web4_logic.h"
+#include "../src/web4_sync.h"  // update 20: the conversation count
 #include "../test/sync_example.h"
 
 static uint16_t fb[240 * 240];
@@ -257,7 +258,7 @@ int main(int argc, char **argv)
         const char *id;
         web4UiShow(WEB4_SCR_CARD, 1);
         web4UiView(page, row, id);
-        if (page != WEB4_SCR_CARD || row != 1 || !id[0] || strcmp(id, web4Store.cards[1].id)) {
+        if (page != 5 || row != 1 || !id[0] || strcmp(id, web4Store.cards[1].id)) {  // 5: a card, on the wire (PIPE.md VIEW)
             fprintf(stderr, "VIEW wrong page=%u row=%u\n", page, row);
             return 1;
         }
@@ -274,6 +275,60 @@ int main(int argc, char **argv)
         snap("talk-test-press-ignored");
         talkBar(WEB4_TALK_OFF, "", 0, 0, 0, 0);
         snap("talk-off-card-back-again");
+    }
+    // ---- update 20: the conversation on a page of its own (Needs you counts only what needs him), Got it gone at once,
+    // and the talk bar while the watch holds the sound ----
+    {
+        static char conv[8192];
+        const char *add =
+            "{\"handle\":\"answer-12\",\"kind\":\"An answer\",\"from\":\"Your CEO\",\"when\":\"9:41\",\"title\":\"9:41 The bank is "
+            "booked for ten on Monday\",\"text\":\"The bank is booked for ten on Monday. They asked for last year's statements; "
+            "the team is gathering them now and will send them Friday.\",\"answer\":\"here\",\"yes\":\"Got it\"},"
+            "{\"handle\":\"said-11\",\"kind\":\"You said\",\"from\":\"You\",\"when\":\"9:39\",\"title\":\"9:39 Book the bank "
+            "for Monday morning\",\"text\":\"Book the bank for Monday morning, and ask what they need from us.\",\"answer\":\"here\"},"
+            "{\"handle\":\"answer-9\",\"kind\":\"An answer\",\"from\":\"Your CEO\",\"when\":\"Thu 17 Dec 17:02\",\"title\":\"17:02 "
+            "The March figures are in\",\"text\":\"The March figures are in your folder.\",\"answer\":\"here\",\"yes\":\"Got it\"},";
+        const char *at = strstr(WEB4_SYNC_EXAMPLE, "\"cards\":[") + 9;
+        snprintf(conv, sizeof(conv), "%.*s%s%s", (int)(at - WEB4_SYNC_EXAMPLE), WEB4_SYNC_EXAMPLE, add, at);
+        if (sendSync(7, conv) != 0) {
+            fprintf(stderr, "SYNC conversation not taken\n");
+            return 1;
+        }
+        advance(50);
+        web4UiShow(WEB4_SCR_CONV);
+        snap("u20-conversation");
+        web4UiShow(WEB4_SCR_NEEDS);
+        snap("u20-needs-you-counts-only-needs");
+        web4UiShow(WEB4_SCR_CARD, 0);  // the newest answer, read whole, with Got it
+        snap("u20-answer-card");
+        web4UiScrollCard(1000);
+        snap("u20-answer-card-got-it");
+        web4UiShow(WEB4_SCR_CARD, 1);
+        snap("u20-you-said-card");
+        web4UiShow(WEB4_SCR_CONV);
+        talkBar(WEB4_TALK_AMBER, "Holding: phone out of reach. 12 s held", 4, 4, 4, 60);
+        snap("u20-talk-holding-out-of-reach");
+        talkBar(WEB4_TALK_AMBER, "Holding: phone not taking sound. 64 s held", 4, 4, 4, 60);
+        snap("u20-talk-holding-not-taking");
+        talkBar(WEB4_TALK_AMBER, "Sending held sound: 40 s", 6, 5, 5, 60);
+        snap("u20-talk-sending-held");
+        talkBar(WEB4_TALK_STOPPED, "Stopped: phone out of reach for 2 minutes. 95 s not sent.", 6, 5, 5, 0);
+        snap("u20-talk-stopped-out-of-reach");
+        talkBar(WEB4_TALK_STOPPED, "Stopped: your phone took no sound for 2 minutes. Open Web4 Relay. 120 s not sent.", 6, 5, 5, 0);
+        snap("u20-talk-stopped-longest");
+        talkBar(WEB4_TALK_OFF, "", 0, 0, 0, 0);
+        web4UiShow(WEB4_SCR_CARD, 0);
+        web4UiDemoUndo();  // the press on the open card (Got it): off the list at once, with the turn it answers
+        advance(600);
+        web4UiShow(WEB4_SCR_CONV);
+        snap("u20-got-it-gone-at-once");
+        if (web4ConvShown(web4Store) != 1) {
+            fprintf(stderr, "Got it did not take the answer and its turn off at once (%d shown)\n", web4ConvShown(web4Store));
+            return 1;
+        }
+        advance(6000);  // the undo window ends, it goes, the phone acknowledges: still gone
+        if (web4ConvShown(web4Store) != 1 || sendSync(8, WEB4_SYNC_EXAMPLE) != 0) return 1;  // the door no longer lists them
+        clockToStore();
     }
     // the link goes: Home says so, the lists show what was last known "as of" the last SYNC
     hostConn = WEB4_NO_LINK;

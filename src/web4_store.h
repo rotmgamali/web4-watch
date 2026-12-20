@@ -15,7 +15,7 @@
 #include <string.h>
 
 // Sizes follow watch_sync's bounds (PIPE.md, "Additions (v1d)"): each text is its bound + 1.
-#define WEB4_MAX_CARDS 10
+#define WEB4_MAX_CARDS 30   // update 20: up to 10 that need him and the 20 of the conversation release 28 carries
 #define WEB4_MAX_NOW 10
 #define WEB4_MAX_PROMPTS 8
 #define WEB4_MAX_REPLIES 3
@@ -40,7 +40,13 @@ enum Web4Buzz : uint8_t {
     WEB4_BUZZ_DOWN,  // one long: something is down
 };
 
-struct Web4Card {          // one card that waits on him
+enum Web4Conv : uint8_t {  // update 20: the conversation has its own page (watch_sync's card `kind`, release 28)
+    WEB4_CONV_NO = 0,      // a card that needs him (every other kind)
+    WEB4_CONV_ANSWER,      // kind "An answer": his CEO's answer, with one button, Got it
+    WEB4_CONV_SAID,        // kind "You said": his own turn, no button
+};
+
+struct Web4Card {          // one card that waits on him, or one card of the conversation
     char id[129];          // the door's handle, sent back unchanged in an ACT; never shown ("" = cannot be acted on)
     char who[25];          // who asks, e.g. "Your CEO"
     char when[17];         // "12 min ago"
@@ -54,6 +60,17 @@ struct Web4Card {          // one card that waits on him
     bool watchAnswerable;  // the door's answer == "here"; false (the default, a zeroed card) is phone only:
                            // one "Open on phone" button, no other, no voice answer
     char replies[WEB4_MAX_REPLIES][64];  // likely replies (the demo only: watch_sync carries none)
+    uint8_t conv;          // Web4Conv: 0 needs him (Needs you page), else the Conversation page
+};
+
+// A card he pressed (Got it, Approve, ...) leaves the screens at once, before the phone or the next SYNC says so
+// (update 20, item 4); it comes back only if the send failed. Handles as hashes, never text.
+static const int WEB4_HIDDEN_MAX = 16;
+static const uint32_t WEB4_HIDDEN_MS = 600000;  // a server that still lists it after 10 minutes is believed
+struct Web4Hidden {
+    uint32_t h;            // the hidden card's handle
+    uint32_t group;        // the pressed card's handle (an answer hides the turns it answers with it)
+    uint32_t atMs;
 };
 
 struct Web4Now {           // one piece of work in flight
@@ -130,6 +147,8 @@ struct Web4Store {
     Web4TalkBar talk;      // web4_talk.cpp (the pictures: host/render.cpp)
     bool demo;             // true while the fake fills the store: the screens say "demo"
     Web4Result result;     // "Sent" is shown only from here, never on the tap
+    Web4Hidden hidden[WEB4_HIDDEN_MAX];  // pressed cards kept off the screens (web4_sync.h); not touched by a SYNC
+    uint8_t nHidden;
     // filled by main.cpp
     char clock[8];         // "9:41", or "--:--" when the clock is not set
     char date[32];         // "Friday 18 December"
@@ -177,6 +196,8 @@ void web4HwSaveSeen(const void *buf, size_t len);
 void web4BackendBegin();                  // fill the store once
 void web4BackendLoop(uint32_t nowMs);     // called every loop; may change the store
 void web4Emit(const Web4Action &action);  // an action from the screens
+void web4HideNow(const char *id);         // the screens: a card answer was pressed, take the card off at once
+void web4UnhideNow(const char *id);       // ... and put it back (undo, or nothing went)
 
 // The link (web4_ble.cpp on the watch, host/render.cpp for the pictures).
 Web4Conn web4LinkConn();  // no bonded link: NO_LINK; linked but the Web4 Relay app does not answer: NO_APP

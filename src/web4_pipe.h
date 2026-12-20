@@ -9,7 +9,8 @@
 enum PipeType : uint8_t { PIPE_OPEN = 1, PIPE_DATA = 2, PIPE_CLOSE = 3, PIPE_CREDIT = 4, PIPE_PING = 5, PIPE_PONG = 6,
                           PIPE_ACT = 7, PIPE_ACK = 8, PIPE_LINE = 9,   // 7-9: v1c additions, PIPE.md "Additions (v1c)"
                           PIPE_SYNC = 10,                              // v1d, PIPE.md "Additions (v1d)"
-                          PIPE_TALK = 11, PIPE_VIEW = 12 };            // live talk, PIPE.md "Target 4"
+                          PIPE_TALK = 11, PIPE_VIEW = 12,              // live talk, PIPE.md "Target 4"
+                          PIPE_TALKLOG = 13 };                         // update 20, watch to phone only (never parsed here)
 static const size_t PIPE_HDR = 4;
 static const uint8_t PIPE_STREAMS = 2;        // streams 0 and 1
 static const uint8_t PIPE_PING_STREAM = 0xFF; // PING and PONG travel here and only here

@@ -6,6 +6,7 @@
 #include "web4_ui.h"
 #include "web4_art.h"
 #include "web4_logic.h"
+#include "web4_sync.h"  // the two pages' counts and the pressed cards (update 20)
 
 #define C_BG lv_color_hex(0x16161F)
 #define C_SURF lv_color_hex(0x22222D)
@@ -35,13 +36,14 @@ static bool heldFail = false;  // a send failed while an undo bar was up: said w
 // home
 static lv_obj_t *homeDot, *homeConn, *homeBatt, *homeTime, *homeDate, *homeStrip, *homeStripTxt, *homeLine;
 // lists
-static lv_obj_t *needsTitle, *needsList, *nowList, *promptList, *asOfLbl[3];  // "as of" on Needs you, Now, Say it
+static lv_obj_t *needsTitle, *needsList, *convTitle, *convList, *nowList, *promptList;
+static lv_obj_t *asOfLbl[4];  // "as of" on Needs you, the conversation, Now, Say it
 // card
 static lv_obj_t *cardScroll;
 static Web4Card openCard;     // a copy: the store may change while he reads
 static bool openIsNow = false;
 static lv_obj_t *repliesTitle, *repliesList;
-static int openRow = 255;     // for VIEW: the card's place in Needs you (0-9) or 100 + its Now row
+static int openRow = 255;     // for VIEW: the card's place in the SYNC's cards (0-29) or 100 + its Now row
 // live talk's bar, over every page (design section 4); the back buttons' words move under it while it shows
 static lv_obj_t *talkBar, *talkDot, *talkText, *talkCount, *backLbl[3];
 static int nBack = 0, talkDotSize = 0;
@@ -263,6 +265,7 @@ static bool commitNow()
 static void commitPending(lv_timer_t *)
 {
     if (!commitNow()) {  // never pretend it went: say so, send nothing
+        if (pending.kind == WEB4_ACT_CARD_ANSWER) web4UnhideNow(pending.id);
         heldFail = false;
         overlayBack = WEB4_SCR_HOME;
         show(WEB4_SCR_NOLINK, true);
@@ -288,6 +291,7 @@ static void sendWithUndo(Web4ActKind kind, const char *id, const char *text, con
     web4Copy(pending.id, id);
     web4Copy(pending.text, text);
     pending.after = after;
+    if (kind == WEB4_ACT_CARD_ANSWER) web4HideNow(id);  // update 20: off the screen at once; back only if it does not go
     char t[64];
     snprintf(t, sizeof(t), "%s. Tap to undo.", what);
     setText(toastTxt, t);
@@ -305,6 +309,7 @@ static void onToast(lv_event_t *)
 {
     if (!toastUndo) return;
     lv_timer_pause(toastTimer);
+    if (pending.kind == WEB4_ACT_CARD_ANSWER) web4UnhideNow(pending.id);  // undone: the card is back
     toastInfo(heldFail ? "Not sent, nor the earlier one" : "Not sent");
     heldFail = false;
 }
@@ -316,8 +321,10 @@ static void hideOverlays()
         if (overlay[i]) lv_obj_add_flag(overlay[i], LV_OBJ_FLAG_HIDDEN);
 }
 
-static const char *const NAMES[WEB4_SCR_COUNT] = {"home", "needs", "now", "prompts", "watch", "card", "replies",
+static const char *const NAMES[WEB4_SCR_COUNT] = {"home", "needs", "conv", "now", "prompts", "watch", "card", "replies",
                                                   "notice", "locked", "phone", "nolink"};
+// VIEW's page numbers on the wire (PIPE.md): the five of update 19 kept, the conversation 7, the rest 8 and up ("Other")
+static const uint8_t WIRE[WEB4_SCR_COUNT] = {0, 1, 7, 2, 3, 4, 5, 6, 8, 9, 10, 11};
 const char *web4UiName(Web4Screen s) { return s >= 0 && s < WEB4_SCR_COUNT ? NAMES[s] : "?"; }
 
 static void setCur(Web4Screen s)  // one serial line per page change (asked for after v0)
@@ -453,6 +460,8 @@ static void fillCard()
     } else if (openCard.yes[0]) {
         wideButton(cardScroll, openCard.yes, true, 1);
         if (openCard.no[0]) wideButton(cardScroll, openCard.no, false, 2);
+    } else if (openCard.conv) {  // what he said: nothing to answer
+        wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Press the button twice to say more.", 206);
     } else {
         // v1d read, should 5: true now. Live talk sends his words to the team with this card as what he is looking at.
         wrapLabel(cardScroll, &lv_font_montserrat_12, C_MUT, "Press the button twice and say your answer: your team gets it with this card.", 206);
@@ -521,11 +530,13 @@ static void fillTalkBar()
         lv_obj_set_style_bg_color(talkBar, stopped ? lv_color_hex(0x3A1418) : lv_color_hex(0x0E0E15), 0);
         lv_obj_set_style_border_color(talkBar, edge, 0);
         lv_obj_set_style_text_color(talkText, stopped ? C_TEXT : t.mode == WEB4_TALK_AMBER ? C_GOLDL : C_TEXT, 0);
-        // stopped: the whole line, wrapped; live: one line beside the dot and the count
-        lv_label_set_long_mode(talkText, stopped ? LV_LABEL_LONG_MODE_WRAP : LV_LABEL_LONG_MODE_CLIP);
+        // stopped: the whole line, wrapped; live: one line beside the dot and the count; amber wraps a long line (update
+        // 20: "Holding: phone out of reach. 12 s held" must be read whole)
+        bool wrap = stopped || (t.mode == WEB4_TALK_AMBER && strlen(t.text) > 22);
+        lv_label_set_long_mode(talkText, wrap ? LV_LABEL_LONG_MODE_WRAP : LV_LABEL_LONG_MODE_CLIP);
         lv_obj_set_width(talkText, stopped ? 224 : 150);
         lv_obj_set_pos(talkText, stopped ? 8 : 26, 4);
-        lv_obj_set_height(talkText, stopped ? LV_SIZE_CONTENT : 15);
+        lv_obj_set_height(talkText, wrap ? LV_SIZE_CONTENT : 15);
         setText(talkText, t.text);
         char c[24];
         // taken counts only on the live road; on the fallback road (taken 0) the phone confirms "sent", never "taken"
@@ -791,7 +802,7 @@ void web4UiBegin()
     // The page stops at the first and last screen instead of stretching past; a flick still picks the next page
     // (LVGL reads the flick, not the momentum flag, for a snapping view), and the snap settles in 200 ms (platformio.ini).
     lv_obj_remove_flag(tv, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
-    static const Web4ArtId ART[TILES] = {WEB4_ART_HOME, WEB4_ART_NEEDS, WEB4_ART_NOW, WEB4_ART_PROMPTS, WEB4_ART_CARD};
+    static const Web4ArtId ART[TILES] = {WEB4_ART_HOME, WEB4_ART_NEEDS, WEB4_ART_CARD, WEB4_ART_NOW, WEB4_ART_PROMPTS, WEB4_ART_CARD};
     for (int i = 0; i < TILES; i++) {
         uint8_t dir = (i == 0 ? 0 : LV_DIR_LEFT) | (i == TILES - 1 ? 0 : LV_DIR_RIGHT);
         tiles[i] = lv_tileview_add_tile(tv, i, 0, (lv_dir_t)dir);
@@ -800,17 +811,19 @@ void web4UiBegin()
     }
     lv_obj_add_event_cb(tv, onTileChanged, LV_EVENT_VALUE_CHANGED, NULL);
     buildHome(lv_obj_get_child(tiles[0], 0));
-    needsTitle = smallTitle(lv_obj_get_child(tiles[1], 0), "NEEDS YOU");
-    for (int i = 0; i < 3; i++) {  // what was last known, never shown as if fresh
-        asOfLbl[i] = label(lv_obj_get_child(tiles[1 + i], 0), &lv_font_montserrat_12, C_SEC, "");
+    needsTitle = smallTitle(lv_obj_get_child(tiles[WEB4_SCR_NEEDS], 0), "NEEDS YOU");
+    for (int i = 0; i < 4; i++) {  // what was last known, never shown as if fresh
+        asOfLbl[i] = label(lv_obj_get_child(tiles[WEB4_SCR_NEEDS + i], 0), &lv_font_montserrat_12, C_SEC, "");
         lv_obj_align(asOfLbl[i], LV_ALIGN_TOP_RIGHT, -16, 12);
     }
-    needsList = list(lv_obj_get_child(tiles[1], 0), 34, 190);
-    smallTitle(lv_obj_get_child(tiles[2], 0), "NOW");
-    nowList = list(lv_obj_get_child(tiles[2], 0), 34, 190);
+    needsList = list(lv_obj_get_child(tiles[WEB4_SCR_NEEDS], 0), 34, 190);
+    convTitle = smallTitle(lv_obj_get_child(tiles[WEB4_SCR_CONV], 0), "CONVERSATION");
+    convList = list(lv_obj_get_child(tiles[WEB4_SCR_CONV], 0), 34, 190);
+    smallTitle(lv_obj_get_child(tiles[WEB4_SCR_NOW], 0), "NOW");
+    nowList = list(lv_obj_get_child(tiles[WEB4_SCR_NOW], 0), 34, 190);
     lv_obj_set_style_pad_row(nowList, 0, 0);
-    smallTitle(lv_obj_get_child(tiles[3], 0), "SAY IT FOR ME");
-    promptList = list(lv_obj_get_child(tiles[3], 0), 34, 190);
+    smallTitle(lv_obj_get_child(tiles[WEB4_SCR_PROMPTS], 0), "SAY IT FOR ME");
+    promptList = list(lv_obj_get_child(tiles[WEB4_SCR_PROMPTS], 0), 34, 190);
     lv_obj_t *wt = lv_obj_get_child(tiles[WEB4_SCR_WATCH], 0);
     smallTitle(wt, "WATCH");
     lv_obj_t *wl = list(wt, 34, 190);
@@ -877,8 +890,9 @@ static void rebuild()
     setText(homeBatt, t);
     setText(homeTime, s.clock[0] ? s.clock : "--:--");
     setText(homeDate, s.date);
-    bool need = s.waiting > 0;  // the door's count: the same number her Home and Inbox show
-    if (need) snprintf(t, sizeof(t), "%u need%s you", (unsigned)s.waiting, s.waiting == 1 ? "s" : "");
+    uint32_t waiting = web4WaitingShown(s);  // the door's count (her Home and Inbox), less the cards he just pressed
+    bool need = waiting > 0;
+    if (need) snprintf(t, sizeof(t), "%u need%s you", (unsigned)waiting, waiting == 1 ? "s" : "");
     else snprintf(t, sizeof(t), "Nothing needs you");
     setText(homeStripTxt, t);
     lv_obj_set_style_bg_color(homeStrip, need ? lv_color_hex(0x3A3326) : C_SURF, 0);
@@ -894,7 +908,7 @@ static void rebuild()
     else snprintf(t, sizeof(t), "%d working%s%d waiting", work, SEP, wait);
     setText(homeLine, t);
     snprintf(t, sizeof(t), "as of %s", s.asOf);
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         setText(asOfLbl[i], t);
         if (s.stale) lv_obj_remove_flag(asOfLbl[i], LV_OBJ_FLAG_HIDDEN);
         else lv_obj_add_flag(asOfLbl[i], LV_OBJ_FLAG_HIDDEN);
@@ -907,21 +921,30 @@ static void rebuild()
     auto mix = [&h](const void *p, size_t n) {
         for (size_t i = 0; i < n; i++) h = (h ^ ((const uint8_t *)p)[i]) * 16777619u;
     };
+    auto mixStr = [&mix](const char *p) { mix(p, strlen(p) + 1); };
     mix(&s.waiting, sizeof(s.waiting));
     mix(&s.nCards, 1);
-    mix(s.cards, sizeof(Web4Card) * s.nCards);
+    for (int i = 0; i < s.nCards; i++) {  // what the two lists draw (the open card is a copy)
+        const Web4Card &c = s.cards[i];
+        mixStr(c.id), mixStr(c.who), mixStr(c.when), mixStr(c.title);
+        mix(&c.conv, 1), mix(&c.watchAnswerable, 1);
+    }
+    mix(&s.nHidden, 1);
+    mix(s.hidden, sizeof(Web4Hidden) * s.nHidden);
     mix(&s.nNow, 1);
     mix(s.now, sizeof(Web4Now) * s.nNow);
     mix(&s.nPrompts, 1);
     mix(s.prompts, sizeof(Web4Prompt) * s.nPrompts);
     if (h != listsHash) {
         listsHash = h;
-        // needs you
-        snprintf(t, sizeof(t), "NEEDS YOU%s%u", SEP, (unsigned)s.nCards);
+        // needs you: only the cards that need him (update 20: the conversation has its own page and counts nowhere here)
+        int needs = web4NeedsShown(s);
+        snprintf(t, sizeof(t), "NEEDS YOU%s%u", SEP, (unsigned)needs);
         setText(needsTitle, t);
         lv_obj_clean(needsList);
         for (int i = 0; i < s.nCards; i++) {
             const Web4Card &c = s.cards[i];
+            if (!web4ShowsAsNeeds(s, c)) continue;
             bool phone = web4CardPhoneOnly(c);
             lv_obj_t *ch = chip(needsList, phone ? C_VIOLET : C_GOLD, true);
             snprintf(t, sizeof(t), "%s%s%s", c.who, c.when[0] ? SEP : "", c.when);
@@ -932,12 +955,32 @@ static void rebuild()
             label(ch, &lv_font_montserrat_12, phone ? C_VIOLET : C_GOLDL, phone ? "Open on phone" : "Tap to read");
             lv_obj_add_event_cb(ch, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         }
-        if (s.waiting > s.nCards) {  // questions and items with no card are answered on the phone
-            snprintf(t, sizeof(t), s.nCards ? "+%u more on your phone" : "%u wait on your phone.", (unsigned)(s.waiting - s.nCards));
+        if (waiting > (uint32_t)needs) {  // questions and items with no card are answered on the phone
+            snprintf(t, sizeof(t), needs ? "+%u more on your phone" : "%u wait on your phone.", (unsigned)(waiting - needs));
             label(needsList, &lv_font_montserrat_14, C_SEC, t);
-        } else if (!s.nCards) {
+        } else if (!needs) {
             label(needsList, &lv_font_montserrat_16, C_SEC, "Nothing needs you.");
         }
+
+        // the conversation, as the door lists it (newest first): time and date as sent, the title; the whole on a tap
+        int conv = web4ConvShown(s);
+        snprintf(t, sizeof(t), conv ? "CONVERSATION%s%u" : "CONVERSATION", SEP, (unsigned)conv);
+        setText(convTitle, t);
+        lv_obj_clean(convList);
+        for (int i = 0; i < s.nCards; i++) {
+            const Web4Card &c = s.cards[i];
+            if (!web4ShowsAsConv(s, c)) continue;
+            bool said = c.conv == WEB4_CONV_SAID;
+            lv_obj_t *ch = chip(convList, said ? C_SEC : C_GREEN, true);
+            snprintf(t, sizeof(t), "%s%s%s", c.when, c.when[0] && c.who[0] ? SEP : "", c.who);
+            label(ch, &lv_font_montserrat_12, C_MUT, t);
+            lv_obj_t *ti = wrapLabel(ch, &lv_font_montserrat_16, C_TEXT, c.title, 190);
+            lv_obj_set_style_max_height(ti, 40, 0);
+            lv_label_set_long_mode(ti, LV_LABEL_LONG_MODE_DOTS);
+            if (c.yes[0]) label(ch, &lv_font_montserrat_12, C_GREEN, "Tap to read, then Got it");
+            lv_obj_add_event_cb(ch, onCardTap, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        }
+        if (!conv) label(convList, &lv_font_montserrat_16, C_SEC, "No conversation yet.");
 
         // now
         lv_obj_clean(nowList);
@@ -1055,7 +1098,7 @@ void web4UiPressDouble()
 
 void web4UiView(uint8_t &page, uint8_t &row, const char *&id)
 {
-    page = (uint8_t)cur;
+    page = WIRE[cur];
     bool card = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES;
     row = card ? (uint8_t)openRow : 255;
     id = card && !openIsNow ? openCard.id : "";
@@ -1098,7 +1141,7 @@ void web4UiShow(Web4Screen s, int item)
             if (item < 0 || item >= web4Store.nCards) return;
             openCard = web4Store.cards[item];
             openRow = item;
-            cardBack = WEB4_SCR_NEEDS;
+            cardBack = openCard.conv ? WEB4_SCR_CONV : WEB4_SCR_NEEDS;
         }
         fillCard();
     } else if (s == WEB4_SCR_REPLIES) {

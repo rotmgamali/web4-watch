@@ -69,6 +69,8 @@ inline bool web4SyncParse(const char *json, size_t len, Web4Store &dst, Web4Sync
         web4JText(c.title, v["title"]);
         web4JText(c.body, v["text"]);
         c.more = web4JBool(v["more"]);
+        const char *kind = v["kind"].is<const char *>() ? v["kind"].as<const char *>() : "";
+        c.conv = !strcmp(kind, "An answer") ? WEB4_CONV_ANSWER : !strcmp(kind, "You said") ? WEB4_CONV_SAID : WEB4_CONV_NO;
         // "here" is the door's judgement; anything else, or a wrong type, is phone only (never more on the watch)
         c.watchAnswerable = v["answer"].is<const char *>() && strcmp(v["answer"].as<const char *>(), "here") == 0;
         if (!c.watchAnswerable) continue;
@@ -146,13 +148,15 @@ inline Web4Buzz web4SyncBuzz(Web4Seen &seen, const Web4Store &st, const Web4Sync
     Web4Seen next;
     memset(&next, 0, sizeof(next));
     next.lineN = seen.lineN;
-    bool newCard = false;
+    bool newCard = false, newAnswer = false;
     for (int i = 0; i < st.nCards; i++) {
         if (!st.cards[i].id[0]) continue;
         uint32_t h = web4Hash(st.cards[i].id);
         bool known = false;
         for (uint32_t j = 0; j < seen.count && j < (uint32_t)WEB4_SEEN_MAX && !known; j++) known = seen.h[j] == h;
-        newCard |= !known;
+        // update 20: two short only for a card that needs him; an answer is news (one short); his own words, nothing
+        if (!known && st.cards[i].conv == WEB4_CONV_NO) newCard = true;
+        if (!known && st.cards[i].conv == WEB4_CONV_ANSWER) newAnswer = true;
         next.h[next.count++] = h;  // the cards present are always kept, so a long-waiting card never buzzes twice
     }
     for (uint32_t j = 0; j < seen.count && j < (uint32_t)WEB4_SEEN_MAX && next.count < (uint32_t)WEB4_SEEN_MAX; j++) {
@@ -167,5 +171,89 @@ inline Web4Buzz web4SyncBuzz(Web4Seen &seen, const Web4Store &st, const Web4Sync
         lineNew = false;
         return WEB4_BUZZ_NONE;
     }
-    return newCard ? WEB4_BUZZ_YOU : lineNew ? WEB4_BUZZ_KNOW : WEB4_BUZZ_NONE;
+    return newCard ? WEB4_BUZZ_YOU : lineNew || newAnswer ? WEB4_BUZZ_KNOW : WEB4_BUZZ_NONE;
+}
+
+// ---------- update 20: the two pages and the cards he pressed ----------
+inline bool web4CardHidden(const Web4Store &st, const Web4Card &c)
+{
+    if (!c.id[0]) return false;
+    uint32_t h = web4Hash(c.id);
+    for (int i = 0; i < st.nHidden && i < WEB4_HIDDEN_MAX; i++)
+        if (st.hidden[i].h == h) return true;
+    return false;
+}
+
+inline void web4HideOne(Web4Store &st, uint32_t h, uint32_t group, uint32_t now)
+{
+    for (int i = 0; i < st.nHidden; i++)
+        if (st.hidden[i].h == h) return;
+    if (st.nHidden == WEB4_HIDDEN_MAX) {  // full: the oldest goes (it shows again until the next SYNC drops it)
+        memmove(&st.hidden[0], &st.hidden[1], sizeof(Web4Hidden) * (WEB4_HIDDEN_MAX - 1));
+        st.nHidden--;
+    }
+    st.hidden[st.nHidden++] = {h, group, now};
+}
+
+// The card `id` leaves both pages at once; an answer takes with it the "You said" cards it answers: those after it in
+// the list (the server lists the conversation newest first) up to the next answer.
+inline void web4StoreHide(Web4Store &st, const char *id, uint32_t now)
+{
+    if (!id || !id[0]) return;
+    uint32_t g = web4Hash(id);
+    for (int i = 0; i < st.nCards; i++) {
+        if (strcmp(st.cards[i].id, id) != 0) continue;
+        web4HideOne(st, g, g, now);
+        if (st.cards[i].conv == WEB4_CONV_ANSWER)
+            for (int j = i + 1; j < st.nCards && st.cards[j].conv == WEB4_CONV_SAID; j++)
+                if (st.cards[j].id[0]) web4HideOne(st, web4Hash(st.cards[j].id), g, now);
+        return;
+    }
+    web4HideOne(st, g, g, now);  // not on the list (a SYNC took it meanwhile): still never shown again by a late one
+}
+
+inline void web4StoreUnhide(Web4Store &st, const char *id)
+{
+    if (!id || !id[0]) return;
+    uint32_t g = web4Hash(id);
+    int k = 0;
+    for (int i = 0; i < st.nHidden; i++)
+        if (st.hidden[i].group != g) st.hidden[k++] = st.hidden[i];
+    st.nHidden = (uint8_t)k;
+}
+
+// After a SYNC: a hidden card the server no longer lists is gone for good, so its entry goes; one still listed after
+// WEB4_HIDDEN_MS is shown again (the server is believed).
+inline void web4HiddenPrune(Web4Store &st, uint32_t now)
+{
+    int k = 0;
+    for (int i = 0; i < st.nHidden; i++) {
+        bool listed = false;
+        for (int j = 0; j < st.nCards && !listed; j++) listed = st.cards[j].id[0] && web4Hash(st.cards[j].id) == st.hidden[i].h;
+        if (listed && now - st.hidden[i].atMs < WEB4_HIDDEN_MS) st.hidden[k++] = st.hidden[i];
+    }
+    st.nHidden = (uint8_t)k;
+}
+
+// What the pages show: the cards that need him (Needs you, its header and footer), and the conversation.
+inline bool web4ShowsAsNeeds(const Web4Store &st, const Web4Card &c) { return c.conv == WEB4_CONV_NO && !web4CardHidden(st, c); }
+inline bool web4ShowsAsConv(const Web4Store &st, const Web4Card &c) { return c.conv != WEB4_CONV_NO && !web4CardHidden(st, c); }
+inline int web4NeedsShown(const Web4Store &st)
+{
+    int n = 0;
+    for (int i = 0; i < st.nCards; i++) n += web4ShowsAsNeeds(st, st.cards[i]);
+    return n;
+}
+inline int web4ConvShown(const Web4Store &st)
+{
+    int n = 0;
+    for (int i = 0; i < st.nCards; i++) n += web4ShowsAsConv(st, st.cards[i]);
+    return n;
+}
+// The door's `waiting` (cards that need him, answers never counted) less the ones he pressed that are still listed.
+inline uint32_t web4WaitingShown(const Web4Store &st)
+{
+    uint32_t hiddenNeeds = 0;
+    for (int i = 0; i < st.nCards; i++) hiddenNeeds += st.cards[i].conv == WEB4_CONV_NO && web4CardHidden(st, st.cards[i]);
+    return st.waiting > hiddenNeeds ? st.waiting - hiddenNeeds : 0;
 }

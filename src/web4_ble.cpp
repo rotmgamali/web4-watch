@@ -351,6 +351,10 @@ static void onFrame(const uint8_t *b, size_t n)
         if (a >= 0) {
             uint8_t r = (uint8_t)a;
             sendFrame(PIPE_PING_STREAM, PIPE_ACK, f.seq, &r, 1);
+            // update 20: the last talk ends ride every sync back to the phone (an older app drops type 13 unread)
+            uint8_t out[PIPE_HDR + 2 + TALK_LOG_N * 12];
+            size_t n = web4TalkLogFrame(out, sizeof(out), f.seq, web4PipeMaxPayload(mtu));
+            if (n && bleLinkHeld() && n <= (size_t)mtu - 3 && upChr->notify(out, n, conn)) upSent();
         }
         break;
     }
@@ -722,12 +726,11 @@ Web4Conn web4LinkConn()
 // ---------- live talk (PIPE.md "Target 4"); the microphone and encoder are in web4_talk.cpp ----------
 uint16_t bleMtu() { return mtu; }
 
-bool bleTalkOpen(uint8_t format)
+bool bleTalkOpen(const uint8_t *p, size_t n)
 {
     credits[TALK_STREAM].reset();
     txSeq[TALK_STREAM] = 0;  // OPEN is seq 0 (PIPE.md)
-    const uint8_t p[2] = {PIPE_TARGET_TALK, format};
-    if (!sendFrame(TALK_STREAM, PIPE_OPEN, 0, p, 2)) return false;
+    if (!n || !sendFrame(TALK_STREAM, PIPE_OPEN, 0, p, n)) return false;
     txSeq[TALK_STREAM] = 1;
     talkStreamOpen = true;
     setBusy(true);
@@ -742,6 +745,7 @@ bool bleTalkSend(const uint8_t *p, size_t n)
 }
 
 uint16_t bleTalkCredit() { return talkStreamOpen ? (uint16_t)credits[TALK_STREAM].n : 0; }
+bool bleTalkStreamOpen() { return talkStreamOpen; }
 
 void bleTalkClose(uint8_t reason)
 {

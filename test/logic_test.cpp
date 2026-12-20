@@ -362,12 +362,13 @@ int main()
         assert(parse("{}", st2, m) && st2.nCards == 0 && st2.waiting == 0 && !m.hasLine && m.nextPollSec == 300 && !st2.zone[0]);
     }
 
-    // bounds: clipped, never overflowed; at most 10 cards, 10 rows, 8 prompts, 3 options; curly text folded
+    // bounds: clipped, never overflowed; at most 30 cards, 10 rows, 8 prompts, 3 options; curly text folded
     {
         std::string longT(5000, 'x'), cards = "[", rows = "[", prompts = "[";
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < WEB4_MAX_CARDS + 2; i++)  // update 20: 30 cards (10 that need him and the conversation's 20)
             cards += std::string(i ? "," : "") + "{\"handle\":\"h" + std::to_string(i) + "\",\"title\":\"" + longT + "\",\"text\":\"" + longT +
                      "\",\"from\":\"" + longT + "\",\"when\":\"" + longT + "\",\"answer\":\"here\",\"options\":[\"a\",\"b\",\"c\",\"d\"]}";
+        for (int i = 0; i < 12; i++) {
             rows += std::string(i ? "," : "") + "{\"title\":\"" + longT + "\",\"state\":\"working\"}";
             prompts += std::string(i ? "," : "") + "{\"label\":\"" + longT + "\",\"hint\":\"" + longT + "\",\"text\":\"" + longT + "\"}";
         }
@@ -498,9 +499,10 @@ int main()
         assert(!web4TalkAppend(slot, u2, pkt, 61) && !web4TalkAppend(slot, u2, pkt, 0) && u2 == 0);
 
         // the ring: oldest dropped when full, lost = dropped since the last frame sent, saturating at 255 on the wire
-        static uint8_t rb[64 * TALK_SLOT];
+        static uint8_t rb[64 * (1 + TALK_SLOT)];
         TalkRing ring;
-        ring.begin(rb, 34);
+        ring.begin(rb, sizeof(rb), 3, 34 * 60);  // 34 frames of 60 ms (update 19's 2 s ring, now sized by time)
+        assert(ring.cap == 34);
         uint8_t out[1 + TALK_SLOT], fr[247];
         assert(ring.peek(out, sizeof(out)) == 0);
         for (int i = 0; i < 36; i++) {  // 36 frames into 34 places: frames 0 and 1 dropped
@@ -560,8 +562,8 @@ int main()
         TalkRules r;
         r.begin(1000);
         assert(r.check(1000, true, 80, false) == TALK_GO);
-        assert(r.check(1000, false, 80, false) == TALK_STOP_LINK);
-        assert(r.check(1000 + TALK_STALL_MS, true, 80, false) == TALK_STOP_GAVE_UP && !r.doorStop);  // no frame for 3 s
+        assert(r.check(1000, false, 80, false) == TALK_GO);  // update 20: the link gone is a hold, not a stop
+        assert(r.check(1000 + TALK_STALL_MS, true, 80, false) == TALK_GO);  // ... and so is 3 s with no frame
         r.onAccepted(3500);
         assert(r.check(4000, true, 80, false) == TALK_GO);
         assert(r.check(4000, true, 10, false) == TALK_STOP_BATTERY && r.check(4000, true, 10, true) == TALK_GO);
@@ -572,17 +574,18 @@ int main()
         t.sent = 1;
         r.onTalk(t, 4000);
         char line[100];
-        assert(web4TalkBarWords(r, 4000, "my words", line, sizeof(line)) == false && !strcmp(line, "my words"));
-        assert(web4TalkBarWords(r, 9001, "", line, sizeof(line)) && !strcmp(line, "Phone holding 2"));  // 5 s behind
+        assert(web4TalkBarWords(r, 4000, "my words", true, 0, line, sizeof(line)) == false && !strcmp(line, "my words"));
+        r.onAccepted(9000);
+        assert(web4TalkBarWords(r, 9001, "", true, 0, line, sizeof(line)) && !strcmp(line, "Phone holding 2"));  // 5 s behind
         r.onAccepted(34000);
-        assert(r.check(34001, true, 80, false) == TALK_STOP_GAVE_UP && r.doorStop);  // 30 s heard but not sent
-        web4TalkStopLine(TALK_STOP_GAVE_UP, r, true, "", line, sizeof(line));
+        assert(r.check(34001, true, 80, false) == TALK_STOP_DOOR);  // 30 s heard but not sent (update 20: its own cause)
+        web4TalkStopLine(TALK_STOP_DOOR, r, true, "", 0, line, sizeof(line));
         assert(!strcmp(line, "Stopped: Web4 not reached. 2 phrases waiting."));
         t.state = TALK_PHONE_HELD;  // words stay on the phone: no "not reached" stop
         t.why = 5;
         r.onTalk(t, 34001);
         assert(r.check(34001, true, 80, false) == TALK_GO);
-        assert(web4TalkBarWords(r, 34001, "", line, sizeof(line)) && !strncmp(line, "Words stay on your phone", 24));
+        assert(web4TalkBarWords(r, 34001, "", true, 0, line, sizeof(line)) && !strncmp(line, "Words stay on your phone", 24));
         // quiet: 10 minutes with no new word stops it; a word restarts the clock
         TalkRules q;
         q.begin(0);
@@ -601,7 +604,7 @@ int main()
         strcpy(w.text, "more");
         q.onTalk(w, TALK_CAP_MS);
         assert(q.check(TALK_CAP_MS, true, 80, false) == TALK_STOP_CAP);
-        web4TalkStopLine(TALK_STOP_CAP, q, true, "", line, sizeof(line));
+        web4TalkStopLine(TALK_STOP_CAP, q, true, "", 0, line, sizeof(line));
         assert(!strcmp(line, "Stopped: 60 minutes. Double press to go on."));
         // the phone stops it (state 2): its own sentence, else the table's
         w.state = TALK_PHONE_STOP;
@@ -609,12 +612,12 @@ int main()
         w.text[0] = 0;
         q.onTalk(w, 10);
         assert(q.check(10, true, 80, false) == TALK_STOP_PHONE);
-        web4TalkStopLine(TALK_STOP_PHONE, q, true, "", line, sizeof(line));
+        web4TalkStopLine(TALK_STOP_PHONE, q, true, "", 0, line, sizeof(line));
         assert(!strcmp(line, "Stopped: unlock your phone"));
-        web4TalkStopLine(TALK_STOP_PHONE, q, true, "Stopped: something new", line, sizeof(line));
+        web4TalkStopLine(TALK_STOP_PHONE, q, true, "Stopped: something new", 0, line, sizeof(line));
         assert(!strcmp(line, "Stopped: something new"));
-        web4TalkStopLine(TALK_STOP_GAVE_UP, TalkRules(), false, "", line, sizeof(line));
-        assert(!strcmp(line, "Stopped: phone out of reach"));
+        web4TalkStopLine(TALK_STOP_LINK, TalkRules(), false, "", 0, line, sizeof(line));
+        assert(!strcmp(line, "Stopped: phone out of reach for 2 minutes"));
         // the CLOSE reason only for the watch's own stops
         assert(web4TalkCloseReason(TALK_STOP_PRESSED) == 0 && web4TalkCloseReason(TALK_STOP_QUIET) == 4 && web4TalkCloseReason(TALK_STOP_CAP) == 5);
         assert(web4TalkCloseReason(TALK_STOP_GAVE_UP) == 6 && web4TalkCloseReason(TALK_STOP_BATTERY) == 7);
@@ -625,7 +628,7 @@ int main()
         assert(web4TalkClosedWhy(PIPE_CLOSE_REFUSED, false, 5, 0) == TALK_STOP_PHONE_CLOSED);   // frames went: not the old app
         assert(web4TalkClosedWhy(PIPE_CLOSE_NORMAL, false, 0, 0) == TALK_STOP_PHONE_CLOSED);
         assert(web4TalkClosedWhy(PIPE_CLOSE_REFUSED, true, 0, 0) == TALK_STOP_PHONE);           // after TALK state 2
-        web4TalkStopLine(TALK_STOP_OLD_APP, TalkRules(), true, "", line, sizeof(line));
+        web4TalkStopLine(TALK_STOP_OLD_APP, TalkRules(), true, "", 0, line, sizeof(line));
         assert(!strcmp(line, "Not started: update Web4 Relay on your phone"));
         // the fallback road: taken stays 0, so "team not reading" never shows
         TalkRules fb;
@@ -634,15 +637,19 @@ int main()
         s0.state = TALK_PHONE_LIVE;
         s0.heard = s0.sent = 4;
         fb.onTalk(s0, 0);
-        assert(!web4TalkBarWords(fb, 120000, "x", line, sizeof(line)));
+        fb.onAccepted(120000);  // frames flowing: no hold
+        assert(!web4TalkBarWords(fb, 120000, "x", true, 0, line, sizeof(line)));
         s0.taken = 2;
         fb.onTalk(s0, 120000);
-        assert(web4TalkBarWords(fb, 180000, "x", line, sizeof(line)) && !strcmp(line, "Sent, team not reading"));
+        fb.onAccepted(180000);
+        assert(web4TalkBarWords(fb, 180000, "x", true, 0, line, sizeof(line)) && !strcmp(line, "Sent, team not reading"));
         fb.onDropped(3, 180000);
         s0.taken = 4;
         fb.onTalk(s0, 180000);
-        assert(web4TalkBarWords(fb, 185000, "x", line, sizeof(line)) && !strcmp(line, "Sound gaps"));
-        assert(!web4TalkBarWords(fb, 190001, "x", line, sizeof(line)));
+        fb.onAccepted(185000);
+        assert(web4TalkBarWords(fb, 185000, "x", true, 0, line, sizeof(line)) && !strcmp(line, "Sound gaps"));
+        fb.onAccepted(190001);
+        assert(!web4TalkBarWords(fb, 190001, "x", true, 0, line, sizeof(line)));
     }
 
     puts("logic_test: all passed");

@@ -6,13 +6,14 @@
 #include "web4_store.h"
 
 enum Web4Screen {
-    WEB4_SCR_HOME = 0,  // the five main screens, swiped left and right
+    WEB4_SCR_HOME = 0,  // the six main screens, swiped left and right
     WEB4_SCR_NEEDS,
+    WEB4_SCR_CONV,      // update 20: the conversation (answers and what he said), newest first
     WEB4_SCR_NOW,
     WEB4_SCR_PROMPTS,
     WEB4_SCR_WATCH,     // the watch itself: version, Bluetooth, Wi-Fi setup, self-test (the fifth swipe)
     WEB4_SCR_CARD,      // one card (or a Now item) read in full
-    WEB4_SCR_REPLIES,   // likely replies to the open card (0-6 are PIPE.md VIEW's page numbers; the rest are "Other")
+    WEB4_SCR_REPLIES,   // likely replies to the open card (VIEW's page numbers are web4UiView's, not these: PIPE.md)
     WEB4_SCR_NOTICE,
     WEB4_SCR_LOCKED,
     WEB4_SCR_PHONE,     // "Open on your phone"
@@ -26,8 +27,9 @@ void web4UiPressSingle();  // side button once: back to Home (never stops a talk
 void web4UiPressDouble();  // side button twice: start or stop live talk, from any screen but Locked
 void web4UiLock();         // show Locked. v1c never calls it: no code is stored and no unlock exists (never a trap)
 Web4Screen web4UiCurrent();
-// What he is looking at, for live talk's VIEW (PIPE.md): page, row (0-9 a card in Needs you, 100 + n the n-th Now
-// item, 255 none) and the open card's handle ("" when none).
+// What he is looking at, for live talk's VIEW (PIPE.md): page as on the wire (0 home, 1 needs you, 2 now, 3 say it,
+// 4 watch, 5 a card, 6 replies, 7 the conversation, 8 and up other), row (0-29 a card in the last SYNC's cards, 100 + n
+// the n-th Now item, 255 none) and the open card's handle ("" when none).
 void web4UiView(uint8_t &page, uint8_t &row, const char *&id);
 void web4UiTalkLevel();    // every loop while a talk is on: the red dot follows web4Store.talk.level (no redraw of the rest)
 const char *web4UiName(Web4Screen s);  // for the serial lines: "home", "needs", ...

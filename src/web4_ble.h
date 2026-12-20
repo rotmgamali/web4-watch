@@ -18,10 +18,11 @@ void bleSelfTest();             // one SELFTEST line
 
 // Live talk's stream (PIPE.md "Target 4"), used by web4_talk.cpp. Sound goes only on the held (bonded) link.
 uint16_t bleMtu();
-bool bleTalkOpen(uint8_t format);             // OPEN target 4 on stream 1; false: nothing went
+bool bleTalkOpen(const uint8_t *p, size_t n); // OPEN on stream 1 with this payload (web4TalkOpenPayload); false: nothing went
+bool bleTalkStreamOpen();                     // the talk's stream is open (false after a link drop or the phone's CLOSE)
 bool bleTalkSend(const uint8_t *p, size_t n);  // one DATA (lost + packets), spends a credit; false: nothing sent or spent
 uint16_t bleTalkCredit();
-void bleTalkClose(uint8_t reason);            // the watch ends the talk (PIPE.md CLOSE reasons 0, 4, 5, 6, 7)
+void bleTalkClose(uint8_t reason);            // the watch ends the talk (PIPE.md CLOSE reasons 0, 4, 5, 6, 7, 8)
 bool bleSendView(uint8_t page, uint8_t row, const char *id);  // VIEW = 12
 struct TalkState;
 void web4OnTalk(const TalkState &t);          // TALK = 11 from the phone (web4_talk.cpp)

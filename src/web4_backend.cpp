@@ -85,18 +85,22 @@ static void dropWait(int i)
     nWaits--;
 }
 
-static void removeCard(Web4Store &st, const char *id)
+// A card answer that did not go: the card he pressed shows again (update 20 hid it at the press).
+static void unhideIfAnswer(uint8_t kind, const char *id)
 {
-    for (int i = 0; i < st.nCards; i++) {
-        if (strcmp(st.cards[i].id, id) != 0) continue;
-        for (int j = i; j + 1 < st.nCards; j++) st.cards[j] = st.cards[j + 1];
-        st.nCards--;
-        if (st.waiting) st.waiting--;  // until the next SYNC says the true count
-        return;
-    }
+    if (kind != WEB4_ACT_CARD_ANSWER) return;
+    web4StoreUnhide(web4Store, id);
+    web4Touch();
 }
 
-// The last SYNC into the store, all at once.
+void web4HideNow(const char *id)
+{
+    web4StoreHide(web4Store, id, lastMs);
+    web4Touch();
+}
+
+void web4UnhideNow(const char *id) { unhideIfAnswer(WEB4_ACT_CARD_ANSWER, id); }
+
 static void applyLast()
 {
     if (!haveLast) return;
@@ -110,6 +114,7 @@ static void applyLast()
     web4Copy(web4Store.zone, last->zone);
     web4Copy(web4Store.asOf, lastAsOf);
     web4Store.synced = true;
+    web4HiddenPrune(web4Store, lastMs);  // a pressed card the server no longer lists is gone for good
     web4Touch();
 }
 
@@ -229,6 +234,7 @@ void web4BackendLoop(uint32_t nowMs)
         snprintf(log, sizeof(log), "ACT timeout seq=%u", (unsigned)waits[i].seq);
         web4HwLog(log);
         postResult(waits[i].kind, false, WEB4_WHY_NO_ANSWER);
+        unhideIfAnswer(waits[i].kind, waits[i].id);
         dropWait(i--);
     }
     if (nResults) {  // one per loop, so the screens see each in turn
@@ -261,6 +267,7 @@ void web4Emit(const Web4Action &a)
     if (lc != WEB4_LINKED || nWaits == WAITS || !web4LinkSendAct(seq, a.kind, id, text)) {
         snprintf(log, sizeof(log), "ACT not_sent seq=%u", (unsigned)seq);
         web4HwLog(log);
+        unhideIfAnswer(a.kind, id);
         // v1d read, should 3: linked but not sent (a full queue, a notify refused) is plain "Not sent" (why 0), not "no link"
         postResult(a.kind, false, lc == WEB4_NO_APP ? WEB4_WHY_NO_APP : lc == WEB4_LINKED ? WEB4_WHY_OK : WEB4_WHY_NO_LINK);
         return;
@@ -280,10 +287,11 @@ void web4OnAck(uint16_t seq, uint8_t result)
     for (int i = 0; i < nWaits; i++) {
         if (waits[i].seq != seq) continue;
         bool ok = result == 0;
-        if (ok && waits[i].kind == WEB4_ACT_CARD_ANSWER) {
-            removeCard(web4Store, waits[i].id);
-            if (haveLast) removeCard(*last, waits[i].id);
+        if (ok && waits[i].kind == WEB4_ACT_CARD_ANSWER) {  // gone already since the press; kept gone (the demo too)
+            web4StoreHide(web4Store, waits[i].id, lastMs);
             web4Touch();
+        } else if (!ok) {
+            unhideIfAnswer(waits[i].kind, waits[i].id);
         }
         postResult(waits[i].kind, ok, result == 1 ? WEB4_WHY_REFUSED : WEB4_WHY_UNREACHED);
         dropWait(i);
