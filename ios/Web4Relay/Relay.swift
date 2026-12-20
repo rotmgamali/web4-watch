@@ -87,9 +87,10 @@ final class Relay: NSObject, ObservableObject {
         page == 7 && !numbered ? "A notice" : pageNames[page] ?? "Other"
     }
 
-    /// Pair again never drops a link that works, nor a talk (live, or held through a drop): FIX1 S4.
+    /// Pair again never drops a link that works, nor a talk (live, or held through a drop): FIX1 S4. A link whose watch
+    /// has not PINGed for 45 s (it PINGs every 15 s) is dead though iOS shows it connected: Pair again runs (FIX2 S-a).
     static func pairRefusal(link: Link, talking: Bool, pingAge: TimeInterval) -> String? {
-        if link == .paired { return "Connected" }
+        if link == .paired { return pingAge < 45 ? "Connected" : nil }
         return talking ? "A talk is on. End it on the watch first." : nil
     }
 
@@ -134,6 +135,7 @@ final class Relay: NSObject, ObservableObject {
     private var liveNumber: UInt32?           // the watch's number for this talk (update 20's 9-byte OPEN)
     private var numberedWatch = false         // the last talk came numbered: page 7 is the conversation (update 20)
     private var afterSync: [() -> Void] = []  // presses that wait for the first sync since launch (FIX1 S6)
+    private var pingedAt = Date.distantPast   // the watch's last PING: Pair again runs on a link 45 s without one (FIX2 S-a)
     private var holdUntil: Date?              // a held talk ends as lost if the watch has not opened it again by then
     private var finishing: [LiveTalk] = []   // ended by the watch, still making their last phrases
     private var senders: [TalkSender] = []   // the newest is this talk's; older ones still sending what they hold
@@ -204,7 +206,7 @@ final class Relay: NSObject, ObservableObject {
     /// still holds connected under its bond does not advertise, so take it first; a search that finds nothing stops in 15 s.
     func pair() {
         guard central.state == .poweredOn else { return }
-        if let refusal = Relay.pairRefusal(link: link, talking: live != nil, pingAge: 0) { linkNote = refusal; return }
+        if let refusal = Relay.pairRefusal(link: link, talking: live != nil, pingAge: Date().timeIntervalSince(pingedAt)) { linkNote = refusal; return }
         if let watch { central.cancelPeripheralConnection(watch) }
         watch = nil
         linkNote = nil
@@ -441,7 +443,8 @@ extension Relay {
                 if self.link == .paired { self.gate.reset(); self.sync() }
             case .refused(let m), .busy(_, let m): self.pairingNote = m
             case .switchedOff: self.pairingNote = DoorOutcome.offLine
-            case .unpaired, .unreached, .late, .held, .broken: self.pairingNote = "Web4 could not be reached. Try again."
+            case .broken: self.pairingNote = DoorOutcome.brokenLine + ". Try again."
+            case .unpaired, .unreached, .late, .held: self.pairingNote = "Web4 could not be reached. Try again."
             }
         }
     }
@@ -457,6 +460,7 @@ extension Relay {
     }
 
     fileprivate func pinged() {
+        pingedAt = Date()
         if link == .connected {   // the first PING: the link is encrypted and the watch accepted
             link = .paired
             gate.reset()
@@ -586,7 +590,8 @@ extension Relay {
             }
             self.perform(actions)
             let what = [1: "Card answer", 2: "Open on phone", 3: "Prompt", 7: "Words"][Int(a.kind)] ?? "Action"
-            self.lastAction = "\(what): " + (code == 0 ? "sent" : code == 1 ? "refused" + (line.map { " (\($0))" } ?? "") : "Web4 not reached")
+            let unreached = outcome == .broken ? DoorOutcome.brokenLine : "Web4 not reached"   // the watch gets ACK 2 either way (FIX2 S-c)
+            self.lastAction = "\(what): " + (code == 0 ? "sent" : code == 1 ? "refused" + (line.map { " (\($0))" } ?? "") : unreached)
             if let outcome { self.settle(outcome) }
             if code == 0, outcome != nil { self.sync() }   // after each delivered action
         }
@@ -597,7 +602,7 @@ extension Relay {
             self?.sync()
         }
         if looked, lastSync == nil { return finish(nil, 2, nil) }   // that sync did not answer: Web4 not reached, not "gone"
-        switch DoorStep.step(for: a, cards: cards, menu: menu, nonces: &nonces) {
+        switch DoorStep.step(for: a, cards: cards, menu: menu, nonces: &nonces, paired: credential != nil) {
         case .refuse(let m) where m == DoorStep.menuChanged:
             menuChanged()
         case .refuse(let m):
@@ -886,10 +891,11 @@ extension Relay {
         let sender = senders.last
         var st = TalkStatus(state: 1, why: 0, heard: sender?.heardForWatch ?? 0, sent: sender?.sent ?? 0, taken: sender?.taken ?? 0,
                             text: String((talk.words.isEmpty ? lastPhrase : talk.words).suffix(24)))
-        // held by a 429, the door's rate limit or the 60 a minute, or the door not reached for 20 s: say the words wait
+        // held by a 429, the door's rate limit or the 60 a minute, the door not reached for 20 s, or words owed 20 s on the
+        // watch's own clock (a slow door: FIX2 M1; held until all are sent, so it cannot flap): say the words wait
         // (a 501 stops the talk: why 12)
         let held = !pause.open(at: Date()) || Date() < budgetUntil || sender?.held == true
-            || sender?.unreached(for: TalkSender.unreachedHold) == true
+            || sender?.unreached(for: TalkSender.unreachedHold) == true || sender?.owed(for: TalkSender.unreachedHold) == true
         if credential == nil { st.state = 3; st.why = 5 }
         else if held { st.state = 3; st.why = 11 }   // text stays his words (PIPE.md); the line is the why's
         return st

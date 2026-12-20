@@ -31,11 +31,12 @@ enum DoorOutcome: Equatable {
         case 300..<400: return .unreached   // redirects are never followed
         default: break
         }
-        guard let ok = json?["ok"] as? Bool else { return .unreached }
-        if !ok { return message.map { .refused($0) } ?? .unreached }
+        // a server's 5xx is Web4 answering badly; a 200 page that is not JSON may be a hotel's Wi-Fi: not reached (FIX2 S-c)
+        guard let ok = json?["ok"] as? Bool else { return (500..<600).contains(status) ? .broken : .unreached }
+        if !ok { return message.map { .refused($0) } ?? .broken }
         guard status == 200, let result = json?["result"] as? [String: Any], result["ok"] as? Bool != false,
               let bytes = try? JSONSerialization.data(withJSONObject: result, options: [.sortedKeys, .withoutEscapingSlashes])
-        else { return .unreached }
+        else { return .broken }
         return .ok(bytes)
     }
 
@@ -109,7 +110,7 @@ enum DoorStep: Equatable {
                      nonces: inout NonceBook, paired: Bool = true) -> DoorStep {
         switch a.kind {
         case 1:
-            guard let card = cards[a.id] else { return .refuse(gone) }   // answered or cleared since (synced first: Relay)
+            guard let card = cards[a.id] else { return .refuse(paired ? gone : pairFirst) }   // answered or cleared since (synced first: Relay)
             guard !card.phone else { return .refuse(onPhone) }
             // the watch sends the CHOICE (PIPE.md v1d): "yes", "no", or the option's number "1" to "3", never the words
             let choice: AnyHashable

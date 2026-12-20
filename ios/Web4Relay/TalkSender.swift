@@ -56,7 +56,8 @@ final class TalkSender {
     /// Since when the watch has counted words not yet sent, unbroken (its own 30 s "Web4 not reached" clock runs on this in
     /// state 1); nil once all are sent. A slow door is a gap too (ruling 312, RULINGS 307).
     private(set) var owedSince: Date?
-    func owed(for seconds: TimeInterval) -> Bool { false }   // red stub
+    func owed(for seconds: TimeInterval) -> Bool { owedSince.map { now().timeIntervalSince($0) >= seconds } ?? false }
+    private func noteOwed() { owedSince = heardForWatch > sent ? (owedSince ?? now()) : nil }
     private var callAt = Date.distantPast
     var idle: Bool { ended && queue.isEmpty && thought == nil && !busy }
     /// Words wait because the door asked the phone to (a 429, its rate limit, the 60 an hour), not because it is unreached.
@@ -116,6 +117,7 @@ final class TalkSender {
         queue = []
         thought = nil
         ended = true
+        noteOwed()
         onChange?()
     }
 
@@ -142,7 +144,7 @@ final class TalkSender {
     // MARK: the live road
 
     private func pump() {
-        defer { onChange?() }
+        defer { noteOwed(); onChange?() }
         guard !busy, now() >= retryAt, canSend(), !queue.isEmpty else { return }
         if road == .talk, superseded, queue[0].op == "start" {   // not landed yet: going now would close the newer talk
             fallBack()
@@ -204,7 +206,7 @@ final class TalkSender {
         case .busy(let wait, let m):
             hold(wait, m)
         case .unreached, .late, .broken:
-            retry()
+            retry(outcome)
         case .held:
             break   // never made: it goes when the pause ends (canSend)
         case .unpaired:
@@ -252,11 +254,11 @@ final class TalkSender {
         queue.insert(Item(op: "start", view: firstView, made: now(), last: now()), at: 0)
     }
 
-    private func retry() {
+    private func retry(_ outcome: DoorOutcome) {
         if unreachedSince == nil { unreachedSince = callAt }
         retryAt = now().addingTimeInterval(backoff)
         backoff = min(backoff * 2, 30)
-        note = "Web4 not reached. Trying again."
+        note = (outcome == .broken ? DoorOutcome.brokenLine : "Web4 not reached") + ". Trying again."
     }
 
     // MARK: the fallback road
@@ -330,7 +332,7 @@ final class TalkSender {
             retryAt = now().addingTimeInterval(60)
             note = DoorOutcome.offLine
         case .unreached, .late, .broken:
-            retry()
+            retry(outcome)
         case .held:
             break
         case .unpaired:

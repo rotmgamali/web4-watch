@@ -159,7 +159,7 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 | 8 | 2 | "Stopped: speech failed on your phone" |
 | 9 | 2 | "Stopped: live talk is off in Web4 Relay" |
 | 10 | 2 | "Stopped: an hour is the most for one talk" (the phone's own backstop at 62 minutes, for a watch that missed its 60) |
-| 11 | 3 | "Words wait on your phone until Web4 is ready" (FIX1: held by a 429, the door's rate limit, the 60 messages an hour or the phone's 60 calls a minute; piece 7 FIX1: or the door not reached for 20 s, counted from the first try that failed; they go when it ends, 10 minutes at most) |
+| 11 | 3 | "Words wait on your phone until Web4 is ready" (FIX1: held by a 429, the door's rate limit, the 60 messages an hour or the phone's 60 calls a minute; piece 7 FIX1: or the door not reached for 20 s, counted from the first try that failed; they go when it ends, 10 minutes at most; piece 7 FIX2: or words owed 20 s on the watch's own clock, heard above sent unbroken, so a door that is only slow holds too, and that hold lasts until every word is sent, so it cannot flap; only the 10 minutes not reached ends a talk) |
 | 12 | 2 | "Stopped: Web4 has not turned the watch on for this account. Unsent words are dropped." (FIX1: a 501; true, the phone keeps none) |
 | 13 | 2 | "Stopped: a newer talk took over. Its words went as messages." (FIX1: `closed: "lost"`, sent before the `CLOSE`) |
 | 15 | 2 | "Stopped: Web4 was not reached for 10 minutes" (piece 7 FIX1: the end of why 11's hold; 14 is the watch's own) |
