@@ -122,8 +122,10 @@ final class TalkFrameTests: XCTestCase {
     func testDataBeyondCreditCloses() {
         let r = PipeRouter()
         _ = r.receive(frame(1, .open, 0, [4, 1]))   // no talkReady: no credit yet
+        // FIX1 S3: a reason of its own, so a numbered talk is held (update 20 opens it again after the CLOSE 3)
         XCTAssertEqual(r.receive(frame(1, .data, 1, [0])),
-                       [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([3]))), .closeTalk(1, 6)])
+                       [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([3]))), .closeTalk(1, PipeRouter.talkBroken)])
+        XCTAssertFalse([0, 4, 5, 6, 7, 8].contains(PipeRouter.talkBroken), "never one of the watch's reasons")
     }
 }
 
@@ -783,6 +785,91 @@ final class TalkSenderTests: XCTestCase {
         XCTAssertEqual(s.taken, 0, "nobody confirms reading watch_say words")
         XCTAssertFalse(s.behind)
     }
+
+    /// FIX1 S1: the watch's `heard` is what is sent or on its way, so a phrase the door refused, or a thought still
+    /// gathering on the message road, never runs its 30 s "Web4 not reached" clock. The phone's screen keeps every phrase.
+    func testTheWatchHearsOnlyWhatIsSentOrOnItsWay() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        s.phrase("zzzzzzzzzz", view: [:])
+        door.answer(.refused("That does not read as words."),
+                    #"{"ok":false,"error":{"code":"invalid_input","message":"That does not read as words."}}"#)
+        XCTAssertTrue((s.heard, s.sent, s.dropped) == (1, 0, 1))
+        XCTAssertEqual(s.heardForWatch, s.sent, "a refused phrase leaves the watch's heard equal to sent")
+        s.phrase("next", view: [:])
+        XCTAssertEqual(s.heardForWatch, 1, "a phrase on its way counts")
+        door.ok(taken: 1)
+        XCTAssertEqual(s.heardForWatch, s.sent)
+        XCTAssertEqual(s.heard, 2, "the phone's own count keeps every phrase")
+
+        let m = sender()
+        m.start(view: [:])
+        door.answer(.switchedOff)
+        m.phrase("a thought still gathering", view: [:])
+        XCTAssertTrue((m.heard, m.heardForWatch, m.sent) == (1, 0, 0), "a thought still gathering does not count")
+        clock += 4
+        m.tick()
+        XCTAssertEqual(door.calls.last?.command, "watch_say")
+        XCTAssertEqual(m.heardForWatch, 1, "closed and on its way, it counts")
+    }
+
+    /// Each second up to `until`, the door not reached: every try that goes out fails at once.
+    private func unreachedUntil(_ s: TalkSender, _ until: Date) {
+        while clock < until {
+            clock += 1
+            let n = door.calls.count
+            s.tick()
+            if door.calls.count > n { door.answer(.unreached) }
+        }
+    }
+
+    /// FIX1 R1 (the pen's ruling 312; RULINGS 307: a gap never ends a talk): after 20 s of tries that did not reach the
+    /// door, the phone holds the watch's "not reached" clock (Relay: TALK state 3, why 11). The words wait in memory and go
+    /// when the door answers; the first answer makes it live again.
+    func testUnreachedTwentySecondsHoldsAndTheWordsWait() {
+        let s = sender()
+        s.start(view: [:])
+        door.ok(taken: 0)
+        let t0 = clock
+        s.phrase("still here", view: [:])
+        door.answer(.unreached)
+        unreachedUntil(s, t0 + 19)
+        XCTAssertFalse(s.unreached(for: TalkSender.unreachedHold), "19 s: live")
+        unreachedUntil(s, t0 + 20)
+        XCTAssertTrue(s.unreached(for: TalkSender.unreachedHold), "20 s: held")
+        XCTAssertTrue((s.waiting, s.dropped, s.sent) == (1, 0, 0), "the words wait")
+        clock += 30
+        s.tick()
+        XCTAssertEqual(str(door.last, "text"), "still here")
+        door.ok(taken: 1)
+        XCTAssertFalse(s.unreached(for: TalkSender.unreachedHold), "the first delivery: live again")
+        XCTAssertTrue((s.waiting, s.dropped, s.sent) == (0, 0, 1), "not lost")
+
+        s.phrase("again", view: [:])
+        let t1 = clock
+        clock = t1 + 20   // the call hangs to its 20 s timeout
+        door.answer(.unreached)
+        XCTAssertTrue(s.unreached(for: TalkSender.unreachedHold), "counted from the try, not from its answer")
+        clock += 25
+        s.tick()
+        door.answer(.refused("That does not read as words."),
+                    #"{"ok":false,"error":{"code":"invalid_input","message":"That does not read as words."}}"#)
+        XCTAssertFalse(s.unreached(for: TalkSender.unreachedHold), "the door answered: reached, even by a refusal")
+    }
+
+    /// FIX1 R1: the hold cannot last for ever. Ten minutes unreached (the phone's own 10 minute rule) ends the talk, named.
+    func testTenMinutesUnreachedEndsTheTalkNamed() {
+        let s = sender()
+        s.start(view: [:])
+        let t0 = clock
+        door.answer(.unreached)
+        unreachedUntil(s, t0 + 599)
+        XCTAssertFalse(s.unreached(for: TalkSender.keep))
+        unreachedUntil(s, t0 + 600)
+        XCTAssertTrue(s.unreached(for: TalkSender.keep), "Relay.talkTick stops the talk: why 15")
+        XCTAssertEqual(Relay.talkWords[15], "Stopped: Web4 was not reached for 10 minutes")
+    }
 }
 
 /// Piece 7 item 3 (FAULTS 453): why each talk ended, kept on the phone, newest first.
@@ -828,10 +915,13 @@ final class TalkEndTests: XCTestCase {
         XCTAssertEqual(cause(6, link: true), Relay.EndCause.linkDropped)
         XCTAssertEqual(cause(6, link: true, behind: true), Relay.EndCause.linkDropped)
         XCTAssertEqual(cause(6, asleep: true), Relay.EndCause.suspended)
-        XCTAssertEqual(cause(6, link: true, asleep: true), Relay.EndCause.suspended)
+        XCTAssertEqual(cause(6, link: true, asleep: true), Relay.EndCause.linkDropped, "FIX1 S3: the drop is what ended it")
+        XCTAssertEqual(cause(PipeRouter.talkBroken), Relay.EndCause.lostOrder, "FIX1 S3: a talk with no number")
+        XCTAssertEqual(cause(PipeRouter.talkBroken, asleep: true), Relay.EndCause.lostOrder)
         XCTAssertEqual(cause(2), "The watch ended the talk (reason 2)")
         XCTAssertEqual(Set([Relay.EndCause.watchStopped, Relay.EndCause.notReached, Relay.EndCause.linkDropped,
-                            Relay.EndCause.suspended, TalkEnds.suspended]).count, 5, "each told apart")
+                            Relay.EndCause.suspended, TalkEnds.suspended, Relay.EndCause.lostOrder]).count, 6, "each told apart")
+        XCTAssertEqual(TalkEnds.suspended, "The app was closed during the talk (seen when it next ran)", "FIX1 S7: maybe his swipe")
         XCTAssertEqual(TalkSender.whyFor[6], "lost", "the door takes only its five whys: every other cause stays on the phone")
     }
 }
@@ -894,5 +984,30 @@ final class Update20Tests: XCTestCase {
                        "update 19's 6 is still read as before")
         XCTAssertEqual(TalkSender.whyFor[8] ?? "lost", "lost", "the door has no why for 8")
         XCTAssertEqual(Relay.pageNames[7], "Conversation")
+    }
+
+    /// FIX1 S2 (READ-WATCH-UPDATE-20 should 4): the first PING after a launch, before its PONG, a watch still holding a
+    /// talk this app never saw gets CLOSE 3 on the talk stream once, and opens it again.
+    func testTheFirstPingAfterALaunchClosesAnOrphanTalkOnce() {
+        let r = PipeRouter()
+        XCTAssertEqual(r.closeOrphanTalkOnce(), [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([3])))])
+        XCTAssertEqual(r.closeOrphanTalkOnce(), [], "once")
+        XCTAssertEqual(r.receive(frame(1, .data, 7, [0])), [], "and the DATA rule does not say it again")
+        _ = r.linkDropped()
+        XCTAssertEqual(r.closeOrphanTalkOnce(), [], "once a launch: a talk held through a drop is never closed")
+
+        let held = PipeRouter()
+        _ = held.receive(frame(1, .open, 0, [4, 1]))
+        XCTAssertEqual(held.closeOrphanTalkOnce(), [], "a talk this app holds is never closed")
+    }
+
+    /// FIX1 S5 (READ-WATCH-UPDATE-20 should 5): page 7 is the conversation only on a numbered talk; on update 19 it is
+    /// the notice overlay.
+    func testPageSevenIsAConversationOnlyOnANumberedTalk() {
+        XCTAssertEqual(Relay.pageName(7, numbered: true), "Conversation")
+        XCTAssertEqual(Relay.pageName(7, numbered: false), "A notice")
+        XCTAssertEqual(Relay.pageName(2, numbered: false), "Now")
+        XCTAssertEqual(Relay.pageName(2, numbered: true), "Now")
+        XCTAssertEqual(Relay.pageName(99, numbered: true), "Other")
     }
 }

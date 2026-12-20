@@ -44,6 +44,11 @@ final class TalkSender {
     private(set) var note: String?          // the door's last plain sentence, or why words wait
     private(set) var talk = TalkSender.newTalk()
     var waiting: Int { queue.reduce(0) { $0 + $1.phrases } + (thought?.phrases ?? 0) }
+    /// FIX1 red stub: the watch's TALK `heard`, as before.
+    var heardForWatch: Int { heard }
+    static let unreachedHold: TimeInterval = 20
+    /// FIX1 red stub: never unreached.
+    func unreached(for seconds: TimeInterval) -> Bool { false }
     var idle: Bool { ended && queue.isEmpty && thought == nil && !busy }
     /// Words wait because the door asked the phone to (a 429, its rate limit, the 60 an hour), not because it is unreached.
     var held: Bool { now() < heldUntil }

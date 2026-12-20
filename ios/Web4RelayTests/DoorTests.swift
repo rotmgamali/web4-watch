@@ -67,7 +67,18 @@ final class MappingTests: XCTestCase {
             XCTAssertEqual(step("evt_c", refused), .refuse(DoorStep.notOnCard), refused)
         }
         XCTAssertEqual(step("evt_d", "no"), sent("evt_d", "no"), "two buttons with the same words are told apart by the choice")
-        XCTAssertEqual(step("evt_zz", "yes"), .refuse("That card is not on your account."))
+        XCTAssertEqual(step("evt_zz", "yes"), .refuse(DoorStep.gone), "FIX1 S6: answered or cleared elsewhere")
+        XCTAssertEqual(DoorStep.gone, "That card is no longer waiting.")
+    }
+
+    /// FIX1 S6: a card the phone has not seen, before its first sync since launch (iOS may have woken the app for this
+    /// very press), is looked for after a sync, never refused at once.
+    func testAMissingCardSyncsFirstOnceAfterALaunch() {
+        func press(_ id: String, kind: UInt8 = 1) -> WatchAction { WatchAction(seq: 1, kind: kind, id: id, text: "yes") }
+        XCTAssertTrue(DoorStep.syncFirst(press("evt_zz"), cards: cards, synced: false))
+        XCTAssertFalse(DoorStep.syncFirst(press("evt_zz"), cards: cards, synced: true), "synced: no longer waiting")
+        XCTAssertFalse(DoorStep.syncFirst(press("evt_a"), cards: cards, synced: false), "a card it has goes at once")
+        XCTAssertFalse(DoorStep.syncFirst(press("", kind: 3), cards: cards, synced: false))
     }
 
     func testWordsKeepTheirNonceUntilTheDoorAnswers() {
@@ -406,6 +417,16 @@ final class Piece7RelayTests: XCTestCase {
         XCTAssertEqual(Relay.Link.connected.pairButton, "Pair again")
         for l in [Relay.Link.unpaired, .searching, .connecting, .off, .unauthorized] {
             XCTAssertEqual(l.pairButton, "Pair with the watch", l.rawValue)
+        }
+    }
+
+    /// FIX1 S4: Pair again never drops a link that works, and never a talk (live, or held through a drop).
+    func testPairAgainNeverDropsAWorkingLinkOrATalk() {
+        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: false), "Connected")
+        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: true), "Connected")
+        XCTAssertEqual(Relay.pairRefusal(link: .connecting, talking: true), "A talk is on. End it on the watch first.")
+        for l in [Relay.Link.unpaired, .searching, .connecting, .connected, .off] {
+            XCTAssertNil(Relay.pairRefusal(link: l, talking: false), l.rawValue)
         }
     }
 

@@ -61,6 +61,7 @@ final class Relay: NSObject, ObservableObject {
         static let suspended = "The app was suspended by iOS"
         static let noSound = "The watch held the sound 2 minutes: the phone took none"   // update 20's CLOSE 6
         static let heldTooLong = "The watch did not come back within 150 seconds"        // update 20: link gone, no re-OPEN
+        static let lostOrder = "The phone lost the sound's order"
     }
 
     /// The cause as exactly as the phone knows it: the watch's CLOSE reason (6 also for a link drop), whether the link
@@ -77,6 +78,10 @@ final class Relay: NSObject, ObservableObject {
         if linkDropped { return EndCause.linkDropped }
         return doorBehind ? EndCause.notReached : EndCause.watchStopped
     }
+
+    /// FIX1 red stubs: the page's name as before; Pair again never refused.
+    static func pageName(_ page: UInt8, numbered: Bool) -> String { pageNames[page] ?? "Other" }
+    static func pairRefusal(link: Link, talking: Bool) -> String? { nil }
 
     enum Account: Equatable {
         case none, paired(String), unpaired, switchedOff

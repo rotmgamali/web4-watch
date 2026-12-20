@@ -237,6 +237,7 @@ final class PipeRouter {
     var speechAllowed: () -> Bool = { false }
     static let talkFormats: Set<UInt8> = [1, 2]   // 1 Opus, 2 IMA-ADPCM
     static let talkLost: UInt8 = 6                // a talk ended by a link drop: the watch's "lost"
+    static let talkBroken: UInt8 = 0xFE           // FIX1 red stub: not yet used
 
     private struct Stream {
         var target: Target
@@ -249,6 +250,9 @@ final class PipeRouter {
     private var acts = ActAssembler()
 
     func isOpen(_ s: UInt8) -> Bool { open[s] != nil }
+
+    /// FIX1 red stub: nothing.
+    func closeOrphanTalkOnce() -> [PipeAction] { [] }
 
     /// Bytes from the watch's UP characteristic.
     func receive(_ bytes: Data) -> [PipeAction] {

@@ -88,6 +88,9 @@ enum DoorStep: Equatable {
     case refuse(String)           // the phone cannot carry it; the line says why
 
     static let notOnCard = "That choice is not on this card."
+    static let gone = "That card is no longer waiting."
+    /// FIX1 red stub: never syncs first.
+    static func syncFirst(_ a: WatchAction, cards: [String: CardButtons], synced: Bool) -> Bool { false }
     static let onPhone = "Answer this on your phone."
     /// A tap on a menu the door no longer has: the phone syncs again, so the watch draws the new menu.
     static let menuChanged = "That prompt is no longer on the menu. Your watch has the new menu now."
