@@ -88,7 +88,7 @@ final class Relay: NSObject, ObservableObject {
     }
 
     /// Pair again never drops a link that works, nor a talk (live, or held through a drop): FIX1 S4.
-    static func pairRefusal(link: Link, talking: Bool) -> String? {
+    static func pairRefusal(link: Link, talking: Bool, pingAge: TimeInterval) -> String? {
         if link == .paired { return "Connected" }
         return talking ? "A talk is on. End it on the watch first." : nil
     }
@@ -204,7 +204,7 @@ final class Relay: NSObject, ObservableObject {
     /// still holds connected under its bond does not advertise, so take it first; a search that finds nothing stops in 15 s.
     func pair() {
         guard central.state == .poweredOn else { return }
-        if let refusal = Relay.pairRefusal(link: link, talking: live != nil) { linkNote = refusal; return }
+        if let refusal = Relay.pairRefusal(link: link, talking: live != nil, pingAge: 0) { linkNote = refusal; return }
         if let watch { central.cancelPeripheralConnection(watch) }
         watch = nil
         linkNote = nil
@@ -441,7 +441,7 @@ extension Relay {
                 if self.link == .paired { self.gate.reset(); self.sync() }
             case .refused(let m), .busy(_, let m): self.pairingNote = m
             case .switchedOff: self.pairingNote = DoorOutcome.offLine
-            case .unpaired, .unreached, .late, .held: self.pairingNote = "Web4 could not be reached. Try again."
+            case .unpaired, .unreached, .late, .held, .broken: self.pairingNote = "Web4 could not be reached. Try again."
             }
         }
     }

@@ -81,6 +81,15 @@ final class MappingTests: XCTestCase {
         XCTAssertFalse(DoorStep.syncFirst(press("", kind: 3), cards: cards, synced: false))
     }
 
+    /// FIX2 S-b: a press while the phone holds no credential (it has no cards and cannot sync) says to pair.
+    func testAPressWithNoPairingSaysToPair() {
+        var n = NonceBook()
+        let press = WatchAction(seq: 1, kind: 1, id: "evt_zz", text: "yes")
+        XCTAssertEqual(DoorStep.step(for: press, cards: [:], nonces: &n, paired: false), .refuse(DoorStep.pairFirst))
+        XCTAssertEqual(DoorStep.pairFirst, "Pair your account in the app first.")
+        XCTAssertEqual(DoorStep.step(for: press, cards: [:], nonces: &n, paired: true), .refuse(DoorStep.gone), "paired: gone")
+    }
+
     func testWordsKeepTheirNonceUntilTheDoorAnswers() {
         var n = NonceBook()
         let say = WatchAction(seq: 1, kind: 7, id: "evt_a", text: "Wait until morning.")
@@ -231,6 +240,7 @@ final class PaceTests: XCTestCase {
         XCTAssertEqual(Relay.heldSyncGap(ok, waited: 0.2, newLine: true), 2)
         XCTAssertEqual(Relay.heldSyncGap(ok, waited: 0.2, newLine: false), 15, "another call holds the one wait: back off")
         XCTAssertEqual(Relay.heldSyncGap(.unreached, waited: 0, newLine: false), 5)
+        XCTAssertEqual(Relay.heldSyncGap(.broken, waited: 0, newLine: false), 5)
     }
 
     func testA429WaitsTheTimeItNames() {
@@ -342,6 +352,25 @@ final class AckTests: XCTestCase {
         XCTAssertNil(parse(502, "<html>").ack.line)
     }
 
+    /// FIX2 S-c: Web4 answered but not readably (a 5xx that is not JSON; the door's JSON with no readable result): named
+    /// "Web4 answered with an error" on the phone; the watch still gets ACK 2, no line. No answer, a redirect, or a 200 page
+    /// that is not JSON (a hotel's Wi-Fi) stays "not reached".
+    func testAnAnswerThePhoneCannotReadIsNamedButAckedAsNotReached() {
+        for o in [parse(502, "<html>bad gateway</html>"), parse(503, nil), parse(500, #"{"error":"x"}"#),
+                  parse(200, #"{"ok":true,"result":{"ok":false}}"#), parse(200, #"{"ok":true}"#), parse(500, #"{"ok":false}"#)] {
+            XCTAssertEqual(o, .broken)
+            XCTAssertTrue(o.ack.code == 2 && o.ack.line == nil)
+        }
+        for o in [parse(nil, nil), parse(302, #"{"ok":true,"result":{}}"#), parse(200, "<html>sign in to the Wi-Fi</html>"),
+                  parse(404, "<html>")] {
+            XCTAssertEqual(o, .unreached)
+        }
+        var p = DoorPause()
+        XCTAssertFalse(p.note(.broken, at: Date()))
+        XCTAssertTrue(p.open(at: Date()), "pauses nothing")
+        XCTAssertEqual(DoorOutcome.brokenLine, "Web4 answered with an error")
+    }
+
     func testAckAndLineFrames() {
         XCTAssertEqual([UInt8](Frame.ack(0x0102, 1).bytes), [0xFF, 8, 1, 2, 1])
         let line = Frame.line(seq: 3, buzz: 1, from: "Web4", text: String(repeating: "\u{2014}", count: 100), maxPayload: 50)
@@ -422,12 +451,23 @@ final class Piece7RelayTests: XCTestCase {
 
     /// FIX1 S4: Pair again never drops a link that works, and never a talk (live, or held through a drop).
     func testPairAgainNeverDropsAWorkingLinkOrATalk() {
-        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: false), "Connected")
-        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: true), "Connected")
-        XCTAssertEqual(Relay.pairRefusal(link: .connecting, talking: true), "A talk is on. End it on the watch first.")
+        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: false, pingAge: 0), "Connected")
+        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: true, pingAge: 0), "Connected")
+        XCTAssertEqual(Relay.pairRefusal(link: .connecting, talking: true, pingAge: 0), "A talk is on. End it on the watch first.")
         for l in [Relay.Link.unpaired, .searching, .connecting, .connected, .off] {
-            XCTAssertNil(Relay.pairRefusal(link: l, talking: false), l.rawValue)
+            XCTAssertNil(Relay.pairRefusal(link: l, talking: false, pingAge: 0), l.rawValue)
         }
+    }
+
+    /// FIX2 S-a: a link iOS shows connected whose watch has not PINGed for 45 s (three PINGs missed) is dead: Pair again
+    /// runs, a talk on it too (no sound can come over it), so he is never stranded.
+    func testPairAgainRunsOnALinkWhosePingsStopped() {
+        XCTAssertEqual(Relay.pairRefusal(link: .paired, talking: false, pingAge: 44.9), "Connected")
+        XCTAssertNil(Relay.pairRefusal(link: .paired, talking: false, pingAge: 45))
+        XCTAssertNil(Relay.pairRefusal(link: .paired, talking: true, pingAge: 60))
+        XCTAssertNil(Relay.pairRefusal(link: .paired, talking: false, pingAge: .infinity), "never PINGed")
+        XCTAssertEqual(Relay.pairRefusal(link: .unpaired, talking: true, pingAge: 60), "A talk is on. End it on the watch first.",
+                       "a talk held through a drop still waits for the watch")
     }
 
     /// `after` on every sync; the 8 s wait only in a talk; the phone's zone only once the door said `takesZone: true`

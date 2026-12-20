@@ -53,6 +53,10 @@ final class TalkSender {
     func unreached(for seconds: TimeInterval) -> Bool { unreachedSince.map { now().timeIntervalSince($0) >= seconds } ?? false }
     /// When the first try that did not reach the door was made (a call can hang to its 20 s timeout); nil once it answers.
     private(set) var unreachedSince: Date?
+    /// Since when the watch has counted words not yet sent, unbroken (its own 30 s "Web4 not reached" clock runs on this in
+    /// state 1); nil once all are sent. A slow door is a gap too (ruling 312, RULINGS 307).
+    private(set) var owedSince: Date?
+    func owed(for seconds: TimeInterval) -> Bool { false }   // red stub
     private var callAt = Date.distantPast
     var idle: Bool { ended && queue.isEmpty && thought == nil && !busy }
     /// Words wait because the door asked the phone to (a 429, its rate limit, the 60 an hour), not because it is unreached.
@@ -159,7 +163,7 @@ final class TalkSender {
     /// Any answer means the door was reached (a refusal too: else a refused last phrase would hold the watch for nothing).
     private func answered(_ outcome: DoorOutcome) {
         switch outcome {
-        case .unreached, .late, .held: break
+        case .unreached, .late, .held, .broken: break
         default: unreachedSince = nil
         }
     }
@@ -199,7 +203,7 @@ final class TalkSender {
             if item.op == "start" { fallBack() } else { dropped += queue.removeFirst().phrases }
         case .busy(let wait, let m):
             hold(wait, m)
-        case .unreached, .late:
+        case .unreached, .late, .broken:
             retry()
         case .held:
             break   // never made: it goes when the pause ends (canSend)
@@ -325,7 +329,7 @@ final class TalkSender {
         case .switchedOff:   // the phone drops what waits and stops the talk (Relay.settle): nothing more is sent
             retryAt = now().addingTimeInterval(60)
             note = DoorOutcome.offLine
-        case .unreached, .late:
+        case .unreached, .late, .broken:
             retry()
         case .held:
             break

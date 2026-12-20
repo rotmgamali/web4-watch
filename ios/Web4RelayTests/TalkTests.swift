@@ -870,6 +870,65 @@ final class TalkSenderTests: XCTestCase {
         XCTAssertTrue(s.unreached(for: TalkSender.keep), "Relay.talkTick stops the talk: why 15")
         XCTAssertEqual(Relay.talkWords[15], "Stopped: Web4 was not reached for 10 minutes")
     }
+
+    /// M1: a slow door, never a failed try, holds the watch's clock too (ruling 312): 20 s of words owed, unbroken.
+    func testASlowDoorHoldsTheWatchsClockToo() {
+        let s = sender()
+        s.start(view: [:]); door.ok(taken: 0)
+        let t0 = clock
+        s.phrase("one", view: [:])                       // its call goes at t0
+        clock = t0 + 9; s.phrase("two", view: [:])
+        clock = t0 + 19; door.ok(taken: 1)              // "one" answered after 19 s; "two" goes now
+        XCTAssertFalse(s.unreached(for: TalkSender.unreachedHold), "no try failed")
+        XCTAssertFalse(s.owed(for: TalkSender.unreachedHold), "19 s owed: live")
+        clock = t0 + 20; s.tick()
+        XCTAssertTrue(s.owed(for: TalkSender.unreachedHold), "20 s owed, unbroken: held, though sent went up")
+        clock = t0 + 34; door.ok(taken: 2)
+        XCTAssertFalse(s.owed(for: TalkSender.unreachedHold), "all sent: live again")
+        XCTAssertTrue((s.sent, s.dropped) == (2, 0), "nothing lost")
+    }
+
+    /// FIX2: held for owed words cannot flap. Once held it stays held while sent climbs, until heard (as told to the watch)
+    /// equals sent; then the next phrase starts a fresh clock, as the watch's does.
+    func testHeldForOwedWordsStaysHeldUntilAllAreSent() {
+        let s = sender()
+        s.start(view: [:]); door.ok(taken: 0)
+        let t0 = clock
+        s.phrase("one", view: [:])
+        clock = t0 + 5; s.phrase("two", view: [:])
+        clock = t0 + 10; s.phrase("three", view: [:])
+        clock = t0 + 20; s.tick()
+        XCTAssertTrue(s.owed(for: TalkSender.unreachedHold), "20 s owed")
+        for (n, at) in [(1, 22.0), (2, 26.0)] {
+            clock = t0 + at; door.ok(taken: n); s.tick()
+            XCTAssertTrue(s.sent < s.heardForWatch && s.owed(for: TalkSender.unreachedHold), "sent \(n) of 3: still held")
+        }
+        clock = t0 + 30; door.ok(taken: 3)
+        XCTAssertEqual(s.sent, s.heardForWatch)
+        XCTAssertNil(s.owedSince, "all sent: live")
+        clock = t0 + 31; s.phrase("four", view: [:])
+        XCTAssertEqual(s.owedSince, t0 + 31, "a fresh clock")
+        clock = t0 + 50; s.tick()
+        XCTAssertFalse(s.owed(for: TalkSender.unreachedHold), "19 s owed: live")
+        s.drop()
+        XCTAssertNil(s.owedSince, "dropped: nothing owed to the watch")
+    }
+
+    /// FIX2 S-c: an answer the phone cannot read is counted as not reached (the watch's state as before), and the phone's
+    /// own screen names it.
+    func testAnAnswerThePhoneCannotReadIsNamedOnThePhoneOnly() {
+        let s = sender()
+        s.start(view: [:]); door.ok(taken: 0)
+        s.phrase("one", view: [:])
+        door.answer(.broken)
+        XCTAssertEqual(s.note, "Web4 answered with an error. Trying again.")
+        XCTAssertTrue(s.unreached(for: 0), "counted as not reached: the 20 s hold and the 10 minutes run on it")
+        XCTAssertTrue((s.waiting, s.sent, s.dropped) == (1, 0, 0), "the words wait")
+        clock += 3; s.tick()
+        door.answer(.unreached)
+        XCTAssertEqual(s.note, "Web4 not reached. Trying again.")
+        XCTAssertTrue(DoorOutcome.broken.ack.code == 2 && DoorOutcome.broken.ack.line == nil, "the watch is told not reached, as before")
+    }
 }
 
 /// Piece 7 item 3 (FAULTS 453): why each talk ended, kept on the phone, newest first.

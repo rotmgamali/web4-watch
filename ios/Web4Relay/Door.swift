@@ -10,11 +10,14 @@ enum DoorOutcome: Equatable {
     case unpaired                                   // 401: the credential is dead; stop calling
     case switchedOff                                // 501: the door is off for this account
     case unreached                                  // no answer, a redirect, a timeout, or not the contract's shape
+    case broken                                     // Web4 answered but not readably: counted as unreached (FIX2 S-c)
     case late                                       // no answer by the caller's deadline; the call may still land
     case held                                       // never made: a pause began while it waited for room in the 60
 
     /// A 501 on a watch door: the business is not on the watch's switch (or nobody is). The pairing is kept.
     static let offLine = "Web4 has not turned the watch on for this account yet"
+    /// `.broken` on the phone's screen only; the watch is told "not reached" as before.
+    static let brokenLine = "Web4 answered with an error"
 
     static func parse(status: Int?, retryAfter: String?, body: Data?) -> DoorOutcome {
         guard let status else { return .unreached }
@@ -43,7 +46,7 @@ enum DoorOutcome: Equatable {
         case .refused(let m), .busy(_, let m): return (1, m)
         case .unpaired: return (1, "Unpaired. Pair Web4 Relay with your account on your phone.")
         case .switchedOff: return (1, DoorOutcome.offLine)
-        case .unreached, .held: return (2, nil)
+        case .unreached, .held, .broken: return (2, nil)
         case .late: return (2, "Web4 did not answer in time. It may still have gone through.")
         }
     }
@@ -89,6 +92,8 @@ enum DoorStep: Equatable {
 
     static let notOnCard = "That choice is not on this card."
     static let gone = "That card is no longer waiting."
+    /// A press while the phone holds no credential: it has no cards and cannot sync (FIX2 S-b).
+    static let pairFirst = "Pair your account in the app first."
     /// A press on a card the phone has not seen, before its first sync since launch (iOS may have woken the app for this
     /// very press): sync first, then look again (FIX1 S6).
     static func syncFirst(_ a: WatchAction, cards: [String: CardButtons], synced: Bool) -> Bool {
@@ -101,7 +106,7 @@ enum DoorStep: Equatable {
     static let lookAlike = "Two prompts look the same on your watch. Say it instead."
 
     static func step(for a: WatchAction, cards: [String: CardButtons], menu: PromptMenu = PromptMenu(),
-                     nonces: inout NonceBook) -> DoorStep {
+                     nonces: inout NonceBook, paired: Bool = true) -> DoorStep {
         switch a.kind {
         case 1:
             guard let card = cards[a.id] else { return .refuse(gone) }   // answered or cleared since (synced first: Relay)
