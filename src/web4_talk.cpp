@@ -465,11 +465,11 @@ bool web4TalkLive() { return live; }
 
 void web4TalkBoot()
 {
-    Preferences p;
-    if (p.begin("web4talk", true)) {
-        if (p.getBytesLength("ends") != sizeof(talkLog) || p.getBytes("ends", &talkLog, sizeof(talkLog)) != sizeof(talkLog))
+    Preferences prefs;
+    if (prefs.begin("web4talk", true)) {
+        if (prefs.getBytesLength("ends") != sizeof(talkLog) || prefs.getBytes("ends", &talkLog, sizeof(talkLog)) != sizeof(talkLog))
             memset(&talkLog, 0, sizeof(talkLog));
-        p.end();
+        prefs.end();
     }
     if (talkLog.n > TALK_LOG_N) memset(&talkLog, 0, sizeof(talkLog));
     if (micMark != MIC_MARK) return;
