@@ -835,3 +835,64 @@ final class TalkEndTests: XCTestCase {
         XCTAssertEqual(TalkSender.whyFor[6], "lost", "the door takes only its five whys: every other cause stays on the phone")
     }
 }
+
+/// Piece 7 item 6: watch update 20's contract (`PIPE.md` "Update 20" on `watch/fw-update-20` 0a7f6cfde3de), rules 1, 5,
+/// 7, 9 and 10 as the router and the screen read them. The hold and resume itself (rule 4) is in `Relay`, read in code.
+final class Update20Tests: XCTestCase {
+    func testNineByteOpenCarriesTheTalkNumberAndResume() {
+        let r = PipeRouter()
+        XCTAssertEqual(r.receive(frame(1, .open, 0, [4, 1, 0, 0, 1, 2, 0, 0, 0])), [.openTalk(1, 1, number: 258, resume: false)])
+        _ = r.linkDropped()
+        XCTAssertEqual(r.receive(frame(1, .open, 0, [4, 1, 0, 0, 1, 2, 1, 0, 42])), [.openTalk(1, 1, number: 258, resume: true)])
+        _ = r.linkDropped()
+        XCTAssertEqual(r.receive(frame(0, .open, 0, [4, 1])), [.openTalk(0, 1)], "update 19: no number, as before")
+        _ = r.linkDropped()
+        XCTAssertEqual(r.receive(frame(0, .open, 0, [4, 1, 0, 0, 0, 0, 1, 0, 0])), [.openTalk(0, 1)], "number 0 is none")
+    }
+
+    func testDataOnAStreamThePhoneDoesNotHoldGetsCloseThreeOnce() {
+        let r = PipeRouter()
+        XCTAssertEqual(r.receive(frame(1, .data, 7, [0])), [.send(Frame(stream: 1, type: .close, seq: 0, payload: Data([3])))])
+        XCTAssertEqual(r.receive(frame(1, .data, 8, [0])), [], "once")
+        XCTAssertEqual(r.receive(frame(1, .open, 0, [4, 1, 0, 0, 0, 9, 1, 0, 3])), [.openTalk(1, 1, number: 9, resume: true)])
+        _ = r.talkReady(1)
+        XCTAssertEqual(r.receive(frame(1, .data, 1, [0])), [.talk(1, Data([0]))], "the reopened stream takes frames from seq 1")
+        _ = r.talkStopped(1)
+        XCTAssertEqual(r.receive(frame(1, .data, 2, [0])), [], "frames in flight after the phone's own CLOSE get nothing")
+        XCTAssertEqual(r.receive(frame(0xFF, .data, 1, [0])), [], "never on the link stream")
+    }
+
+    func testTalkLogIsReadAndWorded() {
+        let payload: [UInt8] = [1, 2,
+                                6, 0, 0, 125, 0, 120, 0, 5, 0x6B, 0x49, 0xD2, 0x00,
+                                8, 1, 0, 30, 0, 0, 0, 0, 0, 0, 0, 0]
+        let ends = [WatchTalkEnd(cause: 6, phoneWhy: 0, seconds: 125, held: 120, unsent: 5, at: Date(timeIntervalSince1970: 1_800_000_000)),
+                    WatchTalkEnd(cause: 8, phoneWhy: 1, seconds: 30, held: 0, unsent: 0, at: nil)]
+        XCTAssertEqual(PipeRouter().receive(frame(0xFF, .talklog, 3, payload)), [.talkLog(ends)])
+        XCTAssertEqual(PipeRouter().receive(frame(0xFF, .talklog, 3, Array(payload.dropLast()))), [], "short: dropped")
+        XCTAssertEqual(PipeRouter().receive(frame(0xFF, .talklog, 3, [2, 0])), [], "a version it does not know")
+        XCTAssertEqual(PipeRouter().receive(frame(1, .talklog, 3, payload)), [], "link stream only")
+        XCTAssertEqual(ends[0].words(phoneWords: Relay.talkWords), "The phone took no sound for 2 minutes. 125 s long, 120 s held, 5 s not sent")
+        XCTAssertEqual(ends[1].words(phoneWords: Relay.talkWords), "Stopped: unlock your phone. 30 s long")
+        XCTAssertEqual(WatchTalkEnd(cause: 99, phoneWhy: 0, seconds: 1, held: 0, unsent: 0).words(phoneWords: [:]), "Ended (cause 99). 1 s long")
+
+        let suite = "web4.relay.test-watch-ends"
+        let d = UserDefaults(suiteName: suite)!
+        d.removePersistentDomain(forName: suite)
+        var e = TalkEnds(defaults: d)
+        e.watch(ends)
+        XCTAssertEqual(TalkEnds(defaults: d).watchLog, ends, "kept on the phone")
+        d.removePersistentDomain(forName: suite)
+    }
+
+    func testUpdate20CausesAndTheConversationPage() {
+        XCTAssertEqual(Relay.endCause(reason: 8, linkDropped: false, appAsleep: false, doorBehind: false), Relay.EndCause.notReached)
+        XCTAssertEqual(Relay.endCause(reason: 6, linkDropped: false, appAsleep: false, doorBehind: true, holds: true), Relay.EndCause.noSound,
+                       "on update 20, 6 is two minutes with no sound taken; not reached is 8")
+        XCTAssertEqual(Relay.endCause(reason: 6, linkDropped: false, appAsleep: true, doorBehind: false, holds: true), Relay.EndCause.suspended)
+        XCTAssertEqual(Relay.endCause(reason: 6, linkDropped: false, appAsleep: false, doorBehind: true), Relay.EndCause.notReached,
+                       "update 19's 6 is still read as before")
+        XCTAssertEqual(TalkSender.whyFor[8] ?? "lost", "lost", "the door has no why for 8")
+        XCTAssertEqual(Relay.pageNames[7], "Conversation")
+    }
+}

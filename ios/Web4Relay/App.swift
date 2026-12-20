@@ -45,7 +45,8 @@ struct ContentView: View {
             List {
                 Section("Watch") {
                     LabeledContent("Link", value: relay.link.rawValue)
-                    Button("Pair with the watch") { relay.pair() }
+                    if let note = relay.linkNote { Text(note).font(.footnote) }
+                    Button(relay.link.pairButton) { relay.pair() }
                 }
                 Section("Account") {
                     LabeledContent("Account", value: relay.account.text)
@@ -60,6 +61,21 @@ struct ContentView: View {
                     if let note = relay.pairingNote { Text(note).font(.footnote) }
                 }
                 LiveTalkSection(relay: relay)
+                Section("Why talks ended") {
+                    if relay.talkEnds.list.isEmpty { Text("No talk has ended yet") }
+                    ForEach(Array(relay.talkEnds.list.enumerated()), id: \.offset) { _, end in
+                        LabeledContent(end.at.formatted(date: .abbreviated, time: .standard)) { Text(end.cause) }
+                    }
+                }
+                if !relay.talkEnds.watchLog.isEmpty {
+                    Section("Why talks ended, as the watch saw it") {
+                        ForEach(Array(relay.talkEnds.watchLog.enumerated()), id: \.offset) { _, end in
+                            LabeledContent(end.at?.formatted(date: .abbreviated, time: .standard) ?? "Watch clock not set") {
+                                Text(end.words(phoneWords: Relay.talkWords))
+                            }
+                        }
+                    }
+                }
                 Section {
                     LabeledContent("Last sync", value: relay.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "Never")
                     LabeledContent("Last action", value: relay.lastAction ?? "None")

@@ -20,7 +20,7 @@ final class Relay: NSObject, ObservableObject {
     static let actDeadline: TimeInterval = 8             // a door call for an ACT is cut off inside the ACK window
     private static let savedTalk = "liveTalk"            // the Live talk switch; not a secret
     static let pageNames: [UInt8: String] = [0: "Home", 1: "Needs you", 2: "Now", 3: "Say it for me", 4: "The watch",
-                                             5: "A card", 6: "Replies"]
+                                             5: "A card", 6: "Replies", 7: "Conversation"]
     /// TALK state 2 and 3 sentences (PIPE.md), shown on the watch and on this screen.
     static let talkWords: [UInt8: String] = [
         1: "Stopped: unlock your phone",
@@ -46,23 +46,37 @@ final class Relay: NSObject, ObservableObject {
         case unpaired = "Not paired"
         case searching = "Searching for the watch"
         case connecting = "Waiting for the watch"
-        case connected = "Connected"   // the radio link only
-        case paired = "Paired"         // encrypted, and the watch accepted: its PING arrived
-        var pairButton: String { "Pair with the watch" }   // RED STUB
+        case connected = "Connected, securing the link"   // the radio link only
+        case paired = "Connected"      // encrypted, and the watch accepted: its PING arrived
+        /// Connected, the button never searches (a bonded watch does not advertise: FAULTS 448); it offers to pair again.
+        var pairButton: String { self == .connected || self == .paired ? "Pair again" : "Pair with the watch" }
     }
 
-    // RED STUBS
+    /// Why a talk ended, beyond the watch's own four reasons (FAULTS 453). Shown on this screen; the door's `why` stays one
+    /// of its five (`TalkSender.whyFor`, "lost" for all of these).
     enum EndCause {
-        static let watchStopped = "a", notReached = "b", linkDropped = "c", suspended = "d"
+        static let watchStopped = "The watch stopped sending: no sound got through for 3 seconds"
+        static let notReached = "Web4 not reached: words waited 30 seconds"
+        static let linkDropped = "The watch and the phone lost each other"
+        static let suspended = "The app was suspended by iOS"
+        static let noSound = "The watch held the sound 2 minutes: the phone took none"   // update 20's CLOSE 6
+        static let heldTooLong = "The watch did not come back within 150 seconds"        // update 20: link gone, no re-OPEN
     }
-    static func endCause(reason: UInt8, linkDropped: Bool, appAsleep: Bool, doorBehind: Bool) -> String {
-        endWords[TalkSender.whyFor[reason] ?? "lost"] ?? "Ended"
+
+    /// The cause as exactly as the phone knows it: the watch's CLOSE reason (6 also for a link drop), whether the link
+    /// dropped, whether the app had stopped running (no tick for 5 s), and whether words waited unsent 30 s (the watch's
+    /// "Web4 not reached" rule, also reason 6 on update 19).
+    /// `holds`: an update 20 talk (9-byte OPEN), where 6 means two minutes with no sound taken and 8 is Web4 not reached.
+    static func endCause(reason: UInt8, linkDropped: Bool, appAsleep: Bool, doorBehind: Bool, holds: Bool = false) -> String {
+        if !linkDropped, reason == 8 { return EndCause.notReached }
+        if !linkDropped, reason == 6, holds { return appAsleep ? EndCause.suspended : EndCause.noSound }
+        if !linkDropped, reason != 6 {
+            return TalkSender.whyFor[reason].flatMap { endWords[$0] } ?? "The watch ended the talk (reason \(reason))"
+        }
+        if appAsleep { return EndCause.suspended }
+        if linkDropped { return EndCause.linkDropped }
+        return doorBehind ? EndCause.notReached : EndCause.watchStopped
     }
-    static func syncArgs(lineN: Int, wait: Bool, zone: String?) -> [String: AnyHashable] {
-        wait ? ["waitMs": 8000, "after": lineN] : [:]
-    }
-    static func takesZone(_ syncResult: Data) -> Bool { false }
-    static func doorTalk(_ syncResult: Data) -> (id: String, taken: Int)? { nil }
 
     enum Account: Equatable {
         case none, paired(String), unpaired, switchedOff
@@ -82,6 +96,8 @@ final class Relay: NSObject, ObservableObject {
     @Published private(set) var lastSync: Date?
     @Published private(set) var lastAction: String?
     @Published private(set) var pairingNote: String?
+    @Published private(set) var linkNote: String?        // why a search for the watch stopped
+    @Published private(set) var talkEnds = TalkEnds()    // why the last 20 talks ended, newest first
     let speech = SpeechTest()
 
     /// The Live talk section of the screen: plain words and counts, never what was said beyond the words forming.
@@ -99,7 +115,9 @@ final class Relay: NSObject, ObservableObject {
         didSet { UserDefaults.standard.set(talkAllowed, forKey: Relay.savedTalk) }
     }
     private var live: LiveTalk?
-    private var liveStream: UInt8?
+    private var liveStream: UInt8?            // nil with `live` set: an update 20 talk held through a link drop
+    private var liveNumber: UInt32?           // the watch's number for this talk (update 20's 9-byte OPEN)
+    private var holdUntil: Date?              // a held talk ends as lost if the watch has not opened it again by then
     private var finishing: [LiveTalk] = []   // ended by the watch, still making their last phrases
     private var senders: [TalkSender] = []   // the newest is this talk's; older ones still sending what they hold
     private var watchView: WatchView?
@@ -111,6 +129,11 @@ final class Relay: NSObject, ObservableObject {
     private var talkTimer: Timer?
     private var talkSent: (status: TalkStatus, at: Date)?
     private var talkQueued = false
+    private var linkDropping = false          // the closes now come from a link drop, not from the watch
+    private var lastTick = Date.distantPast   // the talk timer's last second, and when it last found a gap
+    private var sleptAt = Date.distantPast
+    private var behindSince: Date?            // words heard but not sent (state 1): the watch's "not reached" clock
+    private var searchStarted: Date?
 
     private var central: CBCentralManager!
     private var watch: CBPeripheral?
@@ -133,6 +156,7 @@ final class Relay: NSObject, ObservableObject {
     private var budget = CallBudget()    // 60 calls a minute a watch, the dispatcher's bound
     private var budgetUntil = Date.distantPast   // a call of the phone's own waits for room until then
     private var menu = PromptMenu()      // the prompt menu the watch was last sent, with its version
+    private var takesZone = false        // the door's last sync answer said `takesZone: true`
     private var linkSeq: UInt16 = 0   // SYNC and LINE frames
 
     private override init() {
@@ -159,14 +183,28 @@ final class Relay: NSObject, ObservableObject {
         central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: "web4.relay.central"])
     }
 
-    /// The Pair button: find the watch's pipe service and connect; iOS shows the six digits on first use.
+    /// The Pair button: find the watch's pipe service and connect; iOS shows the six digits on first use. A watch iOS
+    /// still holds connected under its bond does not advertise, so take it first; a search that finds nothing stops in 15 s.
     func pair() {
         guard central.state == .poweredOn else { return }
         if let watch { central.cancelPeripheralConnection(watch) }
         watch = nil
+        linkNote = nil
         UserDefaults.standard.removeObject(forKey: Relay.savedWatch)
+        if let p = central.retrieveConnectedPeripherals(withServices: [Relay.service]).first {
+            UserDefaults.standard.set(p.identifier.uuidString, forKey: Relay.savedWatch)
+            return connect(p)
+        }
         link = .searching
         central.scanForPeripherals(withServices: [Relay.service])
+        let started = Date()
+        searchStarted = started
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, self.searchStarted == started, self.link == .searching else { return }
+            self.central.stopScan()
+            self.link = .unpaired
+            self.linkNote = "The watch was not found. Wake it and tap Pair again; if it is still not found, restart the watch (hold its side button)."
+        }
     }
 
     private var maxPayload: Int {
@@ -175,6 +213,8 @@ final class Relay: NSObject, ObservableObject {
 
     private func connect(_ p: CBPeripheral) {
         watch = p
+        searchStarted = nil
+        linkNote = nil
         p.delegate = self
         link = .connecting
         // A connection request never times out: iOS connects whenever the watch advertises, even with the app asleep.
@@ -200,7 +240,9 @@ final class Relay: NSObject, ObservableObject {
         if link == .paired || link == .connected { link = .connecting }
         downChar = nil
         outbox = []
+        linkDropping = true
         perform(router.linkDropped())
+        linkDropping = false
     }
 
     private func perform(_ actions: [PipeAction]) {
@@ -226,12 +268,14 @@ final class Relay: NSObject, ObservableObject {
                 handle(a)
             case .watchAck(_, let code):
                 if code != 0 { lastAction = "The watch could not read the last sync" }
-            case .openTalk(let s, let format):
-                openTalk(s, format)
+            case .openTalk(let s, let format, number: let number, resume: let resume):
+                openTalk(s, format, number: number, resume: resume)
+            case .talkLog(let ends):
+                talkEnds.watch(ends)
             case .talk(_, let payload):
                 live?.frame(payload)
             case .closeTalk(_, let reason):
-                endTalk(TalkSender.whyFor[reason] ?? "lost")
+                endTalk(reason)
             case .view(let v):
                 watchView = v
             }
@@ -415,7 +459,8 @@ extension Relay {
         syncing = true
         // during a talk the call waits up to 8 s for the CEO's next reply, back to back, so it reaches the watch at once
         let waiting = live != nil && syncWaits
-        let args: [String: AnyHashable] = waiting ? ["waitMs": 8000, "after": lineN] : [:]
+        let zone = takesZone ? TimeZone.current.identifier : nil
+        let args = Relay.syncArgs(lineN: lineN, wait: waiting, zone: zone)
         let asked = Date(), lineBefore = lineN
         callDoor("watch_sync", args, credential: credential) { [weak self] outcome, _ in
             guard let self else { return }
@@ -424,8 +469,9 @@ extension Relay {
                 if self.syncAgain {
                     self.syncAgain = false
                     self.sync()
-                } else if self.live != nil, self.syncWaits {
-                    let gap = Relay.heldSyncGap(outcome, waited: Date().timeIntervalSince(asked), newLine: self.lineN > lineBefore)
+                } else if self.live != nil, self.syncWaits || self.senders.last?.behind == true {
+                    // held back to back; on a door that takes no wait, every 10 s while the team has not read every phrase
+                    let gap = self.syncWaits ? Relay.heldSyncGap(outcome, waited: Date().timeIntervalSince(asked), newLine: self.lineN > lineBefore) : 10
                     let delay = max(asked.addingTimeInterval(gap), self.pause.until).timeIntervalSinceNow   // a 429 waits its time
                     DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) { [weak self] in
                         if self?.live != nil { self?.sync() }
@@ -442,8 +488,14 @@ extension Relay {
                 let poll = result?["nextPollSec"] as? Int ?? 300
                 self.nextSyncAt = Date().addingTimeInterval(TimeInterval(min(max(poll, 60), 3600)))
                 self.lineN = (result?["line"] as? [String: Any])?["n"] as? Int ?? self.lineN
+                self.takesZone = Relay.takesZone(json)
+                // the door's count of what the team read in its current talk: "taken" catches up while he is quiet
+                if let t = Relay.doorTalk(json) { self.senders.forEach { $0.noteTaken(t.taken, talk: t.id) } }
                 self.lastSyncJSON = json
                 self.sendSync(json)
+            case .refused where zone != nil:   // the door no longer takes the zone: never send it again unasked
+                self.takesZone = false
+                self.nextSyncAt = .distantPast
             case .refused where waiting:   // the door takes no wait: poll at its own pace, even during a talk
                 self.syncWaits = false
                 self.nextSyncAt = Date().addingTimeInterval(60)
@@ -460,6 +512,25 @@ extension Relay {
     static func heldSyncGap(_ outcome: DoorOutcome, waited: TimeInterval, newLine: Bool) -> TimeInterval {
         guard case .ok = outcome else { return 5 }
         return waited < 1 && !newLine ? 15 : 2
+    }
+
+    /// watch_sync's args: `after` on every sync, the 8 s wait only in a talk, the zone only once the door takes it.
+    static func syncArgs(lineN: Int, wait: Bool, zone: String?) -> [String: AnyHashable] {
+        var args: [String: AnyHashable] = ["after": lineN]
+        if wait { args["waitMs"] = 8000 }
+        if let zone { args["zone"] = zone }
+        return args
+    }
+
+    static func takesZone(_ syncResult: Data) -> Bool {
+        ((try? JSONSerialization.jsonObject(with: syncResult)) as? [String: Any])?["takesZone"] as? Bool == true
+    }
+
+    /// The door's current talk in a sync answer (`talk: {id, taken}`, only for a business on the talk switch), or nil.
+    static func doorTalk(_ syncResult: Data) -> (id: String, taken: Int)? {
+        let t = ((try? JSONSerialization.jsonObject(with: syncResult)) as? [String: Any])?["talk"] as? [String: Any]
+        guard let id = t?["id"] as? String, let taken = t?["taken"] as? Int else { return nil }
+        return (id, taken)
     }
 
     private func sendSync(_ json: Data) {
@@ -561,7 +632,7 @@ extension Relay {
         senders.forEach { $0.drop() }
         finishing.forEach { $0.cancel() }
         finishing = []
-        guard liveStream != nil else { return }
+        guard live != nil else { return }
         live?.cancel()
         stopTalk(12)
     }
@@ -592,7 +663,11 @@ extension Relay {
 
 // Live talk (piece 5): the watch's sound to words on this phone, each phrase to the door. PIPE.md "Target 4".
 extension Relay {
-    private func openTalk(_ s: UInt8, _ format: UInt8) {
+    private func openTalk(_ s: UInt8, _ format: UInt8, number: UInt32, resume: Bool) {
+        if self.live != nil, liveStream == nil {   // a talk held through a link drop (update 20, contract 4)
+            if resume, number == liveNumber { return resumeTalk(s) }
+            endHeld()   // another talk: the held one is over
+        }
         guard talkAllowed else { return refuseTalk(s, 9) }
         guard !pause.off(at: Date()) else { return refuseTalk(s, 12) }   // the watch is off for this account: no words kept
         guard let live = LiveTalk.onDevice(format: format) else { return refuseTalk(s, 7) }
@@ -626,8 +701,14 @@ extension Relay {
         if let why = live.start() { return refuseTalk(s, why) }
         self.live = live
         liveStream = s
+        liveNumber = number == 0 ? nil : number
+        holdUntil = nil
+        speechMaxBacklog = 30
         senders.forEach { $0.superseded = true }   // older talks finish as messages, never by opening a talk again
         senders.append(sender)
+        talkEnds.opened(at: Date())
+        lastTick = Date()
+        behindSince = nil
         lastPhrase = ""
         formingView = nil
         talk = TalkScreen(on: true, road: "As you speak", lastStop: talk.lastStop)
@@ -642,34 +723,80 @@ extension Relay {
     /// The talk cannot start: tell the watch why (it stops its microphone), then close the stream.
     private func refuseTalk(_ s: UInt8, _ why: UInt8) {
         talk.lastStop = Relay.talkWords[why] ?? "Stopped"
+        talkEnds.add(talk.lastStop, at: Date())
         sendTalk(TalkStatus(state: 2, why: why, text: talk.lastStop), now: true)
         perform(router.talkStopped(s, .refused))
     }
 
+    /// The same talk again after a gap: the same door talk, sender and recogniser; the stream's frames from seq 1. Held
+    /// sound comes at up to twice real time, so the iOS 26 analyzer may fall up to the hold behind (contract 6).
+    private func resumeTalk(_ s: UInt8) {
+        liveStream = s
+        holdUntil = nil
+        speechMaxBacklog = 150
+        talk.on = true
+        perform(router.talkReady(s))
+        talkChanged()
+        sync()
+    }
+
+    /// Update 20 holds the talk through a link drop and opens it again: keep everything for 150 s.
+    private func holdTalk() {
+        liveStream = nil
+        holdUntil = Date().addingTimeInterval(150)
+        talkChanged()
+    }
+
+    /// No re-OPEN within 150 s (or another talk came): end the held talk as lost.
+    private func endHeld() {
+        guard live != nil, liveStream == nil else { return }
+        finishTalk(why: "lost", cause: EndCause.heldTooLong, at: Date())
+    }
+
     /// The phone stops a running talk (recognition refused or failed): the watch first, then the door's end.
     private func stopTalk(_ why: UInt8) {
-        guard let s = liveStream else { return }
+        guard live != nil else { return }
+        let s = liveStream
         live = nil
         liveStream = nil
+        liveNumber = nil
+        holdUntil = nil
         senders.last?.end(why: why == 10 ? "limit" : "lost")
         talk.on = false
         talk.words = ""
         talk.lastStop = Relay.talkWords[why] ?? "Stopped"
+        talkEnds.add(talk.lastStop, at: Date())
         var st = status()
         st.state = 2
         st.why = why
         st.text = talk.lastStop
+        guard let s else { return }   // held: the link is down, the watch ends its own talk
         sendTalk(st, now: true)
         perform(router.talkStopped(s))
     }
 
     /// The watch ended the talk (or the link dropped): finish the last words, then tell the door, with the watch's why.
-    private func endTalk(_ why: String) {
+    private func endTalk(_ reason: UInt8) {
+        guard live != nil else { return }
+        if linkDropping, liveNumber != nil { return holdTalk() }   // update 20 opens the same talk again
+        let now = Date()
+        finishTalk(why: TalkSender.whyFor[reason] ?? "lost",
+                   cause: Relay.endCause(reason: reason, linkDropped: linkDropping,
+                                         appAsleep: now.timeIntervalSince(lastTick) > 5 || now.timeIntervalSince(sleptAt) < 5,
+                                         doorBehind: behindSince.map { now.timeIntervalSince($0) >= 25 } ?? false,
+                                         holds: liveNumber != nil),
+                   at: now)
+    }
+
+    private func finishTalk(why: String, cause: String, at now: Date) {
         guard let live else { return }
         self.live = nil
         liveStream = nil
+        liveNumber = nil
+        holdUntil = nil
         talk.on = false
-        talk.lastStop = Relay.endWords[why] ?? "Ended"
+        talk.lastStop = cause
+        talkEnds.add(cause, at: now)
         finishing.append(live)
         let sender = senders.last
         live.end { [weak self, weak live] in
@@ -682,11 +809,15 @@ extension Relay {
     /// A newer talk took this one over at the door (`closed: "lost"`): stop the microphone with a plain CLOSE (the watch
     /// says "Stopped: the phone ended the talk"), keep its last words as messages, and never open it again.
     private func lostTalk() {
-        guard let s = liveStream, let live else { return }
+        guard let live else { return }
+        let s = liveStream
         self.live = nil
         liveStream = nil
+        liveNumber = nil
+        holdUntil = nil
         talk.on = false
         talk.lastStop = Relay.talkWords[13]!
+        talkEnds.add(talk.lastStop, at: Date())
         finishing.append(live)
         let sender = senders.last
         live.end { [weak self, weak live] in
@@ -698,11 +829,16 @@ extension Relay {
         st.state = 2
         st.why = 13
         st.text = talk.lastStop
+        guard let s else { return }
         sendTalk(st, now: true)
         perform(router.talkStopped(s))
     }
 
     private func talkTick() {
+        let now = Date()
+        if live != nil, now.timeIntervalSince(lastTick) > 5 { sleptAt = now }   // the app was not running: no tick for 5 s
+        lastTick = now
+        if let h = holdUntil, now >= h { endHeld() }
         live?.tick()
         senders.forEach { $0.tick() }
         let current = senders.last
@@ -733,13 +869,16 @@ extension Relay {
             talk.taken = sender.taken
             talk.waiting = sender.waiting
             talk.dropped = sender.dropped
-            talk.road = sender.road == .talk ? "As you speak" : "One message per pause"
+            talk.road = holdUntil != nil ? "Holding: waiting for the watch to come back"
+                : sender.road == .talk ? "As you speak" : "One message per pause"
             talk.note = sender.note
         }
         if let live {
             talk.fps = live.fps
             talk.lost = live.dropped
-            sendTalk(status())
+            let st = status()
+            behindSince = st.state == 1 && st.heard > st.sent ? (behindSince ?? Date()) : nil
+            sendTalk(st)
         }
     }
 

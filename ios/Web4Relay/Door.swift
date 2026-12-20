@@ -49,7 +49,7 @@ enum DoorOutcome: Equatable {
     }
 }
 
-/// The buttons of one card from the last sync: what a kind 1 ACT's words are matched against.
+/// The buttons of one card from the last sync: which choices a kind 1 ACT may carry.
 struct CardButtons: Equatable {
     var yes: String?
     var no: String?
@@ -100,13 +100,16 @@ enum DoorStep: Equatable {
         case 1:
             guard let card = cards[a.id] else { return .refuse("That card is not on your account.") }
             guard !card.phone else { return .refuse(onPhone) }
-            // the watch shows and sends the card's words folded to its ASCII
-            var matches: [AnyHashable] = []
-            if let y = card.yes, watchASCII(y) == a.text { matches.append("yes") }
-            if let n = card.no, watchASCII(n) == a.text { matches.append("no") }
-            for (i, o) in card.options.enumerated() where watchASCII(o) == a.text { matches.append(i + 1) }
-            guard matches.count == 1 else { return .refuse(notOnCard) }
-            return .door(command: "watch_card_answer", args: ["cardHandle": a.id, "choice": matches[0]], nonceKey: nil)
+            // the watch sends the CHOICE (PIPE.md v1d): "yes", "no", or the option's number "1" to "3", never the words
+            let choice: AnyHashable
+            switch a.text {
+            case "yes" where card.yes != nil: choice = "yes"
+            case "no" where card.no != nil: choice = "no"
+            default:
+                guard ["1", "2", "3"].contains(a.text), let i = Int(a.text), i <= card.options.count else { return .refuse(notOnCard) }
+                choice = i
+            }
+            return .door(command: "watch_card_answer", args: ["cardHandle": a.id, "choice": choice], nonceKey: nil)
         case 2:
             return a.id.isEmpty ? .refuse("That card is not on your account.") : .notify(handle: a.id)
         case 3:

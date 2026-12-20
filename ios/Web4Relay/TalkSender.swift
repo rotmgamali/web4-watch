@@ -59,8 +59,8 @@ final class TalkSender {
     private var says: [Date] = []
     private var firstView: [String: String] = [:]
     private var takenSeq = 0, ackedThisTalk = 0, takenBefore = 0
-    var behind: Bool { false }   // RED STUB
-    func noteTaken(_ seq: Int, talk id: String) {}   // RED STUB
+    /// A live talk whose team has not read every phrase sent: the sync loop keeps asking the door (FAULTS 458).
+    var behind: Bool { !ended && road == .talk && sent > taken }
 
     init(call: @escaping Call, now: @escaping () -> Date = Date.init) {
         self.call = call
@@ -199,9 +199,21 @@ final class TalkSender {
         let item = queue.removeFirst()
         nextSeq = (item.seq ?? nextSeq) + 1
         if item.op == "phrase" { sent += 1; ackedThisTalk += 1 }
-        taken = takenBefore + min(max(takenSeq, 0), ackedThisTalk)   // phrases are seq 1 to n; start is 0
+        countTaken()
         backoff = 2
         note = nil
+    }
+
+    private func countTaken() {
+        taken = takenBefore + min(max(takenSeq, 0), ackedThisTalk)   // phrases are seq 1 to n; start is 0
+    }
+
+    /// The door's `taken` for its current talk, from a watch_sync answer: the count catches up while he is quiet.
+    func noteTaken(_ seq: Int, talk id: String) {
+        guard id == talk, road == .talk else { return }   // the fallback road shows sent, never taken
+        takenSeq = max(takenSeq, seq)
+        countTaken()
+        onChange?()
     }
 
     private func restart() {
@@ -301,12 +313,37 @@ final class TalkSender {
     }
 }
 
-/// RED STUB
+/// Why each talk ended, the last 20, newest first (FAULTS 453). Kept on this phone in UserDefaults: a time and a plain
+/// cause, never a word he said. A talk still open when the app is ended is named at the next launch.
 struct TalkEnds {
     struct End: Codable, Equatable { var at: Date; var cause: String }
-    static let suspended = "RED STUB"
+    static let cap = 20
+    static let suspended = "The app was stopped by iOS during the talk (seen when it next ran)"
+    private static let key = "talkEnds", openKey = "talkOpenSince", watchKey = "watchTalkEnds"
     private(set) var list: [End] = []
-    init(defaults: UserDefaults = .standard, now: Date = Date()) {}
-    func opened(at t: Date) {}
-    mutating func add(_ cause: String, at t: Date) {}
+    private(set) var watchLog: [WatchTalkEnd] = []   // the watch's own last ends (update 20's TALKLOG), newest first
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard, now: Date = Date()) {
+        self.defaults = defaults
+        list = defaults.data(forKey: TalkEnds.key).flatMap { try? JSONDecoder().decode([End].self, from: $0) } ?? []
+        watchLog = defaults.data(forKey: TalkEnds.watchKey).flatMap { try? JSONDecoder().decode([WatchTalkEnd].self, from: $0) } ?? []
+        if defaults.object(forKey: TalkEnds.openKey) != nil { add(TalkEnds.suspended, at: now) }
+    }
+
+    /// A talk is open: if the app is ended before its end is noted, the next launch says so.
+    func opened(at t: Date) { defaults.set(t, forKey: TalkEnds.openKey) }
+
+    /// The watch sends its whole log after each sync: keep the newest copy.
+    mutating func watch(_ ends: [WatchTalkEnd]) {
+        guard ends != watchLog else { return }
+        watchLog = ends
+        defaults.set(try? JSONEncoder().encode(ends), forKey: TalkEnds.watchKey)
+    }
+
+    mutating func add(_ cause: String, at t: Date) {
+        list = Array(([End(at: t, cause: cause)] + list).prefix(TalkEnds.cap))
+        defaults.set(try? JSONEncoder().encode(list), forKey: TalkEnds.key)
+        defaults.removeObject(forKey: TalkEnds.openKey)
+    }
 }

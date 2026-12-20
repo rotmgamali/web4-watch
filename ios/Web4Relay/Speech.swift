@@ -76,6 +76,9 @@ extension Recognizer {
 let speechModelMissing = "model-missing"
 /// The failure the iOS 26 road reports when more than 30 s of sound waits for the analyzer (it runs slower than speech).
 let speechBehind = "behind"
+/// That bound: 30 s, or 150 s while a talk catches up on sound the watch held through a gap (update 20, contract 6:
+/// held sound comes at up to twice real time). Main queue only.
+var speechMaxBacklog = 30.0
 
 /// Seconds of sound handed to the analyzer and not yet taken by it, across both of its queues. Read and written from
 /// the main queue and from the analyzer's own, hence the lock.
@@ -222,7 +225,6 @@ final class AnalyzerRecognizer: Recognizer {
     private var fed = 0.0
     private var raw: AsyncStream<AVAudioPCMBuffer>.Continuation?
     private var task: Task<Void, Never>?
-    static let maxBacklog = 30.0
     private let backlog = Backlog()
     private var behind: (() -> Void)?
 
@@ -290,7 +292,7 @@ final class AnalyzerRecognizer: Recognizer {
     /// and the talk stops with why 8.
     func append(_ pcm: AVAudioPCMBuffer) {
         guard let raw else { return }
-        guard backlog.add(Double(pcm.frameLength) / pcm.format.sampleRate) <= Self.maxBacklog else {
+        guard backlog.add(Double(pcm.frameLength) / pcm.format.sampleRate) <= speechMaxBacklog else {
             _ = backlog.add(-Double(pcm.frameLength) / pcm.format.sampleRate)
             raw.finish()
             self.raw = nil

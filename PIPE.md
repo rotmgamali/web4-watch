@@ -49,9 +49,11 @@ All on stream `0xFF`, no credit, no stream state.
 | `LINE` | 9 | phone to watch | `buzz(1) fromlen(1) from text` (buzz 0 none, 1 one short, 2 two short, 3 one long) |
 | `SYNC` | 10 | phone to watch | `part(1) json-piece`, bit 7 on the last; the pieces joined are the minified UTF-8 JSON of `watch_sync`'s `result`, at most 24,000 bytes |
 
-- `ACT` kinds: 1 answer a card (`id` = the card's `handle` from the last `SYNC`, text = the button's words) is
-  `watch_card_answer {cardHandle, choice}`, the words matched against the card's `yes`, `no` or `options` as the watch
-  folds them to ASCII; 7 words are `watch_say {text, nonce[, cardHandle]}`, the nonce kept until the door
+- `ACT` kinds: 1 answer a card (`id` = the card's `handle` from the last `SYNC`, text = the CHOICE since the watch's
+  v1d: `"yes"`, `"no"`, or the option's number `"1"` to `"3"`) is `watch_card_answer {cardHandle, choice}`: `"yes"` only
+  if the card has a `yes`, `"no"` only if it has a `no`, a number (sent as an integer) only within its `options`;
+  anything else, the button's words included, is refused on the phone with `ACK 1` and "That choice is not on this
+  card." (piece 7; before it the phone matched the words, so no press from update 19 went through); 7 words are `watch_say {text, nonce[, cardHandle]}`, the nonce kept until the door
   answers so a retry is the same turn; 2 puts the card on the phone as a local notification opening
   `https://app.web4guru.com/?card=<handle>` and calls no door.
 - **Kind 3, a prompt (piece 6):** the watch sends the prompt's `text` exactly as it holds it (folded to ASCII, cut to its
@@ -81,7 +83,10 @@ All on stream `0xFF`, no credit, no stream state.
   no words: what waits is dropped and a live talk stops (`TALK` state 2, why 12, below); a talk opened during the wait
   is refused the same way. (A 501 on `watch_talk` alone means only the talk switch: the fallback road.)
 - The phone sends a `SYNC` when the link comes up (the watch's first `PING`), after every delivered `ACT`, and when
-  `nextPollSec` has passed, judged at each `PING`; never the same bytes twice (a hash of the last sent).
+  `nextPollSec` has passed (60 to 3600), judged at each `PING`; never the same bytes twice (a hash of the last sent).
+- Every `watch_sync` carries `after: <last line.n>` (piece 7; before it only during a talk). The phone's time zone
+  (`zone`, its IANA name) goes with a sync only after the door's last sync answer carried `takesZone: true`; a refusal
+  of a sync that carried it stops it until the door says so again (today's door refuses an unknown key).
 
 ## Target 4: live talk (iPhone relay piece 5, 2026-12-19)
 
@@ -117,7 +122,14 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 - An empty `DATA` is ignored (a talk has no utterance end; phrases are found by the phone).
 - **`CLOSE` from the watch** on a talk stream ends the talk; its reason byte says why the microphone stopped:
   **0** his double press, **4** quiet for 10 minutes, **5** the 60-minute cap, **6** the watch gave up (no frame accepted for
-  3 s), **7** battery or heat. A link drop counts as 6. The phone tells the door the talk ended, with that why.
+  3 s, or on update 19 also "Web4 not reached" for 30 s), **7** battery or heat. A link drop counts as 6. The phone tells
+  the door the talk ended, with that why (`pressed`, `silence`, `limit`, `battery`; `lost` for 6 and for every stop of
+  the phone's own: the door takes only those five).
+- **Why a talk ended, on the phone** (piece 7, FAULTS 453): the app keeps the last 20 ends (time and cause, never a
+  word) in its own storage and shows them newest first under "Why talks ended". It tells reason 6 apart as well as it
+  can: the link dropped (the phone saw it), the app suspended (its 1 s talk timer missed 5 s), "Web4 not reached" (words
+  heard but not sent, state 1, for 25 s or more: the watch's 30 s rule), else "the watch stopped sending". Its own stops
+  are named by their `TALK` why; a talk still open when iOS ends the app is named at the next launch.
 - After it sends `TALK` state 2 the phone sends `CLOSE` reason 0 on the talk stream; the watch has already stopped the
   microphone on the `TALK`.
 
@@ -150,7 +162,8 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
 | 13 | 2 | "Stopped: a newer talk took over. Its words went as messages." (FIX1: `closed: "lost"`, sent before the `CLOSE`) |
 
 - **heard**: phrases the phone made into words. **sent**: phrases the door answered ok. **taken**: phrases the OS agent's
-  reader has read (from the door's `taken`). **On the fallback road, below, taken is 0**: nobody confirms reading
+  reader has read (from the door's `taken` on each `watch_talk` answer, and from `watch_sync`'s `talk.taken` when
+  `talk.id` is this talk: piece 7, so the count catches up while he is quiet, FAULTS 458). **On the fallback road, below, taken is 0**: nobody confirms reading
   `watch_say` words, so the watch shows "sent", never "taken".
 - The phone stops a talk itself (state 2) when its recogniser goes silent: about 20 s of sound above the pause level with
   no word (why 1 if the phone is locked, else 8); when the iOS 26 analyzer falls 30 s behind (why 8); and at 62 minutes
@@ -206,6 +219,36 @@ minutes). Sound never leaves the phone and is never written to disk; only words 
   phrase or 30 s from the thought's first phrase, inside `watch_say`'s 60 an hour (the phone holds a thought rather than
   pass the 60th).
 - Phrases not yet sent are kept in memory 10 minutes at most, then dropped and counted; on a 501 at once (why 12).
-- During a talk the phone holds `watch_sync {waitMs: 8000, after: <last line.n>}` open back to back, so a reply reaches
+- During a talk the phone holds `watch_sync {waitMs: 8000, after: <last line.n>}` open back to back (about every 10 s
+  when nothing new; on a door that refuses `waitMs`, a plain sync every 10 s while sent is ahead of taken), so a reply reaches
   the watch as a `SYNC` within about a second. Never two at once: one sync is out at a time. The door holds one wait a
   watch; when a held sync answers at once with no new line (another call holds the wait), the next waits 15 s.
+
+## Update 20 in the app (iPhone relay piece 7, 2026-12-20)
+
+Built to the watch's contract as `PIPE.md` "Update 20" says it on `watch/fw-update-20` at `0a7f6cfde3de` (13 rules;
+being read by a different mind, so it may change). What the app does with each:
+
+- **Rule 1:** a 9-byte `OPEN` 4 gives the watch's talk number (big-endian, 0 counts as none) and `resume`; `held` is
+  not used. A 2-byte `OPEN` (update 19) has no number.
+- **Rule 4:** at a link drop during a talk with a number, the app keeps the door talk, its sender and its recogniser
+  for 150 s (Live talk says "Holding: waiting for the watch to come back"; the held-sync loop goes on, so "taken" keeps
+  catching up). An `OPEN` with `resume` 1 and the same number continues it: credit 32, frames from seq 1 to the same
+  recogniser, the same `watch_talk` talk and next `seq`. Any other talk `OPEN` first ends the held talk as `lost`; so
+  does 150 s with no re-OPEN ("The watch did not come back within 150 seconds"). With no number: ended at the drop.
+- **Rule 5:** `DATA` on stream 0 or 1 that the phone does not hold gets `CLOSE` 3 (seq 0), once per stream until its
+  next `OPEN` or a link drop; never after the phone's own `CLOSE` of that stream (frames in flight), never on `0xFF`.
+- **Rule 6:** a resumed talk lets the iOS 26 analyzer fall up to 150 s behind (30 s otherwise; the next fresh talk sets
+  30 again). That sound is in memory only, never on disk.
+- **Rule 7:** `CLOSE` 8 is "Web4 not reached"; on a numbered talk 6 is "the phone took no sound for 2 minutes" (or "the
+  app was suspended by iOS" when its talk timer missed 5 s); both go to the door as `lost`. On update 19, 6 is read as
+  in piece 7's own list above.
+- **Rule 8:** why 14 is never sent: a phone that can take the sound answers `CLOSE` 3 (rule 5) instead.
+- **Rule 9:** `TALKLOG` (13, link stream, version 1) is parsed, kept in the app's storage (the newest copy) and shown
+  under "Why talks ended, as the watch saw it", each with its time (or "Watch clock not set"), its cause in words (cause
+  8 with the phone's `TALK` why words), its length, its hold and the seconds not sent. Malformed or another version:
+  dropped.
+- **Rule 10:** `VIEW` page 7 is "Conversation" for the door; the card is still found by its handle.
+- **Rules 11 and 12:** kind 1 choice `yes` is Got it (item 1); `ACK` 0 only when the door answered ok, as before.
+- **Rule 13:** with update 19 nothing changes except rule 5's `CLOSE` 3, which update 19 can only meet after the app was
+  restarted mid-talk (it then ends the talk as "the phone closed it" at once instead of after its 3 s stall).
