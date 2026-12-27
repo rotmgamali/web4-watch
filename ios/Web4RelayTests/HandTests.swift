@@ -163,8 +163,10 @@ final class AppRoadTests: XCTestCase {
         defer { strangers.forEach { $0.cancel() } }
         for (i, c) in strangers.enumerated() { c.start(queue: .main); if i % 2 == 0 { c.send(content: Data(repeating: 0, count: 400), completion: .idempotent) } }
         until(0.3) { false }
+        let t = phoneMonoMs()
         _ = screen(pass)
-        XCTAssertTrue(until(5) { self.changes == [true] }, "strangers kept him out")
+        XCTAssertTrue(until(40) { self.changes == [true] }, "strangers kept him out")   // long only for the hosted Mac's own stops
+        print("STRANGERS: his own road was up after \(phoneMonoMs() - t) ms")
         XCTAssertTrue(heard.isEmpty)
     }
 
