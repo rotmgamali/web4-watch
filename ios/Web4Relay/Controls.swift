@@ -68,13 +68,20 @@ enum HidCommand: Equatable {
         switch self {
         case .key(let page, let mods, let usage):
             guard (page == 7 && usage <= 0x65) || (page == 0x0C && mods == 0 && (1...0x3FF).contains(usage)) else { return nil }
-            return Data([1] + a + [page, mods] + be(usage))
+            let bytes: [UInt8] = [1] + a + [page, mods]
+            return Data(bytes + be(usage))
         case .type(let s):
             let b = Array(s.utf8)
             guard (1...200).contains(b.count), b.allSatisfy({ (0x20...0x7E).contains($0) || $0 == 0x0A || $0 == 0x09 }) else { return nil }
-            return Data([2] + a + b)
+            let head: [UInt8] = [2] + a
+            return Data(head + b)
         case .point(let buttons, let dx, let dy, let w):
-            return Data([3] + a + [buttons] + be(UInt16(bitPattern: dx)) + be(UInt16(bitPattern: dy)) + [UInt8(bitPattern: w)])
+            var bytes: [UInt8] = [3] + a
+            bytes.append(buttons)
+            bytes += be(UInt16(bitPattern: dx))
+            bytes += be(UInt16(bitPattern: dy))
+            bytes.append(UInt8(bitPattern: w))
+            return Data(bytes)
         }
     }
 }
@@ -448,8 +455,9 @@ struct ControlEngine {
 
     /// Saved spots that are not cards, bridges first (§2.2).
     private func playSpots() -> [String] {
-        (spots[appKey] ?? [:]).keys.filter { !["1", "2", "3", "4"].contains($0) }
-            .sorted { ($0.contains("bridge") ? 0 : 1, $0) < ($1.contains("bridge") ? 0 : 1, $1) }
+        let names = (spots[appKey] ?? [:]).keys.filter { !["1", "2", "3", "4"].contains($0) }
+        let bridges = names.filter { $0.contains("bridge") }.sorted()
+        return bridges + names.filter { !$0.contains("bridge") }.sorted()
     }
 
     private mutating func jump(_ p: Pt, at: Int64) -> [HidOut] {
@@ -493,7 +501,11 @@ struct ControlEngine {
         func rest(_ n: Int) -> String { raw.split(whereSeparator: \.isWhitespace).dropFirst(n).joined(separator: " ") }
         let navOrWeb = mode != .play
 
-        if w[0] == "lily", w.count > 1 { lily.append(rest(1)); note = "Asked Lily"; return [] }
+        if w[0] == "lily", w.count > 1 {
+            lily = Array((lily + [rest(1)]).suffix(10))   // shortcut: kept here until Lily's road carries them back
+            note = "Asked Lily"
+            return []
+        }
         switch all {
         case "phone off": return stop("Phone off", now: now)
         case "home": return system(.home, at)
