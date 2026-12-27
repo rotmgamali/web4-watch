@@ -15,8 +15,7 @@ jobs:
       matrix:
         include:
           # u28 is u26's code under the next number (26 -> 27 -> 28 over the air)
-          - { name: u26, seq: 26, ref: 71ab578e6fcf94fe9a6351feeb67b853af5bec35 }
-          - { name: u28, seq: 28, ref: 71ab578e6fcf94fe9a6351feeb67b853af5bec35 }
+          - { name: back29, seq: 29, ref: 076fa68a1052a885c02deaf5fa1762df169ce793 }  # update 23's code, numbered 29: the way back once he wears 28
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
@@ -40,7 +39,7 @@ jobs:
           d = json.load(open(f)); t = d['packages']['tool-scons']; assert t['package-version'] == '4.40801.0', t
           t['version'] = sys.argv[1]; t['package-version'] = '4.41101.0'; json.dump(d, open(f, 'w'), indent=2); print('SCons set in', f)
           EOF
-          sed -i 's/-D WEB4_FW_SEQ=26$/-D WEB4_FW_SEQ=${{ matrix.seq }}/' platformio.ini; grep -x '    -D WEB4_FW_SEQ=${{ matrix.seq }}' platformio.ini
+          sed -i 's/-D WEB4_FW_SEQ=27$/-D WEB4_FW_SEQ=${{ matrix.seq }}/' platformio.ini; grep -x '    -D WEB4_FW_SEQ=${{ matrix.seq }}' platformio.ini
           git diff --stat
           WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
       - name: If it failed, where the tools are
