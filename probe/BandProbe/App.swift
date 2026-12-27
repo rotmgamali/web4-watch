@@ -38,7 +38,7 @@ struct ProbeView: View {
                     }
                 }
                 Section("Gestures counted (median delay above the fastest)") {
-                    ForEach(["front", "other app", "locked"], id: \.self) { ph in
+                    ForEach(["front", "inactive", "other app", "locked"], id: \.self) { ph in
                         LabeledContent(ph, value: "\(probe.counts[ph] ?? 0)  ·  \(probe.median(ph))")
                     }
                     LabeledContent("speech (final)", value: "\(probe.counts["speech"] ?? 0)")

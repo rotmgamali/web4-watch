@@ -34,6 +34,9 @@ targets:
         # audio is Apple's keep-alive, used only when the in-app switch is on.
         UIBackgroundModes: [bluetooth-central, bluetooth-peripheral, processing, audio]
         NSBluetoothAlwaysUsageDescription: Band Probe connects to your Meta glasses over Bluetooth to read the band's gestures.
+        # every log file (one per launch) shows in the Files app: On My iPhone, Band Probe
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         NSMicrophoneUsageDescription: Band Probe asks the glasses to turn your words into text on the glasses.
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
@@ -51,8 +54,8 @@ targets:
   BandProbeTests:
     type: bundle.unit-test
     platform: iOS
-    # logic test only: the delay math, no app host and no toolkit
-    sources: [BandProbe/Delay.swift, BandProbeTests]
+    # logic tests only: the delay math and the heartbeat, no app host and no toolkit
+    sources: [BandProbe/Delay.swift, BandProbe/Heartbeat.swift, BandProbeTests]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.web4guru.bandprobe.dev.tests

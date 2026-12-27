@@ -6,8 +6,9 @@ import UIKit
 //   statePublisher/errorPublisher, registrationState(Stream), startRegistration, handleUrl,
 //   check/requestPermission(.microphone), openDATGlassesAppUpdate: MWDATCore.swiftinterface;
 //   usage pattern: main plugins/mwdat-ios/skills/session-lifecycle, permissions-registration, getting-started.
-//   addInputs, Inputs.events/statePublisher/errorPublisher, InputEvent and its cases, timestampMs, source:
-//   MWDATInputs.swiftinterface; usage: main skills/inputs/SKILL.md.
+//   addInputs, removeInputs, Inputs.events/state/statePublisher/errorPublisher, InputsError, InputEvent and its
+//   cases, timestampMs, source: MWDATInputs.swiftinterface; usage: main skills/inputs/SKILL.md ("A terminal error
+//   ends the event stream but the capability remains attached"; "call session.removeInputs() before adding another").
 //   addSpeech, Speech.start/stop/transcriptionPublisher/statePublisher/errorPublisher, TranscriptionResult:
 //   MWDATSpeech.swiftinterface; usage: main skills/speech/SKILL.md.
 import MWDATCore
@@ -15,13 +16,14 @@ import MWDATInputs
 import MWDATSpeech
 
 /// Band Probe: logs every Inputs event and Speech result, with the app in front, behind another app,
-/// and with the phone locked. No network of its own, no account, nothing sent anywhere.
+/// and with the phone locked. No network of its own and no account; our code sends nothing (Meta's toolkit
+/// talks to Meta at registration). A heartbeat line every 5 s shows when iOS froze the app.
 @MainActor
 final class Probe: ObservableObject {
     struct Row: Identifiable { let id: Int; let text: String }
 
     @Published var rows: [Row] = []                 // newest first, the last 300
-    @Published var counts: [String: Int] = [:]      // "front", "other app", "locked", "speech"
+    @Published var counts: [String: Int] = [:]      // "front", "inactive", "other app", "locked", "speech"
     @Published var status = "Not started"
     @Published var registration = "unknown"
     @Published var running = false
@@ -37,9 +39,11 @@ final class Probe: ObservableObject {
     private var inputs: Inputs?
     private var speech: Speech?
     private var inputsTask: Task<Void, Never>?
+    private var inputsTokens: [any AnyListenerToken] = []
+    private var lastInputsError: InputsError?
     private var sessionTokens: [any AnyListenerToken] = []
     private var speechStartedAt = Date.distantPast
-    private var locked = false
+    private var heart = Heartbeat()
     private var logFile: FileHandle?
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
@@ -52,10 +56,12 @@ final class Probe: ObservableObject {
         FileManager.default.createFile(atPath: fileURL.path, contents: nil,
                                        attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
         logFile = try? FileHandle(forWritingTo: fileURL)
-        locked = !UIApplication.shared.isProtectedDataAvailable
+        if logFile == nil { show("LOG FILE COULD NOT BE OPENED: Export will be empty, tell the pen") }
         mark("launch, iOS \(UIDevice.current.systemVersion)")
         do { try Wearables.configure() } catch { mark("toolkit configure failed: \(error)") }
         watchApp()
+        watchAudio()
+        Task { while true { try? await Task.sleep(for: .seconds(5)); beat() } }
         Task { for await st in Wearables.shared.registrationStateStream() { registration = "\(st)" } }
     }
 
@@ -141,12 +147,10 @@ final class Probe: ObservableObject {
     }
 
     private func tearDown() {
-        inputsTask?.cancel()
-        inputsTask = nil
+        cancelInputs()
         let old = sessionTokens
         sessionTokens = []
         Task { for t in old { await t.cancel() } }
-        inputs = nil
         speech = nil
         session = nil
     }
@@ -165,18 +169,47 @@ final class Probe: ObservableObject {
         do {
             guard let i = try s.addInputs() else { mark("addInputs returned nothing (session not started?)"); return }
             inputs = i
-            sessionTokens.append(i.statePublisher.listen { st in Task { @MainActor in self.mark("inputs \(st)") } })
-            sessionTokens.append(i.errorPublisher.listen { e in Task { @MainActor in self.mark("inputs error: \(e)") } })
+            lastInputsError = nil
+            inputsTokens = [
+                i.statePublisher.listen { st in Task { @MainActor in self.mark("inputs \(st)") } },
+                i.errorPublisher.listen { e in Task { @MainActor in self.lastInputsError = e; self.mark("inputs error: \(e)") } },
+            ]
             let events = i.events
             inputsTask = Task.detached { [weak self] in
                 for await e in events {
                     let now = phoneMonoMs()   // stamped before any hop to the main thread
                     await self?.got(e, at: now)
                 }
+                if !Task.isCancelled { await self?.inputsEnded() }   // cancelled = our own tear-down
             }
         } catch {
             mark("addInputs failed: \(error)")
         }
+    }
+
+    /// The stream ends on a terminal error while Inputs stays attached: remove it and attach it again,
+    /// or every later case would read zero until a new session.
+    private func inputsEnded() {
+        mark("inputs stream ended")
+        cancelInputs()
+        if let s = session { do { try s.removeInputs() } catch { mark("removeInputs: \(error)") } }
+        Task {
+            try? await Task.sleep(for: .seconds(3))
+            guard running, inputs == nil, let s = session, s.state == .started else { return }
+            // permissionDenied is not fixed by trying again (skills/inputs/SKILL.md)
+            if lastInputsError == .permissionDenied { mark("not attaching Inputs again: permissionDenied"); return }
+            mark("attaching Inputs again")
+            attachInputs(s)
+        }
+    }
+
+    private func cancelInputs() {
+        inputsTask?.cancel()
+        inputsTask = nil
+        let old = inputsTokens
+        inputsTokens = []
+        Task { for t in old { await t.cancel() } }
+        inputs = nil
     }
 
     private func got(_ e: InputEvent, at now: Int64) {
@@ -264,18 +297,7 @@ final class Probe: ObservableObject {
                 let a = AVAudioSession.sharedInstance()
                 try a.setCategory(.playback, options: [.mixWithOthers])   // never silences his game
                 try a.setActive(true)
-                let fmt = engine.mainMixerNode.outputFormat(forBus: 0)
-                if player.engine == nil {
-                    engine.attach(player)
-                    engine.connect(player, to: engine.mainMixerNode, format: fmt)
-                }
-                guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(fmt.sampleRate)),
-                      let ch = buf.floatChannelData else { throw NSError(domain: "BandProbe", code: 1) }
-                buf.frameLength = buf.frameCapacity
-                for c in 0..<Int(fmt.channelCount) { ch[c].update(repeating: 0, count: Int(buf.frameLength)) }
-                try engine.start()
-                player.scheduleBuffer(buf, at: nil, options: .loops)
-                player.play()
+                try playSilence()
             } else {
                 player.stop()
                 engine.stop()
@@ -288,13 +310,77 @@ final class Probe: ObservableObject {
         }
     }
 
+    private func playSilence() throws {
+        let fmt = engine.mainMixerNode.outputFormat(forBus: 0)
+        if player.engine == nil { engine.attach(player) }
+        engine.connect(player, to: engine.mainMixerNode, format: fmt)   // again after a change: the format may differ
+        guard let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(fmt.sampleRate)),
+              let ch = buf.floatChannelData else { throw NSError(domain: "BandProbe", code: 1) }
+        buf.frameLength = buf.frameCapacity
+        for c in 0..<Int(fmt.channelCount) { ch[c].update(repeating: 0, count: Int(buf.frameLength)) }
+        try engine.start()
+        player.scheduleBuffer(buf, at: nil, options: .loops)
+        player.play()
+    }
+
+    /// A stopped engine is a failed keep-alive by our own fault: start it again and say so in the log.
+    /// The switch stays on after a failed restart, so the next heartbeat tries again.
+    private func restartKeepAlive(_ why: String) {
+        guard keepAlive else { return }
+        mark("keep-alive restart: \(why)")
+        player.stop()
+        engine.stop()
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            try playSilence()
+            mark("keep-alive on")
+        } catch {
+            mark("keep-alive restart failed: \(error)")
+        }
+    }
+
+    private func watchAudio() {
+        let nc = NotificationCenter.default
+        nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { _ in
+            Task { @MainActor in
+                self.mark("audio engine configuration changed")
+                self.restartKeepAlive("configuration change")
+            }
+        }
+        nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { n in
+            let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor in
+                let ended = raw.flatMap(AVAudioSession.InterruptionType.init(rawValue:)) == .ended
+                self.mark(ended ? "audio interruption ended" : "audio interrupted")
+                if ended { self.restartKeepAlive("interruption ended") }
+            }
+        }
+    }
+
+    // MARK: the heartbeat (not counted): a gap between two beats is the time iOS froze the app
+
+    private func beat() {
+        let now = phoneMonoMs()
+        let (gap, frozen) = heart.beat(at: now)
+        write(["kind": "beat", "phoneMs": now, "gapMs": gap, "frozen": frozen, "phase": phase(), "app": appState(),
+               "session": session.map { "\($0.state)" } ?? "none", "inputs": inputs.map { "\($0.state)" } ?? "none",
+               "keepAlive": keepAlive ? (engine.isRunning ? "running" : "stopped") : "off"])
+        if frozen { show("· frozen \(gap / 1000) s, running again") }
+        if keepAlive, !engine.isRunning { restartKeepAlive("engine found stopped") }
+    }
+
     // MARK: where the app is
 
-    /// front = app on screen; other app = behind another app, phone unlocked; locked = protected data
-    /// gone (needs a passcode; iOS takes it away about 10 s after the lock with Face ID).
+    /// front = app on screen; inactive = on its way in or out (app switcher, Control Center, lock in progress);
+    /// other app = in the background, phone unlocked; locked = protected data gone (needs a passcode; iOS takes it
+    /// away about 10 s after the lock with Face ID). Read live at the event, never from a cached flag.
     private func phase() -> String {
-        if locked { return "locked" }
-        return UIApplication.shared.applicationState == .active ? "front" : "other app"
+        if !UIApplication.shared.isProtectedDataAvailable { return "locked" }
+        switch UIApplication.shared.applicationState {
+        case .active: return "front"
+        case .inactive: return "inactive"
+        default: return "other app"
+        }
     }
 
     private func appState() -> String {
@@ -315,15 +401,10 @@ final class Probe: ObservableObject {
             (UIApplication.willEnterForegroundNotification, "app coming to front"),
             (UIApplication.protectedDataWillBecomeUnavailableNotification, "phone locked"),
             (UIApplication.protectedDataDidBecomeAvailableNotification, "phone unlocked"),
-            (AVAudioSession.interruptionNotification, "audio interrupted"),
         ]
         for (name, note) in named {
             nc.addObserver(forName: name, object: nil, queue: .main) { _ in
-                Task { @MainActor in
-                    if name == UIApplication.protectedDataWillBecomeUnavailableNotification { self.locked = true }
-                    if name == UIApplication.protectedDataDidBecomeAvailableNotification { self.locked = false }
-                    self.mark(note)
-                }
+                Task { @MainActor in self.mark(note) }
             }
         }
     }
