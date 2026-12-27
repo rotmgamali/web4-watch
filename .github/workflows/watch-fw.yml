@@ -23,9 +23,15 @@ jobs:
       - name: Build and host tests
         run: |
           set -o pipefail
-          # PlatformIO 6.2 brings SCons 4.11 and the platform brings 4.8.1 into the same folder: with the libraries built again, one replaces the other mid-build
+          # The platform rebuilds the framework libraries, then starts a second PlatformIO of its own, which swaps SCons under a
+          # running build ("No module named SCons.Tool.FortranCommon"). So: pass 1 makes the libraries and may stop there; pass 2 uses
+          # that same second PlatformIO, with every tool settled, and must succeed. src/main.cpp will not compile without the libraries.
           python3 -m venv $WEB4_BOX_DIR/venv && $WEB4_BOX_DIR/venv/bin/pip install -q 'platformio<6.2' esptool uv
-          WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
+          export WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD)
+          sh scripts/box_build.sh > build-log-pass1.txt 2>&1 || tail -5 build-log-pass1.txt
+          grep -q "Copied compiled esp32s3 IDF libraries" build-log-pass1.txt
+          ln -sf $WEB4_BOX_DIR/pio/penv/bin/pio $WEB4_BOX_DIR/venv/bin/pio
+          sh scripts/box_build.sh 2>&1 | tee build-log.txt
       - name: Pictures
         if: matrix.name == 'u23'
         continue-on-error: true
@@ -34,7 +40,7 @@ jobs:
         if: always()
         run: |
           O=out/${{ matrix.name }}; mkdir -p $O; B=.pio/build/twatchs3_sx1262
-          cp build-log.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
+          cp build-log*.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
           cp $B/firmware.bin $O/web4-watch-${{ matrix.name }}-app.bin || true
           cp $B/firmware.factory.bin $O/web4-watch-${{ matrix.name }}-merged-0x0.bin || true
           gzip -c $B/firmware.elf > $O/web4-watch-${{ matrix.name }}.elf.gz || true
