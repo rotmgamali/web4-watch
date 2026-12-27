@@ -30,6 +30,8 @@ bool web4HwPhoneKeyboard() { fprintf(stderr, "PHONE KEYBOARD\n"); return true; }
 bool web4HwHidOn() { return true; }
 static int keyPress = -1;  // update 25: what he answered (1 Allow, 0 no), -1 nothing
 bool web4HwKeyPress(bool allow) { keyPress = allow; return true; }
+static int keyOpened;  // his press on "Allow a phone"
+void web4HwKeyOpen() { keyOpened++; }
 bool web4HwHidSet(bool on) { fprintf(stderr, "HID %s\n", on ? "on" : "off"); return true; }
 
 // Live talk's bar as web4_talk.cpp writes it, in its three states.
@@ -81,11 +83,12 @@ static void clockToStore()
 }
 // The link, as the pictures need it: a linked phone whose app answers, and every ACT acknowledged at once.
 static Web4Conn hostConn = WEB4_LINKED;
-static int pendingAck = -1;
+static int pendingAck = -1, acts;
 Web4Conn web4LinkConn() { return hostConn; }
 bool web4LinkSendAct(uint16_t seq, uint8_t, const char *, const char *)
 {
     pendingAck = seq;
+    acts++;
     return hostConn == WEB4_LINKED;
 }
 
@@ -130,12 +133,39 @@ static void tap(int x, int y)
     advance(100);
 }
 
+static int wrong;  // each is said, the pictures go on, and the run fails at its end
 static void must(bool ok, const char *what)
 {
     if (ok) return;
     fprintf(stderr, "ASK wrong: %s\n", what);
-    exit(1);
+    wrong++;
 }
+
+// Presses the button with these words, wherever its list has it.
+static void press(const char *text)
+{
+    lv_obj_t *l = NULL;
+    auto look = [&](auto &self, lv_obj_t *o) -> void {
+        if (lv_obj_check_type(o, &lv_label_class) && !strcmp(lv_label_get_text(o), text) && lv_obj_is_visible(o)) l = o;
+        for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) self(self, lv_obj_get_child(o, i));
+    };
+    for (int y = 0; y < 8 && !l; y++) {
+        look(look, lv_screen_active());
+        if (l) break;
+        fingerDown = true;  // a slow drag upward: the list scrolls under it
+        for (int k = 200; k >= 100; k -= 10) finger = {120, k}, advance(20);
+        fingerDown = false;
+        advance(400);
+    }
+    must(l, text);
+    if (!l) return;
+    lv_obj_scroll_to_view_recursive(l, LV_ANIM_OFF);
+    advance(50);
+    lv_area_t a;
+    lv_obj_get_coords(l, &a);
+    tap((a.x1 + a.x2) / 2, (a.y1 + a.y2) / 2);
+}
+static int red(int x, int y) { return fb[y * 240 + x] >> 11; }  // the last picture: gold is over 20 of 31, a plain button under 8
 
 static void snap(const char *name)
 {
@@ -411,9 +441,62 @@ int main(int argc, char **argv)
         lv_indev_set_read_cb(in, readFinger);
         web4UiShow(WEB4_SCR_WATCH);
         auto ask = [](uint32_t n) { keyPress = -1; web4UiAsk(true, n); must(web4UiCurrent() == WEB4_SCR_ASK && keyPress < 0, "not shown"); };
-        ask(304921);
+        snap("u25-watch");
+        press("Allow a phone");
+        must(keyOpened == 1 && keyPress < 0 && web4UiCurrent() == WEB4_SCR_WATCH, "the row Allow a phone");
+        snap("u25-allow-a-phone");
+        ask(304921);  // its words lie where the buttons are: gone at once
         snap("u25-ask");
-        web4UiAsk(false, 0);
+        must(red(30, 192) > 20 && red(210, 192) < 8, "No is the gold button, Allow the plain one");
+        advance(1100);
+        tap(170, 206);
+        must(keyPress == 1, "Allow under the row's words");
+        snap("u25-ask-allowed");
+        web4UiShow(WEB4_SCR_WATCH);
+        // a card answer still waits in the undo bar: it goes at once, and neither bar lies over the two buttons
+        advance(2000);
+        web4UiShow(WEB4_SCR_CARD, 1);
+        web4UiDemoUndo();
+        advance(300);
+        int before = acts;
+        ask(304921);
+        must(acts == before + 1, "the waiting card answer did not go at once");
+        snap("u25-ask-after-a-card-answer");
+        advance(1100);  // the phone's "Sent" comes during it
+        snap("u25-ask-when-sent-arrives");
+        tap(70, 206);
+        must(keyPress == 0 && web4UiCurrent() == WEB4_SCR_NEEDS, "No under a bar");
+        snap("u25-ask-sent-is-said-after");
+        advance(2000);
+        // ... and with the app gone quiet it cannot go: nothing over the buttons, the card is back, and that is said after
+        web4UiShow(WEB4_SCR_CARD, 0);
+        web4UiDemoUndo();
+        advance(300);
+        hostConn = WEB4_NO_APP;
+        advance(50);
+        before = acts;
+        int cards = web4Store.nCards;
+        ask(304921);
+        advance(1100);
+        must(acts == before && web4Store.nCards == cards + 1, "the answer that could not go: its card is not back");
+        snap("u25-ask-answer-could-not-go");
+        tap(70, 206);
+        must(keyPress == 0, "No, with the app gone quiet");
+        snap("u25-ask-not-sent-is-said-after");
+        hostConn = WEB4_LINKED;
+        advance(2000);
+        // "Open on phone" is answered during it: that page comes after the question, not over it
+        int phoneOnly = 0;
+        while (phoneOnly < web4Store.nCards && !(web4Store.cards[phoneOnly].id[0] && web4CardPhoneOnly(web4Store.cards[phoneOnly]))) phoneOnly++;
+        must(phoneOnly < web4Store.nCards, "no phone-only card in the example");
+        web4UiShow(WEB4_SCR_CARD, phoneOnly);
+        press("Open on phone");
+        ask(304921);
+        advance(1100);
+        must(keyPress < 0 && web4UiCurrent() == WEB4_SCR_ASK, "Open on phone's page answered it");
+        tap(70, 206);
+        must(keyPress == 0 && web4UiCurrent() == WEB4_SCR_PHONE, "Open on phone's page did not come after");
+        web4UiShow(WEB4_SCR_WATCH);
         ask(7);
         snap("u25-ask-leading-zeros");
         web4UiAsk(false, 0);
@@ -499,5 +582,5 @@ int main(int argc, char **argv)
     snap("demo-off-home-real-again");
     web4UiShow(WEB4_SCR_NEEDS);
     snap("demo-off-needs-you-real-again");
-    return 0;
+    return wrong ? 1 : 0;
 }

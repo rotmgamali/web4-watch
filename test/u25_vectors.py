@@ -75,6 +75,11 @@ def sealed(seq, payload):
     return f + mac(key, b"\x01", nonce, f)[:8]
 
 
+def ack(seq, result):  # the watch's answer to a HID whose seal was right
+    f = frame(8, seq, bytes([result]))
+    return f + mac(key, b"\x02", nonce, f)[:8]
+
+
 rows = [
     ("phone_private", b(phone)), ("watch_private", b(watch)), ("phone_public", phone_pub), ("watch_public", watch_pub),
     ("salt", salt), ("commit", hashlib.sha256(b"web4 commit 25" + phone_pub + salt).digest()), ("shared", z), ("h", h),
@@ -87,6 +92,9 @@ rows = [
     ("hid_home", sealed(0x0104, bytes.fromhex("01000c0c000040"))),              # consumer Menu, age 12
     ("hid_point", sealed(0x0105, bytes.fromhex("03004601fffe012cff"))),        # button 1, -2, 300, wheel -1, age 70
     ("hid_type", sealed(0xFFFF, b"\x02\x00\x00" + b"Hi there")),
+    ("ack_beat", ack(0x0103, 0)), ("ack_beat_cannot", ack(0x0103, 1)), ("ack_home", ack(0x0104, 0)),
+    ("ack_point_old", ack(0x0105, 2)), ("ack_type_full", ack(0xFFFF, 4)),
+    ("ack_wrong_seal", frame(8, 0x0104, b"\x01")),                             # unsealed: the app ignores it
 ]
 print("# PIPE.md \"Update 25\": made by test/u25_vectors.py. `name hex`. The keys are RFC 5903's published test keys.")
 for name, value in rows:
