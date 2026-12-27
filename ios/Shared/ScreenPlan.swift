@@ -36,7 +36,7 @@ enum ScreenPlan {
             case .wide: scale = lens / w
             }
         }
-        let even = { (n: Double) in max(2, Int((n * min(scale, 1) / 2).rounded()) * 2) }
+        let even = { (n: Double) in max(2, Int((n * min(scale, 1) * shrink / 2).rounded()) * 2) }
         return (even(w), even(h))
     }
 
@@ -84,10 +84,10 @@ enum LensWord: Equatable {
 /// its own megabyte of buffer (20 s at 400 kbps), so its count cannot keep pictures from queueing: the lens says "a <time>"
 /// for each picture it gets, and one is made only while the oldest unanswered one is no more than 100 ms over the best trip.
 struct RoadMeter {
-    static let slack = 100.0, least = 300, most = 600, shrinks = [1, 0.75, 0.5]
+    static let slack = 100.0, least = 100, most = 600, shrinks = [1, 0.75, 0.5]
     private(set) var out: [(time: Double, sent: Double, bytes: Int)] = []
     private(set) var best = 150.0   // ms, a first guess that the first answer replaces
-    private(set) var kbps = 450
+    private(set) var kbps = 300
     private(set) var step = 0
     var shrink: Double { RoadMeter.shrinks[step] }
     private var known = false
@@ -103,6 +103,7 @@ struct RoadMeter {
 
     /// A picture was due and the road was not free. One due picture is asked for several times; it counts once (true).
     mutating func hold(at now: Double) -> Bool {
+        guard now - lastHold >= ScreenBeat.gap else { return false }
         lastHold = now
         held += 1
         return true
@@ -121,8 +122,19 @@ struct RoadMeter {
     /// Once a second. Pictures held: ask for a little less than what the lens really got. None held: a little more, and only
     /// by a hair near the rate that last failed. Two seconds under 24 pictures: smaller ones, until the road carries a quarter more than failed.
     mutating func second() -> Int {
-        if held * 5 > made + held { kbps = max(RoadMeter.least, kbps * 3 / 4) }
-        else if held == 0, made > 10 { kbps = min(RoadMeter.most, kbps + 25) }
+        let due = made + held
+        if due >= 15, held * 10 > due {   // fewer is a screen that hardly moved: it says nothing about the road
+            wall = bad > 0 ? max(wall, Double(kbps)) : Double(kbps)
+            kbps = max(RoadMeter.least, min(kbps, answered > 0 ? answered * 8 / 1250 : kbps / 2))
+            good = 0
+            bad = held * 5 > due ? bad + 1 : 0
+            if bad >= 2, step < RoadMeter.shrinks.count - 1 { step += 1; shrunkAt = wall; bad = 0 }
+        } else if held == 0, made > 10 {
+            kbps = min(RoadMeter.most, kbps + ((wall * 0.85..<wall * 1.15).contains(Double(kbps)) ? 4 : max(10, kbps / 16)))
+            good += 1
+            bad = 0
+            if step > 0, good >= 5, Double(kbps) >= shrunkAt * 1.25 { step -= 1; good = 0 }
+        }
         made = 0; held = 0; answered = 0
         return kbps
     }

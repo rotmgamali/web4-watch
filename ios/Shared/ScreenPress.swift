@@ -70,7 +70,8 @@ final class ScreenPress {
     func back(_ out: Out?, broken: Bool, needsKey: Bool, run: Int) {
         guard run == self.run else { return }
         inside -= 1
-        pressed?(out, false)
+        if broken { drop() }
+        pressed?(out, needsKey || broken)
     }
 
     private static func unpack(_ s: CMSampleBuffer, time: Double, turn: Int) -> Out? {
@@ -115,12 +116,13 @@ final class ScreenPress {
     private func rate() {
         guard let encoder else { return }
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: kbps * 1000))
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: [kbps * 1000 / 8, 1] as CFArray)   // bytes, in a quarter second: one large picture may not hold up the road for longer
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: [kbps * 1000 / 8 / 4, 0.25] as CFArray)   // bytes, in a quarter second: one large picture may not hold up the road for longer
     }
 
     func drop() {
         if let encoder { VTCompressionSessionInvalidate(encoder) }
         encoder = nil; pool = nil; last = nil; width = 0; height = 0
+        inside = 0; run += 1   // it may never call back for what was inside
     }
 
     deinit { drop() }

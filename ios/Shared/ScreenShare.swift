@@ -42,6 +42,8 @@ final class ScreenShare {
                 switch heard {
                 case .offer(let o): self.meet(o); self.listen()
                 case .nothing: self.listen()
+                case .unreached where self.peer?.open != true && ScreenShare.now() - self.reached >= self.patience:
+                    self.finish("Lily could not be reached for a minute, so your screen is no longer shared. If her web address changed, open Web4 Relay, press Disconnect from Lily and connect again.")
                 case .unreached: self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.listen() }
                 case .forgotten: self.finish("Lily no longer knows this phone. Open Web4 Relay, press Disconnect from Lily and connect again.")
                 }
@@ -104,6 +106,10 @@ final class ScreenShare {
             lastSecond = now
             press.kbps = road.second()
             let m = Footprint.now()
+            if m.mb >= ceiling {
+                if eased { return finish("Your phone ran short of memory for sharing its screen. Press the round button in Web4 Relay to start again.") }
+                eased = true; wantKey = true; press.drop()   // the presser and its pictures are nearly all of it
+            }
             peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(press.kbps),\"pressedPct\":\(Int(road.shrink * 100)),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
         }
         go(now)
