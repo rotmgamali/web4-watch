@@ -359,6 +359,24 @@ int main(int argc, char **argv)
     if (sendSync(4, WEB4_SYNC_EXAMPLE) != 0) return 1;  // fresh again (same handles, same line: no buzz)
     clockToStore();
 
+    // ---- update 23: the battery in words, beside the longest link text ----
+    web4UiShow(WEB4_SCR_HOME);
+    hostConn = WEB4_NO_APP;
+    struct { int8_t pct; bool cable, charging; const char *name; } BATT[] = {
+        {0, true, true, "batt-charging-0"}, {100, true, true, "batt-charging-100"}, {100, true, false, "batt-charged"},
+        {60, true, false, "batt-on-cable"}, {9, false, false, "batt-low"}};
+    for (auto &b : BATT) {
+        web4Store.battery = b.pct;
+        web4Store.onCable = b.cable;
+        web4Store.charging = b.charging;
+        web4Touch();
+        snap(b.name);
+    }
+    web4Store.battery = 82;
+    web4Store.onCable = web4Store.charging = false;
+    hostConn = WEB4_LINKED;
+    web4Touch();
+
     // ---- demo: after the serial command "demo on" ----
     web4DemoSet(true);
     web4UiShow(WEB4_SCR_HOME);

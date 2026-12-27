@@ -9,6 +9,7 @@
 #include <freertos/idf_additions.h>  // xQueueCreateWithCaps
 #include "nimble/nimble/host/include/host/ble_store.h"
 #include "web4_ancs.h"
+#include "web4_batt.h"
 #include "web4_pipe.h"
 #include "web4_logic.h"
 #include "web4_talk.h"
@@ -118,6 +119,7 @@ static HidPlay hidPlay;
 static HidHeld hidHeld;  // what the phone holds now, for the let-go and a release's play
 static uint32_t hidSent, hidLate, hidRefused, hidKept, hidLetGo;
 static int hidBatt = -1;
+static bool lowPower;  // battery under 5%
 static bool hidOff;  // NVS web4hid "off": the phone keyboard and pointer switched off on the Watch screen (no HID services)
 
 static void push(QueueHandle_t q, const uint8_t *b, size_t n)
@@ -127,6 +129,7 @@ static void push(QueueHandle_t q, const uint8_t *b, size_t n)
     memcpy(c.b, b, c.len);
     c.at = millis();
     if (xQueueSend(q, &c, 0) != pdTRUE) rxDropped++;
+    web4WakeLoop();
 }
 
 // ---------- radio callbacks (NimBLE's task) ----------
@@ -149,12 +152,14 @@ class ServerCb : public NimBLEServerCallbacks {
         pairedOn = BLE_HS_CONN_HANDLE_NONE;
         confirmedOn = BLE_HS_CONN_HANDLE_NONE;
         restartAdv = true;
+        web4WakeLoop();
         Serial.printf("BLE disconnected reason=%d\n", reason);
     }
     void onMTUChange(uint16_t m, NimBLEConnInfo &) override
     {
         mtu = m;
         mtuChanged = true;  // bleLoop pings again at once: the first PING may have gone before the app listened
+        web4WakeLoop();
     }
     // Must 1 of the v1c and v1d reads: a KeyboardOnly peer gets passkey entry with the watch as the displaying side.
     // No static passkey is set, so NimBLE asks here on every attempt: a fresh random one, never shown, so a wrong
@@ -170,6 +175,7 @@ class ServerCb : public NimBLEServerCallbacks {
         pairConn = ci.getConnHandle();
         pairPin = pin;
         pairPending = true;
+        web4WakeLoop();
     }
     void onAuthenticationComplete(NimBLEConnInfo &ci) override
     {
@@ -184,6 +190,7 @@ class ServerCb : public NimBLEServerCallbacks {
         authPaired = pairedOn == authConn;
         authPressed = confirmedOn == authConn;
         authDone = true;
+        web4WakeLoop();
     }
 };
 
@@ -273,11 +280,24 @@ void bleConfirm(bool yes)
     web4OnPairPrompt(0);
 }
 
+// One bond, or with null all of them. Advertising stops first (FAULTS 554): NimBLE answers "busy" and keeps an iPhone's
+// bond while the watch advertises, which it always does with no phone on the link. bleLoop starts it again.
+static bool dropBond(const NimBLEAddress *one)
+{
+    NimBLEDevice::stopAdvertising();
+    bool ok = one ? NimBLEDevice::deleteBond(*one) : NimBLEDevice::deleteAllBonds();
+    if (conn == BLE_HS_CONN_HANDLE_NONE) restartAdv = true;
+    return ok;
+}
+
 void bleForget()
 {
     if (!bleUp) return;
+    int before = NimBLEDevice::getNumBonds();
     if (conn != BLE_HS_CONN_HANDLE_NONE) server->disconnect(conn);
-    Serial.printf("BLE forget bonds_deleted=%s\n", NimBLEDevice::deleteAllBonds() ? "yes" : "no");
+    bool ok = dropBond(nullptr);
+    int after = NimBLEDevice::getNumBonds();  // counted, not assumed
+    Serial.printf("BLE forget %s bonds_before=%d bonds_after=%d\n", ok && !after ? "ok" : "fail", before, after);
 }
 
 // ---------- the pipe ----------
@@ -313,6 +333,11 @@ static uint8_t hidTake(const PipeFrame &f, uint8_t src, uint32_t held)
 {
     HidCmd c;
     if (!web4PipeHid(f, c)) return HID_ACK_BAD;
+    // Battery under 5%: no pointer. A point goes in as a release only, so no finger is left down; a glide is refused.
+    if (lowPower && web4HidReportId(c) == HID_RID_MOUSE && !web4HidReleaseOnly(c)) {
+        hidRefused++;
+        return HID_ACK_REFUSED;
+    }
     bool kept;  // a refused point that still lowers buttons went in as a release (must 3: a release is never lost)
     // linked: refused (1) when the phone has not subscribed to that report: it would drop it unseen
     uint8_t a = web4HidAdmit(hidGate[src], hidQ, c, f.seq, held, millis(), bleLinkHeld() && subscribed(conn, hidIn[web4HidReportId(c)]), kept);
@@ -516,12 +541,14 @@ static void ancsStart()
     auto onNs = [](NimBLERemoteCharacteristic *, uint8_t *d, size_t n, bool) {
         if (!web4AncsKeep(d, n)) return;
         if (xQueueSend(nsQ, d, 0) != pdTRUE) ancsDropped++;
+        web4WakeLoop();
     };
     auto onDs = [](NimBLERemoteCharacteristic *, uint8_t *d, size_t n, bool) {
         Chunk c;
         c.len = n > sizeof(c.b) ? sizeof(c.b) : n;
         memcpy(c.b, d, c.len);
         if (xQueueSend(dsQ, &c, 0) != pdTRUE) ancsDropped++;
+        web4WakeLoop();
     };
     // Data Source first, so no reply can arrive before we listen for it.
     if (!ns || !ds || !ancsCp || !ds->subscribe(true, onDs) || !ns->subscribe(true, onNs)) {
@@ -731,8 +758,8 @@ void bleLoop()
             // disconnect path re-advertises. Only a bond made on it without his press goes (smooth read, must 1):
             // his phone's stored bond reconnecting has no pairing on the link, so it is never touched.
             if (drop) {
-                NimBLEDevice::deleteBond(authAddr);
-                Serial.println("BLE bond_deleted why=new_bond_without_press link=gone");
+                bool ok = dropBond(&authAddr);
+                Serial.printf("BLE bond_deleted=%s why=new_bond_without_press link=gone\n", ok ? "yes" : "no");
             }
         } else if (keep) {
             encrypted = true;
@@ -751,7 +778,7 @@ void bleLoop()
             // (Just Works, or one made on this link that his press did not confirm): his phone's bond is never
             // deleted by a failed or dropped attempt.
             encrypted = false;
-            if (drop) NimBLEDevice::deleteBond(authAddr);
+            if (drop) dropBond(&authAddr);
             server->disconnect(authConn);
             if (authFails < 5) authFails++;
             advHoldUntil = millis() + (authFails < 5 ? 1000u << authFails : 30000u);
@@ -803,7 +830,25 @@ void bleLoop()
     }
 }
 
-int bleBonds() { return bleUp ? NimBLEDevice::getNumBonds() : 0; }
+bool bleWorking() { return hidPlay.busy() || hidQ.count || hidHeld.any() || burstLeft; }
+void bleLowPower(bool on) { lowPower = on; }
+
+// Every wait bleLoop itself keeps, so the sleeping loop is back in time for it. News from the phone wakes it at once.
+uint32_t bleDueMs()
+{
+    uint32_t now = millis(), due = 5000;
+    if (!bleUp) return due;
+    auto by = [&](uint32_t at) {
+        uint32_t ms = web4MsTo(at, now);
+        if (ms < due) due = ms;
+    };
+    if (restartAdv) by(advHoldUntil);
+    if (fastAdv && conn == BLE_HS_CONN_HANDLE_NONE) by(fastUntil + 1);
+    if (busy && conn != BLE_HS_CONN_HANDLE_NONE) by(busyUntil + 1);
+    if (busyAskedAt) by(busyAskedAt + 3001);
+    if (bleLinkHeld()) by(pingAt + PING_EVERY_MS);
+    return due;
+}
 
 // For an update's download: no advertising, no link, no ANCS, and NimBLE's memory (host and controller) handed back,
 // so the image's secure connection has room (v1c could not open it beside Bluetooth). Only a restart brings
@@ -853,7 +898,6 @@ bool bleQuiet()
     Serial.println(released ? "BLE quiet link=closed nimble=released" : "BLE quiet link=closed nimble=deinit_failed");
     return released;
 }
-void bleWake() { if (conn == BLE_HS_CONN_HANDLE_NONE) restartAdv = true; }
 
 Web4Conn web4LinkConn()
 {

@@ -29,6 +29,8 @@ $CXX -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/logi
 $CXX -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/u20_test.cpp -o "$W/u20_test" && "$W/u20_test"
 # update 21's HID parser, wall and reports (test/u21_test.cpp says how its red run was made)
 $CXX -std=c++17 -I src test/u21_test.cpp -o "$W/u21_test" && "$W/u21_test"
+# update 23's battery rules and its record in flash
+$CXX -std=c++17 -I src test/u23_test.cpp -o "$W/u23_test" && "$W/u23_test"
 
 IMG=.pio/build/twatchs3_sx1262/firmware.factory.bin  # merged 0x0 image, written by the platform
 "$W/venv/bin/python" - "$IMG" <<'EOF'

@@ -6,6 +6,7 @@
 #include "web4_ui.h"
 #include "web4_art.h"
 #include "web4_logic.h"
+#include "web4_batt.h"
 #include "web4_sync.h"  // the two pages' counts and the pressed cards (update 20)
 
 #define C_BG lv_color_hex(0x16161F)
@@ -889,12 +890,12 @@ static void rebuild()
     Web4Conn hc = s.conn == WEB4_LINKED && s.overdue ? WEB4_NO_APP : s.conn;
     lv_color_t dc = hc == WEB4_LINKED ? C_GREEN : hc == WEB4_NO_APP ? C_GOLDL : C_RED;
     lv_obj_set_style_text_color(homeDot, dc, 0);
-    snprintf(t, sizeof(t), "%s%s", hc == WEB4_LINKED ? "Linked" : hc == WEB4_NO_APP ? "Open the phone app" : "No connection",
+    snprintf(t, sizeof(t), "%s%s", hc == WEB4_LINKED ? "Linked" : hc == WEB4_NO_APP ? "Open phone app" : "No connection",
              s.demo ? "  demo" : "");
     setText(homeConn, t);
-    if (s.battery >= 0) snprintf(t, sizeof(t), "%s%d%%", s.charging ? LV_SYMBOL_CHARGE " " : "", s.battery);
-    else snprintf(t, sizeof(t), "no battery");
+    web4BattText(t, sizeof(t), s.battery, s.onCable, s.charging);
     setText(homeBatt, t);
+    lv_obj_set_style_text_color(homeBatt, s.battery >= 0 && s.battery < WEB4_LOW_PCT && !s.onCable ? C_RED : C_SEC, 0);
     setText(homeTime, s.clock[0] ? s.clock : "--:--");
     setText(homeDate, s.date);
     uint32_t waiting = web4WaitingShown(s);  // the door's count (her Home and Inbox), less the cards he just pressed

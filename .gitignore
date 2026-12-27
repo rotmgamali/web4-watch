@@ -1,2 +1,5 @@
 .pio/
 .vscode/
+sdkconfig*
+.dummy/
+managed_components/

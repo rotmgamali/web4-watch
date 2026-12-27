@@ -9,10 +9,11 @@ bool blePairPending();          // six digits are on the screen, waiting for the
 void bleConfirm(bool yes);      // the side button said yes (or the 30 s ran out)
 bool bleLinkHeld();             // connected, encrypted, authenticated (digits confirmed) and bonded
 bool bleAlive();                // advertising or connected: part of "healthy" for the update rollback
-void bleForget();               // delete every bond and drop the link
+void bleForget();               // delete every bond and drop the link; the line says how many were left
 bool bleQuiet();                // for an update's download: Bluetooth off and its memory freed until restart; false if NimBLE was kept
-int bleBonds();                 // phones bonded to this watch
-void bleWake();                 // after a light sleep: advertise again
+bool bleWorking();              // a glide, typing, a held key or a burst is going out: full speed
+uint32_t bleDueMs();            // how long the loop may sleep before Bluetooth needs it (at most 5 s)
+void bleLowPower(bool on);      // battery under 5%: no pointer movement (a release still goes)
 String bleText();               // for the Watch screen
 void bleSelfTest();             // one SELFTEST line
 void bleHidSelfTest();          // update 21: the SELFTEST hid line
@@ -34,6 +35,8 @@ struct TalkState;
 void web4OnTalk(const TalkState &t);          // TALK = 11 from the phone (web4_talk.cpp)
 void web4OnTalkClosed(uint8_t reason);        // the phone sent CLOSE on the talk stream (web4_talk.cpp)
 
+// From any task, defined in main.cpp: Bluetooth has news, so a sleeping loop runs now.
+void web4WakeLoop();
 // Called by bleLoop, defined in main.cpp.
 void web4OnPairPrompt(uint32_t pin);  // 0 when the prompt is over
 // (the notification and the pipe's ACK and LINE go to the backend: web4_store.h)

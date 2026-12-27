@@ -154,6 +154,7 @@ struct Web4Store {
     char date[32];         // "Friday 18 December"
     int8_t battery;        // percent, -1 no battery (the power chip reads none)
     bool charging;
+    bool onCable;          // USB power is in, charging or full
     char sys[480];         // the Watch screen: version, Bluetooth, Wi-Fi, updates (main.cpp)
     // bumped by web4Touch() on every change
     uint32_t version;

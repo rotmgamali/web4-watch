@@ -371,3 +371,16 @@ Built in the watch (`watch/fw-update-21-hid`, on update 20), not in any app. Des
    across every restart. The watch restarts to apply it: with it off there are no HID services and no 0x1812 in the
    advertisement, and the next start indicates Service Changed so the bonded phone reads the services again. The
    serial line answers `HID src=watch usage= sent=`; `SELFTEST hid` adds `on= kept= letgo=`.
+
+## Update 23 (watch firmware 0.8.0, seq 23): the battery
+
+Nothing on the wire changes: the same frames, the same idle link (300-315 ms, latency 4, 6 s) and the same `PING` every
+15 s, which is also what wakes the app in the background.
+
+1. **A sleeping watch answers as before.** With its screen dark on battery the chip sleeps between Bluetooth events, the
+   link held. A write from the phone wakes it at the next event the watch listens to: up to 1.6 s on the idle link, as
+   in update 21, then 15-30 ms once either side has work.
+2. **Under 5% battery** a type 14 point goes in as a release only and a glide is refused (`ACK` 1); keys and typing go on.
+3. **Serial:** `batt` prints the battery record kept in flash (one line each 10 minutes on battery), the latest stretch
+   added up, and what holds the chip awake. `t` adds `SELFTEST sleep`. `f` answers `BLE forget ok|fail bonds_before=
+   bonds_after=`, counted after the delete.

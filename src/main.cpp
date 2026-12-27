@@ -15,7 +15,12 @@
 #include <esp_mac.h>
 #include <esp_task_wdt.h>
 #include <time.h>
+#include <driver/gpio.h>
+#include <esp_partition.h>
+#include <esp_pm.h>
+#include <esp_sleep.h>
 #include "web4_logic.h"
+#include "web4_batt.h"
 #include "web4_roots.h"
 #include "web4_ble.h"
 #include "web4_ota.h"
@@ -27,13 +32,16 @@
 #ifndef WEB4_GIT_SHA
 #define WEB4_GIT_SHA "unknown"
 #endif
+// The battery life rests on these (platformio.ini custom_sdkconfig): never ship an image built without them.
+#if !CONFIG_PM_ENABLE || !CONFIG_FREERTOS_USE_TICKLESS_IDLE || !CONFIG_PM_LIGHT_SLEEP_CALLBACKS || CONFIG_BT_CTRL_SLEEP_MODE_EFF != 1 || \
+    CONFIG_BT_CTRL_SLEEP_CLOCK_EFF != 1 || !CONFIG_BT_CTRL_MAIN_XTAL_PU_DURING_LIGHT_SLEEP
+#error "the framework was not rebuilt with sleep: see custom_sdkconfig in platformio.ini"
+#endif
 
 static const uint16_t CHARGE_LIMIT_MA = 125;      // maker: under 130 mA or the 470 mAh cell can be damaged
 static const uint32_t SCREEN_IDLE_MS = 15000;     // untouched this long: the screen goes dark (a tilt, a tap or the button wakes it)
 static const uint32_t TALK_DIM_MS = 20000;        // during a talk the screen never goes dark: it dims after this, the bar still readable
 static const uint8_t TALK_DIM_LEVEL = 40;
-static const uint32_t SLEEP_IDLE_MS = 60000;      // untouched this long, on battery, with no phone to keep: light sleep
-static const uint32_t LINK_GONE_MS = 600000;      // a bonded phone gone this long no longer holds the watch awake
 static const uint8_t HAPTIC_SHORT = 14;           // DRV2605 library 1: "Strong Buzz 100%"
 static const uint8_t HAPTIC_LONG = 15;            // "750 ms Alert 100%"
 static const uint32_t WAKE_IGNORE_MS = 150;       // a button click this soon after a wake is the wake itself
@@ -56,13 +64,13 @@ static uint32_t stripRows = STRIP_ROWS;
 // ---------- state ----------
 static volatile bool buttonClicked = false, tilted = false;
 static bool screenOff = false, wakeClick = false, batterySaving = false, talkDimmed = false;
-static uint32_t wakeMs = 0, secondBuzzAt = 0, linkSeenMs = 0;
+static uint32_t wakeMs = 0, secondBuzzAt = 0;
 static Web4PressDetector press;
 static lv_indev_t *touchIn;
 static lv_obj_t *sysLbl;        // over every screen: the pairing digits and update progress (v1a's)
 static void *strip[2];          // LVGL's draw strips (STRIP_ROWS); both null: the maker's PSRAM buffers stay in use
 static bool strips = false;
-static bool sysPairing = false;
+static bool sysPairing = false, sysLow = false;  // what sysLbl shows: the pairing digits, the low battery warning
 static String selftestSummary = "Self-test not run yet";
 
 // ---------- the freeze record (BRIEF-WATCH-FREEZE) ----------
@@ -230,16 +238,92 @@ static bool pmuOk = false;
 static float battMv() { return pmuOk ? instance.getBattVoltage() : 0; }  // SensorLib gives mV
 static int battPct() { return pmuOk ? (int)instance.getBatteryPercent() : -1; }
 static bool usbIn() { return !pmuOk || instance.isUsbIn(); }
+static bool usbNow = true;  // usbIn() as last read (once a second, and at once when the cable goes in)
 static bool chargingNow() { return pmuOk && instance.isCharging(); }
 // The power chip reads 0 V with the battery switched off or absent: say so rather than "0%".
 static bool hasBattery() { return battMv() > 2500; }
 static const char *yn(bool b) { return b ? "yes" : "no"; }
+
+// ---------- sleep between Bluetooth moments (update 23) ----------
+// With the screen dark, on battery and nothing going on, the watch "dozes": the loop waits on wakeSem and the chip goes
+// into light sleep by itself between Bluetooth events, the link held. One lock (full speed, which also means no sleep)
+// is held at every other time, so nothing but the dark watch behaves differently from update 21.
+static SemaphoreHandle_t wakeSem;
+static esp_pm_lock_handle_t awakeLock;
+static bool sleepOk = false, dozing = false;
+static Web4Low lowBatt;
+static volatile uint32_t sleptMs, sleeps;
+
+void web4WakeLoop() { if (wakeSem) xSemaphoreGive(wakeSem); }
+
+static esp_err_t IRAM_ATTR onSlept(int64_t us, void *)  // runs as each light sleep ends, interrupts off: counts only
+{
+    static DRAM_ATTR uint32_t rest = 0;
+    rest += (uint32_t)us;
+    sleptMs += rest / 1000;
+    rest %= 1000;
+    sleeps++;
+    return ESP_OK;
+}
+
+// The three pins that wake the chip. The maker's handlers wait for an edge, which a sleeping chip does not see: these
+// are level interrupts. Each switches itself off as it fires, and the loop puts it back once the pin has been served.
+struct WakePin {
+    uint8_t pin, mode;
+    volatile bool fired;
+    uint16_t dozeWakes;
+};
+enum { WAKE_BUTTON, WAKE_TOUCH, WAKE_TILT, WAKE_PINS };
+static WakePin wakePins[WAKE_PINS] = {{PMU_INT, ONLOW_WE}, {TP_INT, ONLOW_WE}, {SENSOR_INT, ONHIGH_WE}};
+
+static void ARDUINO_ISR_ATTR onWakePin(void *arg)
+{
+    WakePin *w = (WakePin *)arg;
+    gpio_intr_disable((gpio_num_t)w->pin);
+    w->fired = true;
+    BaseType_t higher = pdFALSE;
+    xSemaphoreGiveFromISR(wakeSem, &higher);
+    portYIELD_FROM_ISR(higher);
+}
+
+static bool wakeTaken(int i)
+{
+    WakePin &w = wakePins[i];
+    if (!w.fired) return false;
+    w.fired = false;
+    if (dozing) w.dozeWakes++;
+    return true;
+}
+
+// Dozes or not, as things stand now. Leaving costs one lock and one write to the power chip, before anything else is done.
+static void dozeCheck()
+{
+    Web4Busy b;
+    b.screenOn = !screenOff;
+    b.usb = usbNow;
+    b.wifi = WiFi.getMode() != WIFI_OFF;
+    b.talk = web4TalkLive();
+    b.pairing = blePairPending();
+    b.link = bleWorking() || secondBuzzAt;
+    bool doze = sleepOk && web4MayDoze(b);
+    if (doze == dozing) return;
+    dozing = doze;
+    if (doze) {
+        if (pmuOk) instance.powerControl(POWER_HAPTIC_DRIVER, false);
+        esp_pm_lock_release(awakeLock);
+    } else {
+        esp_pm_lock_acquire(awakeLock);
+        if (pmuOk) instance.powerControl(POWER_HAPTIC_DRIVER, true);
+        delay(1);  // the buzzer's chip answers again after 0.25 ms
+    }
+}
 
 // ---------- screen and buzz ----------
 static void wakeScreen(const char *source)
 {
     screenOff = false;
     wakeMs = millis();
+    dozeCheck();  // full speed before the first pixel
     lv_display_trigger_activity(NULL);
     if (touchIn) {
         lv_indev_enable(touchIn, true);
@@ -253,10 +337,10 @@ static void wakeScreen(const char *source)
 void web4HwBuzz(Web4Buzz p)
 {
     if (p == WEB4_BUZZ_NONE) return;
+    if (screenOff) wakeScreen("buzz");  // a buzz means "look": show what it is (first: the buzzer has no power in a doze)
     instance.setHapticEffects(p == WEB4_BUZZ_DOWN ? HAPTIC_LONG : HAPTIC_SHORT);
     instance.vibrator();
     if (p == WEB4_BUZZ_YOU) secondBuzzAt = (millis() + 300) | 1;
-    if (screenOff) wakeScreen("buzz");  // a buzz means "look": show what it is
 }
 
 static void sysShow(const char *text, bool pairing)
@@ -264,10 +348,17 @@ static void sysShow(const char *text, bool pairing)
     if (screenOff) wakeScreen(pairing ? "pair" : "update");
     lv_display_trigger_activity(NULL);
     sysPairing = pairing;
+    sysLow = false;
     lv_label_set_text(sysLbl, text);
     lv_obj_remove_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(sysLbl);
     lv_timer_handler();
+}
+
+static void sysLowHide()  // the low battery warning: gone with the screen, or on the cable
+{
+    if (sysLow) lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);
+    sysLow = false;
 }
 
 // ---------- Wi-Fi ----------
@@ -567,6 +658,7 @@ void web4HwWifiSetup()
 {
     Serial.println("EVENT wifi_setup_pressed");
     if (web4TalkLive()) Serial.println("EVENT wifi_setup_refused (a talk is on: Wi-Fi stays off)");
+    else if (lowBatt.saving) sysShow("Battery under 5%. Charge the watch first, then set up Wi-Fi.", false);
     else if (wifiState != W_PORTAL) portalStart();
 }
 
@@ -577,6 +669,18 @@ void web4HwTalkStarting()
 }
 
 void web4HwTalkEnded() { lastRetryMs = millis() - RETRY_MS; }  // saved networks are tried again at once
+
+// ---------- the battery record in flash (update 23, web4_batt.h; serial "batt") ----------
+// The last eight sectors of the maker's "ffat" partition, which this firmware never mounts (opts.initFatfs = false).
+struct BattFlash {
+    const esp_partition_t *part = nullptr;
+    size_t at(uint32_t slot) { return part->size - WEB4_BATT_N * sizeof(Web4BattRec) + slot * sizeof(Web4BattRec); }
+    bool read(uint32_t slot, Web4BattRec &r) { return part && esp_partition_read(part, at(slot), &r, sizeof(r)) == ESP_OK; }
+    bool write(uint32_t slot, const Web4BattRec &r) { return part && esp_partition_write(part, at(slot), &r, sizeof(r)) == ESP_OK; }
+    bool erase(uint32_t slot) { return part && esp_partition_erase_range(part, at(slot), WEB4_BATT_PER_SECTOR * sizeof(Web4BattRec)) == ESP_OK; }
+};
+static BattFlash battFlash;
+static Web4BattRing<BattFlash> battRing(battFlash);
 
 // ---------- self-test ----------
 static void runSelfTest()
@@ -609,8 +713,9 @@ static void runSelfTest()
     // The maker's audio set-up stays off (opts.initAudio = false): the microphone's driver exists only during a talk.
     web4TalkSelfTest();
     Serial.println("SELFTEST amp off driver=not_installed");
-    Serial.printf("SELFTEST lora %s (the maker's start-up leaves the radio in standby; v1c does not use it)\n",
-                  (probe & HW_RADIO_ONLINE) ? "standby" : "absent");
+    Serial.printf("SELFTEST lora %s (not used)\n", (probe & HW_RADIO_ONLINE) ? "asleep" : "absent");
+    Serial.printf("SELFTEST sleep %s dozing=%s sleeps=%u slept_s=%u cable=%s low_saving=%s batt_records=%u\n", sleepOk ? "ok" : "fail",
+                  yn(dozing), (unsigned)sleeps, (unsigned)(sleptMs / 1000), yn(usbNow), yn(lowBatt.saving), (unsigned)(battRing.next - 1));
 
     bool saved = savedCount > 0, joined = wifiState == W_JOINED;
     Serial.printf("SELFTEST wifi %s saved=%d joined=%s rssi=%d setup_open=%s web4=%d\n", joined ? "ok" : saved ? "fail" : "absent",
@@ -664,39 +769,125 @@ bool web4HwHidSet(bool on)
 static void deviceToStore()
 {
     static int lastPct = -2;
-    static bool lastCharging = false;
+    static bool lastCharging = false, lastCable = false;
     static char lastClock[sizeof(web4Store.clock)], lastDate[sizeof(web4Store.date)];
     // the account's zone from the last SYNC (web4_logic.h knows a few; any other is UTC and says so)
     char clock[sizeof(web4Store.clock)], date[sizeof(web4Store.date)];
     web4ClockText((int64_t)time(nullptr), web4Store.zone, clock, sizeof(clock), date, sizeof(date));
     int pct = hasBattery() ? battPct() : -1;
     bool charging = chargingNow();
-    if (!strcmp(clock, lastClock) && !strcmp(date, lastDate) && pct == lastPct && charging == lastCharging) return;
+    if (!strcmp(clock, lastClock) && !strcmp(date, lastDate) && pct == lastPct && charging == lastCharging && usbNow == lastCable) return;
     web4Copy(lastClock, clock);
     web4Copy(lastDate, date);
     lastPct = pct;
     lastCharging = charging;
+    lastCable = usbNow;
     web4Copy(web4Store.clock, clock);
     web4Copy(web4Store.date, date);
     web4Store.battery = pct >= 0 && pct <= 100 ? pct : -1;
     web4Store.charging = charging;
+    web4Store.onCable = usbNow;
     web4Touch();
 }
 
 // The Watch screen's text: what v1a showed on its Home, Phone, Wi-Fi and Power pages.
 static void sysToStore()
 {
-    float pct = battPct();
+    char batt[24];
+    web4BattText(batt, sizeof(batt), hasBattery() ? battPct() : -1, usbNow, chargingNow());
     String s = String("Version " WEB4_FW_VERSION " (") + WEB4_FW_SEQ + "), build " WEB4_GIT_SHA "\n" +
-               (hasBattery() ? String("Battery ") + String((int)pct) + "%, " + String(battMv() / 1000.0f, 2) + " V"
+               (hasBattery() ? String("Battery: ") + batt + ", " + String(battMv() / 1000.0f, 2) + " V"
                              : String("No battery (switch inside off?)")) +
-               (chargingNow() ? ", charging" : "") + "\n\nPhone: " + bleText() + "\n\nWi-Fi: " + wifiText() + "\n\n" +
+               "\n\nPhone: " + bleText() + "\n\nWi-Fi: " + wifiText() + "\n\n" +
                otaText() + "\n" + selftestSummary;
     char buf[sizeof(web4Store.sys)];
     web4Ascii(buf, sizeof(buf), s.c_str());
     if (strcmp(buf, web4Store.sys) == 0) return;
     memcpy(web4Store.sys, buf, sizeof(buf));
     web4Touch();
+}
+
+// what each record holds (the ring itself is above the self-test)
+static uint32_t battSince, battAt, battScreenMs, battLinkMs, battSleptAt;  // since the record before
+static bool battOn = false;
+
+static void battRecord(uint8_t flags)
+{
+    uint32_t now = millis(), slept = sleptMs;
+    Web4BattRec r = {};
+    bool first = flags & WEB4_BATT_FIRST;
+    time_t t = time(nullptr);
+    r.utc = t > 1700000000 ? (uint32_t)t : 0;
+    r.mv = (uint16_t)battMv();
+    r.pct = (uint8_t)battPct();
+    r.flags = flags | (bleLinkHeld() ? WEB4_BATT_PHONE : 0);
+    r.seq = WEB4_FW_SEQ;
+    if (!first) {
+        r.span = (now - battSince) / 1000;
+        r.screen = battScreenMs / 1000;
+        r.link = battLinkMs / 1000;
+        r.asleep = (slept - battSleptAt) / 1000;
+        r.touches = wakePins[WAKE_TOUCH].dozeWakes;
+        r.tilts = wakePins[WAKE_TILT].dozeWakes;
+    }
+    battSince = now;
+    battSleptAt = slept;
+    battScreenMs = battLinkMs = 0;
+    for (auto &w : wakePins) w.dozeWakes = 0;
+    if (!battRing.add(r)) Serial.println("BATT record_fail");
+}
+
+static bool battLoop()  // true as the cable goes in or out
+{
+    uint32_t now = millis(), ms = now - battAt;
+    battAt = now;
+    if (!screenOff) battScreenMs += ms;
+    if (bleLinkHeld()) battLinkMs += ms;
+    bool on = pmuOk && !usbNow;
+    if (on != battOn) {
+        battOn = on;
+        battRecord(on ? WEB4_BATT_FIRST : WEB4_BATT_LAST);
+        if (!on) sysLowHide();
+        return true;
+    }
+    if (on && now - battSince >= WEB4_BATT_EVERY_MS) {
+        battRecord(0);
+    }
+    return false;
+}
+
+// Serial "batt": every record, then the latest stretch on battery added up, then who holds the chip awake.
+static void battDump()
+{
+    Web4BattRec r;
+    unsigned n = 0;
+    for (uint32_t i = battRing.oldest(); i < battRing.next; i++) {
+        if (!battRing.get(i, r)) continue;
+        Serial.printf("BATT n=%u utc=%u seq=%u%s%s span_s=%u mv=%u pct=%u screen_s=%u asleep_s=%u link_s=%u linked=%s touch=%u tilt=%u\n",
+                      (unsigned)r.n, (unsigned)r.utc, (unsigned)r.seq, r.flags & WEB4_BATT_FIRST ? " first" : "",
+                      r.flags & WEB4_BATT_LAST ? " last" : "", r.span, r.mv, r.pct, r.screen, r.asleep, r.link,
+                      yn(r.flags & WEB4_BATT_PHONE), r.touches, r.tilts);
+        n++;
+        if (web4LoopWdtOn) feedLoopWDT();
+    }
+    Web4BattSum s;
+    if (web4BattLatest(battRing, s)) {
+        float ma = web4AvgMa(s.pctFrom, s.pctTo, s.secs, BATTERY_MAH);
+        Serial.printf("BATT latest hours=%.1f pct_from=%d pct_to=%d mv_from=%u mv_to=%u screen_min=%.1f asleep_pct=%.0f link_pct=%.0f avg_ma=%.1f%s\n",
+                      s.secs / 3600.0f, s.pctFrom, s.pctTo, s.mvFrom, s.mvTo, s.screen / 60.0f, 100.0f * s.asleep / s.secs,
+                      100.0f * s.link / s.secs, ma, ma < 0 ? " (too short or no drop yet)" : "");
+    } else {
+        Serial.println("BATT latest none (nothing on battery yet)");
+    }
+    char *locks = nullptr;
+    size_t len = 0;
+    if (FILE *f = open_memstream(&locks, &len)) {
+        esp_pm_dump_locks(f);
+        fclose(f);
+        if (locks) Serial.println(locks);
+        free(locks);
+    }
+    Serial.printf("BATT done records=%u\n", n);
 }
 
 // ---------- battery log ----------
@@ -711,6 +902,34 @@ static const int POWER_N = 480;  // 8 hours
 RTC_NOINIT_ATTR uint32_t powerMagic, powerCount;
 RTC_NOINIT_ATTR PowerSample powerLog[POWER_N];
 
+// v1a read, should 7: power off softly before the power chip's own cut at 2.6 V. Update 23: a warning under 10%, and
+// under 5% no Wi-Fi set-up and no pointer.
+static void lowStep(float mv, int pct, bool usb)
+{
+    bool was = lowBatt.saving;
+    Web4LowStep s = lowBatt.step(pct, mv, LOW_MV, usb, !sysPairing && !blePairPending() && !web4TalkLive());
+    if (was != lowBatt.saving) {
+        Serial.printf("EVENT battery_under_5 saving=%s\n", yn(lowBatt.saving));
+        bleLowPower(lowBatt.saving);
+        if (lowBatt.saving && wifiState != W_OFF) wifiOff();
+    }
+    if (s == WEB4_LOW_NONE) return;
+    char t[80];
+    if (s == WEB4_LOW_WARN) snprintf(t, sizeof(t), "Battery low\n\n%d%% left.\nPut the watch on its charger.", pct);
+    else snprintf(t, sizeof(t), "Battery empty\n\nTurning off.\nPut the watch on its charger.");
+    Serial.printf("EVENT %s mv=%.0f pct=%d\n", s == WEB4_LOW_WARN ? "battery_low" : "power_off low_battery", mv, pct);
+    sysShow(t, false);
+    sysLow = true;
+    if (s == WEB4_LOW_WARN) {
+        web4HwBuzz(WEB4_BUZZ_KNOW);
+        return;
+    }
+    battRecord(WEB4_BATT_LAST);
+    Serial.flush();
+    delay(3000);  // long enough to read
+    instance.shutdown();
+}
+
 static void powerSample()
 {
     if (powerMagic != POWER_MAGIC || powerCount > 1000000) {
@@ -723,15 +942,9 @@ static void powerSample()
     powerCount++;
     Serial.printf("POWER t=%u mv=%u pct=%u usb=%s link=%s screen=%s cpu=%u\n", (unsigned)p.s, p.mv, p.pct, yn(p.flags & 1),
                   yn(p.flags & 2), (p.flags & 4) ? "off" : "on", (unsigned)getCpuFrequencyMhz());
-    // v1a read, should 7: power off softly before the power chip's own cut at 2.6 V
-    static int low = 0;
-    low = hasBattery() && !(p.flags & 1) && p.mv < LOW_MV ? low + 1 : 0;
-    if (low >= 3) {
-        Serial.printf("EVENT power_off low_battery mv=%u\n", p.mv);
-        Serial.flush();
-        delay(200);
-        instance.shutdown();
-    }
+    // The chip's own clock runs on a rough oscillator while it sleeps: take the time from the clock chip again.
+    if (!usbNow && (instance.getDeviceProbe() & HW_RTC_ONLINE) && instance.rtc.isClockIntegrityGuaranteed()) instance.rtc.hwClockRead();
+    lowStep(p.mv, hasBattery() ? (int)p.pct : -1, p.flags & 1);
 }
 
 // Prints the log and the average current over the latest unbroken stretch on battery, link held, screen off.
@@ -784,9 +997,43 @@ static void onDeviceEvent(const DeviceEvent &event, void *)
 {
     if (event.type == POWER_EVENT && instance.getPMUEventType(event) == PMU_EVENT_KEY_CLICKED) {
         buttonClicked = true;
+    } else if (event.type == POWER_EVENT && instance.getPMUEventType(event) == PMU_EVENT_USBC_INSERT) {
+        usbNow = true;  // awake at once, so the port can answer
     } else if (event.type == SENSOR_EVENT && instance.getSensorEventType(event) == SENSOR_TILT_DETECTED) {
         tilted = true;  // the accelerometer's tilt: the nearest it has to a raise of the wrist
     }
+}
+
+// What the maker's loop() does when an interrupt line moves, for our own handlers: his event bits are private to him.
+static uint32_t touchAt;
+static void wakePinsLoop()
+{
+    if (wakeTaken(WAKE_BUTTON)) {
+        uint64_t irq = instance.pmic.irq().readStatus();  // read and cleared, so the line lets go
+        if (instance.pmic.irq().isPekeyShortPress(irq)) onDeviceEvent(DeviceEvent::power(PMU_EVENT_KEY_CLICKED), nullptr);
+        if (instance.pmic.irq().isVbusInsert(irq)) onDeviceEvent(DeviceEvent::power(PMU_EVENT_USBC_INSERT), nullptr);
+    }
+    if (wakeTaken(WAKE_TOUCH)) touchAt = millis();
+    if (wakeTaken(WAKE_TILT)) instance.loopSensor();  // reads and clears the sensor's status; a tilt comes back as an event
+}
+
+// The touch line is low while a finger is on the glass; the 50 ms covers a chip that only pulses it.
+static bool touchPoint(int16_t &x, int16_t &y)
+{
+    if (digitalRead(TP_INT) != LOW && millis() - touchAt > 50) return false;
+    TouchPoints p = instance.touch.getTouchPoints();
+    if (!p.hasPoints()) return false;
+    x = p.getPoint(0).x;
+    y = p.getPoint(0).y;
+    return true;
+}
+
+static void touchRead(lv_indev_t *, lv_indev_data_t *data)
+{
+    static int16_t x, y;
+    data->state = touchPoint(x, y) ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->point.x = x;
+    data->point.y = y;
 }
 
 static void onTouchPressed(lv_event_t *)
@@ -835,10 +1082,10 @@ static void darkTouchLoop()
 {
     if (!screenOff) return;
     int16_t x, y;
-    if (instance.getPoint(&x, &y, 1)) wakeScreen("touch");
+    if (touchPoint(x, y)) wakeScreen("touch");
 }
 
-// On battery with the screen off: Wi-Fi off and a slower processor; the Bluetooth link stays held.
+// On battery with the screen off: Wi-Fi off; the Bluetooth link stays held (the processor's rest is dozeCheck's).
 static void saveBattery(bool on)
 {
     if (on == batterySaving) return;
@@ -846,9 +1093,7 @@ static void saveBattery(bool on)
     Serial.printf("EVENT battery_saver %s\n", on ? "on" : "off");
     if (on) {
         wifiOff();
-        setCpuFrequencyMhz(80);
     } else {
-        setCpuFrequencyMhz(240);
         // Not wifiStart() here: its scan blocks the loop 2 to 4 s. wifiLoop starts Wi-Fi once the waking press's
         // double-press window has passed, and never while a talk is live (talk read, must 1 and should 9).
         lastRetryMs = millis() - RETRY_MS + WAKE_WIFI_AFTER_MS;
@@ -874,29 +1119,55 @@ static void sleepCheck()
     if (!screenOff && idle >= SCREEN_IDLE_MS) {
         screenOff = true;
         if (touchIn) lv_indev_enable(touchIn, false);
+        sysLowHide();
         instance.setBrightness(0);  // at once, as the wake (the fade held the loop 1.3 s)
         Serial.println("EVENT screen_off");
     }
-    // Light sleep stops the radio: the pen's ruling is that the link and the buzz come before battery life, so
-    // never while a phone is linked, or bonded and gone less than 10 minutes. On USB never (rescue, serial).
-    if (!screenOff || idle < SLEEP_IDLE_MS || usbIn() || wifiState == W_PORTAL || blePairPending()) return;
-    int bonds = bleBonds();
-    if (bleLinkHeld() || (bonds > 0 && millis() - linkSeenMs < LINK_GONE_MS)) return;
-    Serial.printf("EVENT sleep reason=%s\n", bonds ? "link_gone_10min" : "no_phone_bonded");
-    if (web4LoopWdtOn) disableLoopWDT();  // asleep for hours by design: not a stall
-    instance.lightSleep((WakeupSource_t)(WAKEUP_SRC_TOUCH_PANEL | WAKEUP_SRC_POWER_KEY));
-    if (web4LoopWdtOn) enableLoopWDT();
-    stepAt = millis();
-    uint64_t pins = esp_sleep_get_ext1_wakeup_status();
-    instance.getPoint(nullptr, nullptr, 0);  // drop the touch that woke us
-    bool byButton = pins & (1ULL << PMU_INT);
-    wakeScreen(byButton ? "button" : (pins & (1ULL << TP_INT)) ? "touch" : "unknown");
-    bleWake();
-    linkSeenMs = millis();  // ten more minutes for the phone to come back before the next sleep
-    if (byButton) {  // the waking press is the first click: a second one now starts a talk
-        press.click(millis());
-        wakeClick = true;
+}
+
+// Everything the sleep needs, once, at the end of setup(): the drains the maker leaves on, the wake pins, then the sleep
+// itself. If any of it is refused the watch stays awake as before and SELFTEST says so.
+static void sleepBegin()
+{
+    uint32_t probe = instance.getDeviceProbe();
+    if (probe & HW_RADIO_ONLINE) radio.sleep();  // LoRa: never used, left in standby (about 0.6 mA) by the maker's start
+    if (pmuOk) {
+        instance.powerControl(POWER_GPS, false);  // three rails for a receiver this watch does not have
+        instance.pmic.getChannel()->enable(AXP2101Channel::CH_DCDC3, false);
     }
+    if (instance.sensor) {  // only a tilt is used: every step, tap and movement would wake the chip
+        instance.sensor->enableAnyMotionDetection(SensorBMA4XX::MotionAxesConfig(0, 0, 0), false, false);
+        instance.sensor->enableTapDetector(false, false);
+        instance.sensor->enableStepDetector(false, false);
+        instance.sensor->enableStepCounter(false, 1, false);
+        instance.sensor->enableActivityRecognition(false, false);
+        instance.sensor->enableTiltDetector(true, true);
+        Wire.beginTransmission(BMA4XX_I2C_ADDR_SDO_HIGH);  // INT_LATCH (0x55) = 1: the line holds until its status is read, so a
+        Wire.write(0x55);                                  // short pulse is not lost while the chip wakes
+        Wire.write(0x01);
+        if (Wire.endTransmission() != 0) Serial.println("SLEEP tilt_latch_fail");
+        instance.loopSensor();  // whatever is pending is read off, so the line starts low
+    }
+    if (instance.hasTouch()) instance.touch.interruptPolling();  // the line stays low for as long as a finger is down
+
+    esp_pm_sleep_cbs_register_config_t cb = {};
+    cb.exit_cb = onSlept;
+    esp_pm_config_t pm = {};
+    pm.max_freq_mhz = 240;
+    pm.min_freq_mhz = 80;
+    pm.light_sleep_enable = true;
+    bool present[WAKE_PINS] = {pmuOk, instance.hasTouch(), instance.sensor != nullptr};
+    wakeSem = xSemaphoreCreateBinary();
+    sleepOk = wakeSem && esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "web4", &awakeLock) == ESP_OK &&
+              esp_pm_lock_acquire(awakeLock) == ESP_OK;
+    if (wakeSem)
+        for (int i = 0; i < WAKE_PINS; i++) {
+            if (present[i]) attachInterruptArg(wakePins[i].pin, onWakePin, &wakePins[i], wakePins[i].mode);
+            else detachInterrupt(wakePins[i].pin);
+        }
+    sleepOk = sleepOk && esp_pm_light_sleep_register_cbs(&cb) == ESP_OK && esp_sleep_enable_gpio_wakeup() == ESP_OK &&
+              esp_pm_configure(&pm) == ESP_OK;
+    Serial.printf("SLEEP ready=%s\n", yn(sleepOk));
 }
 
 // A warm restart can leave a chip on the shared I2C bus holding SDA low mid-byte; the maker's begin() then
@@ -993,7 +1264,10 @@ void setup()
         otaBlock("the screen has no strips (strips=no)");
     }
     touchIn = lv_indev_get_next(NULL);
-    if (touchIn) lv_indev_add_event_cb(touchIn, onTouchPressed, LV_EVENT_PRESSED, NULL);
+    if (touchIn) {
+        lv_indev_add_event_cb(touchIn, onTouchPressed, LV_EVENT_PRESSED, NULL);
+        lv_indev_set_read_cb(touchIn, touchRead);
+    }
 
     WiFi.persistent(false);  // the watch's own NVS namespace holds the network, nowhere else
     sntp_set_time_sync_notification_cb([](struct timeval *) { timeSynced = true; });
@@ -1021,8 +1295,12 @@ void setup()
 
     instance.setBrightness(DEVICE_MAX_BRIGHTNESS_LEVEL);
     loadCreds();
-    if (usbIn()) wifiStart();  // on the wrist Wi-Fi stays off (web4NetQuiet); a restart there must not scan
-    linkSeenMs = millis();
+    usbNow = usbIn();
+    if (usbNow) wifiStart();  // on the wrist Wi-Fi stays off (web4NetQuiet); a restart there must not scan
+    battFlash.part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_FAT, NULL);
+    battRing.begin();
+    battAt = millis();
+    sleepBegin();
     lv_timer_handler();
     runSelfTest();
     sysToStore();
@@ -1036,9 +1314,10 @@ void loop()
     static String line;
     loopStep(ST_DEVICE);
     instance.loop();
+    wakePinsLoop();
     loopStep(ST_SERIAL);
     // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds); lines ending in a
-    // newline: "ota ...", "demo on", "demo off", "speed on", "speed off", "talk test", "hid <hex>" (update 21: one HID
+    // newline: "batt" (update 23, the battery record), "ota ...", "demo on", "demo off", "speed on", "speed off", "talk test", "hid <hex>" (update 21: one HID
     // frame for the phone, PIPE.md "Update 21"). Nothing typed is ever echoed back.
     while (Serial.available()) {
         char ch = Serial.read();
@@ -1049,7 +1328,8 @@ void loop()
             else bleForget();
         } else if (ch == '\n' || ch == '\r') {
             line.trim();
-            if (line.startsWith("ota")) otaCommand(line.substring(3));
+            if (line == "batt") battDump();
+            else if (line.startsWith("ota")) otaCommand(line.substring(3));
             else if (line == "demo on") web4DemoSet(true);
             else if (line == "demo off") web4DemoSet(false);
             else if (line == "speed on") perfSet(true);  // not "perf": a 'p' first is the battery log, at once
@@ -1067,7 +1347,6 @@ void loop()
     darkTouchLoop();
     loopStep(ST_BLE);
     bleLoop();
-    if (bleLinkHeld()) linkSeenMs = millis();
     loopStep(ST_WIFI);
     wifiLoop();
 #ifdef WEB4_OTA_TEST_CRASH
@@ -1083,16 +1362,17 @@ void loop()
     loopStep(ST_SECOND);
     if (millis() - lastSecond > 1000) {
         lastSecond = millis();
+        usbNow = usbIn();
         deviceToStore();
         bleBattery(web4Store.battery);  // read by deviceToStore just now; -1 (no battery) is ignored
         if (!screenOff) sysToStore();
-        bool usb = usbIn();
+        bool usb = usbNow;
         saveBattery(screenOff && !usb && wifiState != W_PORTAL);  // also catches USB pulled out
         if (!usb && (wifiState == W_JOINING || wifiState == W_JOINED)) wifiOff();  // off the charger: no Wi-Fi (web4NetQuiet)
         otaLoop(wifiState == W_JOINED && web4NetQuiet(usb, screenOff, web4TalkLive()), usb);
     }
     loopStep(ST_POWER);
-    if (millis() - lastPower > POWER_EVERY_MS) {
+    if (battLoop() || millis() - lastPower > POWER_EVERY_MS) {
         lastPower = millis();
         powerSample();
     }
@@ -1111,5 +1391,13 @@ void loop()
     sleepCheck();
     loopStep(ST_PERF);
     perfLoop();
-    delay(screenOff ? 20 : moving ? 1 : 5);
+    dozeCheck();
+    for (auto &w : wakePins)
+        if (!w.fired) gpio_intr_enable((gpio_num_t)w.pin);  // served: listen again (at once, if its line is still held)
+    if (!dozing) {
+        delay(screenOff ? 20 : moving ? 1 : 5);
+        return;
+    }
+    xSemaphoreTake(wakeSem, pdMS_TO_TICKS(bleDueMs()));  // the chip sleeps in here; a pin or the phone ends it at once
+    stepAt = millis();  // asleep by design: not a stall
 }
