@@ -1,0 +1,1 @@
+{"permissions": {"defaultMode": "acceptEdits", "allow": ["Bash", "Edit", "Write", "MultiEdit", "Read", "Glob", "Grep", "WebFetch", "WebSearch", "NotebookEdit", "TodoWrite", "Task"]}}
