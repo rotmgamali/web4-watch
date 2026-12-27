@@ -3,6 +3,8 @@
 //   g++ -std=c++17 -I src test/u21_test.cpp -o /tmp/u21 && /tmp/u21
 // Red first: -DBASE keeps only the asserts written in update 20's names (the parser must take type 14), so the file
 // builds against update 20's headers and fails there by assertion; the rest has no update 20 names and fails to build.
+// Fix round 1 (groups 7 and 8, must 3): red is the file failing to build against fbe2fe89's headers (none of the
+// names exist there), not an assertion.
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -146,6 +148,116 @@ int main()
         assert(web4HexBytes("FF0e0001", b, sizeof(b)) == 4 && b[0] == 0xFF && b[1] == 0x0E && b[3] == 1);
         assert(web4HexBytes("FF0", b, sizeof(b)) == 0 && web4HexBytes("FG", b, sizeof(b)) == 0 && web4HexBytes("FF 0E", b, sizeof(b)) == 0);
         assert(web4HexBytes("000102030405060708", b, sizeof(b)) == 0 && web4HexBytes("", b, sizeof(b)) == 0 && web4HexBytes(nullptr, b, 8) == 0);
+    }
+    // 7. fix round 1, must 3: a release is never dropped for age, order or room (READ-WATCH-UPDATE-21.md)
+    {
+        std::string h("\xFF\x0E\x00\x05", 4);
+        HidCmd down, up, late, hover, all, key, glide;
+        assert(web4PipeHid(frame(h + std::string("\x03\x00\x00\x01\x00\x0A\x00\x00\x00", 9)), down));   // button 1, +10
+        assert(web4PipeHid(frame(h + std::string("\x03\x00\x00\x00\x00\x14\x00\x00\x00", 9)), up));     // release, +20
+        assert(web4PipeHid(frame(h + std::string("\x03\x05\xDC\x00\x00\x14\x00\x00\x00", 9)), late));   // release, age 1500
+        assert(web4PipeHid(frame(h + std::string("\x03\x05\xDC\x01\x00\x14\x00\x00\x00", 9)), hover));  // button 1, age 1500
+        assert(web4PipeHid(frame(h + std::string("\x03\x00\x00\x07\x00\x00\x00\x00\x00", 9)), all));
+        assert(web4PipeHid(frame(h + std::string("\x01\x05\xDC\x07\x00\x00\x28", 7)), key));            // Enter, age 1500
+        assert(web4PipeHid(frame(h + std::string("\x04\x05\xDC\x01\x00\x64\x00\x00\x00\x96", 10)), glide));
+        // only a point can be a release; one holding all three buttons lowers nothing
+        HidCmd t = up;
+        assert(web4HidReleaseOnly(t) && t.release && t.dx == 0 && t.dy == 0 && t.wheel == 0 && t.buttons == 0);
+        t = all;
+        assert(!web4HidReleaseOnly(t));
+        t = key;
+        assert(!web4HidReleaseOnly(t));
+        t = glide;
+        assert(!web4HidReleaseOnly(t));
+        // age: a late point goes in as a release with no movement, still answered 2; a late key or glide is dropped
+        HidGate g;
+        HidQueue q;
+        bool kept;
+        assert(web4HidAdmit(g, q, down, 1, 0, 1000, true, kept) == HID_ACK_TAKEN && !kept && q.count == 1);
+        assert(web4HidAdmit(g, q, late, 2, 0, 1010, true, kept) == HID_ACK_LATE && kept && q.count == 2);
+        assert(web4HidAdmit(g, q, key, 3, 0, 1020, true, kept) == HID_ACK_LATE && !kept && q.count == 2);
+        assert(web4HidAdmit(g, q, glide, 4, 0, 1030, true, kept) == HID_ACK_LATE && !kept && q.count == 2);
+        // order: a repeat of the release is still kept (it can only lower buttons)
+        assert(web4HidAdmit(g, q, up, 1, 0, 1040, true, kept) == HID_ACK_LATE && kept);
+        // no link, no subscription: refused, release or not (with no link the phone has let go itself)
+        assert(web4HidAdmit(g, q, late, 9, 0, 1050, false, kept) == HID_ACK_REFUSED && !kept);
+        // room: eight waiting refuse a press (4, kept only as a release with no movement), never a release; releases in a
+        // row become one, so room never runs out
+        HidQueue f;
+        HidGate g2;
+        for (int i = 0; i < HID_QUEUE; i++) assert(web4HidAdmit(g2, f, down, 10 + i, 0, 2000, true, kept) == HID_ACK_TAKEN);
+        HidCmd r3 = up;
+        r3.buttons = 3;
+        assert(web4HidAdmit(g2, f, r3, 20, 0, 2000, true, kept) == HID_ACK_FULL && kept && f.count == HID_QUEUE + 1);
+        for (int i = 0; i < 30; i++) {
+            HidCmd r = up;
+            r.buttons = i ? 0 : 2;  // the first keeps button 2 at most; the next ones lower all
+            assert(web4HidAdmit(g2, f, r, 21 + i, 0, 2000, true, kept) == HID_ACK_FULL && kept && f.count == HID_QUEUE + 1);
+            assert(f.q[(f.head + f.count - 1) % (HID_QUEUE + 1)].buttons == (i ? 0 : 2));
+        }
+        assert(web4HidAdmit(g2, f, down, 60, 0, 2000, true, kept) == HID_ACK_FULL && kept && f.count == HID_QUEUE + 1);
+        HidCmd o;
+        for (int i = 0; i < HID_QUEUE; i++) assert(f.pop(o) && !o.release && o.buttons == 1 && o.dx == 10);
+        assert(f.pop(o) && o.release && o.buttons == 0 && !o.dx && !f.pop(o));  // the merged release, last, as it came
+        assert(web4HidAdmit(g2, f, down, 61, 0, 2000, true, kept) == HID_ACK_TAKEN && !kept && f.count == 1);
+        // a release kept in its place plays after the press queued before it
+        HidQueue q2;
+        HidGate g3;
+        assert(web4HidAdmit(g3, q2, down, 70, 0, 3000, true, kept) == HID_ACK_TAKEN);
+        assert(web4HidAdmit(g3, q2, late, 71, 0, 3000, true, kept) == HID_ACK_LATE && kept);
+        assert(q2.pop(o) && !o.release && q2.pop(o) && o.release);
+        // played: the buttons held AND its own, no movement; with nothing to lower it plays nothing (a late press never lands)
+        HidPlay p;
+        HidReport r;
+        t = late;
+        web4HidReleaseOnly(t);
+        p.start(t, 1);
+        assert(p.n == 1 && p.report(r) && r.id == HID_RID_MOUSE && r.b[0] == 0 && !r.b[1] && !r.b[2] && !r.b[3] && !r.b[4] && !r.b[5]);
+        t.buttons = 2;
+        p.start(t, 3);
+        assert(p.n == 1 && p.report(r) && r.b[0] == 2);  // a partial release keeps the button still held
+        t = hover;
+        assert(web4HidReleaseOnly(t));
+        p.start(t, 0);
+        assert(!p.busy());
+        p.start(t, 1);
+        assert(!p.busy());  // button 1 is already held: nothing to lower
+        p.start(down, 0);
+        assert(p.n == 1 && p.report(r) && r.b[0] == 1 && r.b[1] == 10);  // an ordinary point is unchanged
+    }
+    // 8. fix round 1, must 3: the watch lets go by itself of anything held 1.5 s with no report
+    {
+        HidHeld k;
+        HidReport r, press;
+        assert(!k.any() && !k.letGo(r, 100000));
+        HidPlay::mouse(press, 1, 5, 0, 0);
+        k.sent(press, 1000);
+        assert(k.any() && k.buttons == 1);
+        assert(!k.letGo(r, 1000 + HID_LETGO_MS - 1));
+        assert(k.letGo(r, 1000 + HID_LETGO_MS) && r.id == HID_RID_MOUSE && r.len == 6 && !r.b[0]);
+        k.sent(r, 2500, true);
+        assert(!k.any() && !k.letGo(r, 100000));
+        // a key and a consumer key held too (a stalled press): each let go in turn, at once
+        HidReport kb, cs;
+        kb.id = HID_RID_KBD, kb.len = 8, kb.b[2] = 0x28;
+        cs.id = HID_RID_CONS, cs.len = 2, cs.b[0] = 0x40;
+        k.sent(press, 3000), k.sent(kb, 3000), k.sent(cs, 3000);
+        int n = 0;
+        while (k.letGo(r, 4500)) {
+            assert(r.len && !r.b[0] && !r.b[2]);
+            k.sent(r, 4500, true);
+            n++;
+        }
+        assert(n == 3 && !k.any());
+        // a report still going out keeps it held: no let-go while a drag moves
+        k.sent(press, 5000);
+        k.sent(press, 6400);
+        assert(!k.letGo(r, 7000) && k.letGo(r, 7900));
+        // a release report clears it
+        HidReport rel;
+        HidPlay::mouse(rel, 0, 3, 0, 0);
+        k.sent(rel, 8000);
+        assert(!k.any());
     }
 #endif
     printf("u21_test: all passed%s\n",

@@ -206,6 +206,8 @@ enum HidReportId : uint8_t { HID_RID_KBD = 1, HID_RID_CONS = 2, HID_RID_MOUSE = 
 static const size_t HID_TYPE_MAX = 200;
 static const uint16_t HID_GLIDE_MAX_MS = 5000, HID_STEP_MS = 15;  // a glide moves every 15 ms, the fastest interval asked
 static const uint32_t HID_MAX_AGE_MS = 1000;                        // older than this: dropped, never played late
+static const uint32_t HID_LETGO_MS = 1500;  // a key or button held this long with no report sent: the watch lets go itself
+static const uint8_t HID_QUEUE = 8;         // commands waiting behind the one playing (one place more kept for a release)
 static const uint8_t HID_MOD_SHIFT = 0x02;
 
 struct HidCmd {
@@ -213,6 +215,7 @@ struct HidCmd {
     uint16_t age = 0, usage = 0, ms = 0;
     int16_t dx = 0, dy = 0;
     int8_t wheel = 0;
+    bool release = false;  // a point the walls refused, kept only to lower buttons (web4HidReleaseOnly)
     char text[HID_TYPE_MAX];
 };
 
@@ -301,6 +304,62 @@ struct HidGate {
     }
 };
 
+// A point that a wall refuses (age, order or room) may still lower buttons: it is kept as a release with no movement,
+// played as the buttons then held AND its own, so it can never press anything and never leaves a finger down.
+// False for a command that cannot lower a button (a key, a type, a glide, a point holding all three).
+inline bool web4HidReleaseOnly(HidCmd &c)
+{
+    if (c.kind != HID_POINT || c.buttons == 7) return false;
+    c.dx = c.dy = 0;
+    c.wheel = 0;
+    c.release = true;
+    return true;
+}
+
+// Commands waiting in order behind the one playing: HID_QUEUE taken ones, and one place more that only a release may
+// use. A release after a release becomes one (their buttons ANDed, as each says "at most these stay down"), so the
+// last place is held by a release whenever it is used and a release is never refused for room.
+struct HidQueue {
+    HidCmd q[HID_QUEUE + 1];
+    uint8_t head = 0, count = 0;
+    bool push(const HidCmd &c)
+    {
+        HidCmd &tail = q[(head + count + HID_QUEUE) % (HID_QUEUE + 1)];
+        if (c.release && count && tail.release) {
+            tail.buttons &= c.buttons;
+            return true;
+        }
+        if (count >= HID_QUEUE + (c.release ? 1 : 0)) return false;
+        q[(head + count++) % (HID_QUEUE + 1)] = c;
+        return true;
+    }
+    bool pop(HidCmd &c)
+    {
+        if (!count) return false;
+        c = q[head];
+        head = (head + 1) % (HID_QUEUE + 1);
+        count--;
+        return true;
+    }
+};
+
+// The walls for one parsed command, then the queue. The answer is the walls' (2 late or out of order, 4 no room) even
+// when a refused point goes in as a release; kept says it did. linked: the link is held and the phone subscribed to
+// the command's report (with no link the phone has let go of everything itself).
+inline uint8_t web4HidAdmit(HidGate &g, HidQueue &q, HidCmd c, uint16_t seq, uint32_t heldMs, uint32_t now, bool linked, bool &kept)
+{
+    kept = false;
+    uint8_t a = g.check(seq, c.age, heldMs, now);
+    if (a != HID_ACK_TAKEN && !web4HidReleaseOnly(c)) return a;
+    if (!linked) return HID_ACK_REFUSED;
+    if (!c.release && !q.push(c)) {
+        if (!web4HidReleaseOnly(c)) return HID_ACK_FULL;
+        a = HID_ACK_FULL;
+    }
+    if (c.release) kept = q.push(c);  // never false: the place kept for releases
+    return a;
+}
+
 // One input report: id and its bytes as the report map lays them out (keyboard 8, consumer 2, mouse 6; little-endian).
 struct HidReport {
     uint8_t id = 0, len = 0;
@@ -311,12 +370,17 @@ struct HidReport {
 struct HidPlay {
     HidCmd c;
     uint16_t i = 0, n = 0, steps = 0;
-    void start(const HidCmd &cmd)
+    // heldButtons: the mouse buttons the phone holds now; a release plays them AND its own, or nothing if none would drop.
+    void start(const HidCmd &cmd, uint8_t heldButtons = 0)
     {
         c = cmd;
         i = 0;
         steps = c.kind == HID_GLIDE ? (c.ms / HID_STEP_MS ? c.ms / HID_STEP_MS : 1) : 0;
         n = c.kind == HID_KEY ? 2 : c.kind == HID_TYPE ? 2 * c.len : c.kind == HID_POINT ? 1 : c.kind == HID_GLIDE ? steps + 2 : 0;
+        if (c.release) {
+            n = (heldButtons & ~c.buttons) ? 1 : 0;
+            c.buttons &= heldButtons;
+        }
     }
     bool busy() const { return i < n; }
     void next() { i++; }
@@ -361,6 +425,33 @@ struct HidPlay {
             return true;
         }
         return false;
+    }
+};
+
+// What the phone holds now, from the reports sent (a key, a consumer key, mouse buttons), and the let-go: when
+// something is held and no report has gone for HID_LETGO_MS (a lost release, a stalled loop), the zero report to send.
+struct HidHeld {
+    bool kbd = false, cons = false;
+    uint8_t buttons = 0;
+    uint32_t at = 0;  // when the last report went (a let-go's own release does not move it)
+    void sent(const HidReport &r, uint32_t now, bool letGo = false)
+    {
+        bool any = false;
+        for (uint8_t k = 0; k < r.len && k < sizeof(r.b); k++) any |= r.b[k] != 0;
+        if (r.id == HID_RID_KBD) kbd = any;
+        else if (r.id == HID_RID_CONS) cons = any;
+        else if (r.id == HID_RID_MOUSE) buttons = r.b[0];
+        if (!letGo) at = now;
+    }
+    bool any() const { return kbd || cons || buttons; }
+    bool letGo(HidReport &r, uint32_t now) const
+    {
+        if (!any() || now - at < HID_LETGO_MS) return false;
+        r = HidReport();
+        if (buttons) HidPlay::mouse(r, 0, 0, 0, 0);
+        else if (kbd) r.id = HID_RID_KBD, r.len = 8;
+        else r.id = HID_RID_CONS, r.len = 2;
+        return true;
     }
 };
 
