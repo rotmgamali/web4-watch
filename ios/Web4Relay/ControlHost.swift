@@ -37,7 +37,7 @@ final class LensDoor {
     func wake() { if link == nil { open() } }
 
     private func knock(_ l: RoadLink) {
-        guard knocking.count < 8 else { return l.close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
+        if knocking.count >= 8 { knocking[0].close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
         knocking.append(l)
         l.gone = { [weak self, weak l] in
             guard let self, let l else { return }
@@ -206,7 +206,7 @@ final class ControlHost: ObservableObject {
     func ping(_ payload: Data) {
         hello = WatchHello(payload)
         let now = clock()
-        if hello != nil { (shortPing, old) = (nil, false) } else { shortPing = now; old = true }   // a new watch sends short ones too, until the link takes longer frames
+        if hello != nil { (shortPing, old) = (nil, false) } else if let s = shortPing { old = old || now - s >= 3000 } else { shortPing = now }   // a new watch sends short ones too, until the link takes longer frames
         publish()
     }
 
@@ -264,7 +264,7 @@ final class ControlHost: ObservableObject {
 
     /// "Allow phone control": the watch then asks him, with the same six digits.
     func allow() {
-        guard linkUp(), hello != nil else { return }
+        guard linkUp(), hello != nil, giving == nil else { return }
         let e = KeyExchange(seq: nextSeq())
         giving = e
         number = nil
@@ -303,9 +303,10 @@ final class ControlHost: ObservableObject {
     /// Without the phone's half the watch's is worth nothing; the next Allow replaces it. A held finger is let go while there is
     /// still a key to seal it with. shortcut: only if the radio has room at this moment, else the watch lets go by itself in 1.5 s.
     func forget() {
+        end("Phone control ended")
+        UserDefaults.standard.set(key?.id, forKey: Self.savedTaken)
         keys.delete()
         key = nil
-        end("Phone control ended")
         keyNote = nil
         publish()
     }
@@ -318,7 +319,7 @@ final class ControlHost: ObservableObject {
         guard let hello else { return old ? .old : .watch }
         if key == nil || key?.id != hello.keyid {
             let none = hello.keyid == Data(count: 4) || hello.keyid == UserDefaults.standard.data(forKey: Self.savedTaken)   // or his own, taken back here
-            return none ? .key : .key
+            return none ? .key : .other
         }
         return refused ? .watch : nil
     }
@@ -397,11 +398,11 @@ final class ControlHost: ObservableObject {
         }
         if lens {
             // the key is the app's to settle, so the page says what it says for `app`: open Web4 Relay
-            var line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key || w == .other ? Why.app : w)?.rawValue ?? "",
+            var line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key || w == .other ? Why.app : w)?.rawValue ?? "", "f": engine.notes,
                                        "m": engine.mode.rawValue, "next": engine.next.rawValue, "held": engine.held != 0,
                                        "note": engine.on ? engine.note : w.map(ControlHost.words) ?? note]
             func text() -> String? { (try? JSONSerialization.data(withJSONObject: line, options: .sortedKeys)).flatMap { String(data: $0, encoding: .utf8) } }
-            if text() == nil { line["note"] = "" }   // a long name in the note may cost him the note, never the line (30: its number)
+            if let s = text(), s.utf8.count > RoadLink.most - 30 { line["note"] = "" }   // a long name in the note may cost him the note, never the line (30: its number)
             if let s = text(), s != said || now - saidAt >= 1000 {
                 said = s
                 saidAt = now

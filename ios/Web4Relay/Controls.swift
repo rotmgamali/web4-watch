@@ -224,6 +224,7 @@ struct ControlEngine {
         pinchOver = now
         (x, y, rolled, px, py, wheel) = (0, 0, 0, 0, 0, 0)
         words = nil
+        undo = []
         note = "Phone control on"
     }
 

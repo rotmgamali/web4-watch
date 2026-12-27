@@ -34,7 +34,7 @@ struct WatchKey: Equatable {
     func vouches(for ack: Frame, nonce: Data) -> Bool {
         var f = ack
         f.payload = ack.payload.prefix(1)
-        return f.type == .ack || true
+        return ack.payload.count == 9 && ack.payload.suffix(8) == mac(Data([2]) + nonce + f.bytes).prefix(8)
     }
 
     /// The app's own keychain item (first group of its entitlements: the extension cannot read it), this device only.
@@ -46,8 +46,8 @@ struct WatchKey: Equatable {
 /// Giving the key, once: ask with a commitment, take the watch's half, show ours, then he compares the six digits and presses Allow.
 struct KeyExchange {
     enum Step: Equatable { case show(Frame, number: String), kept(WatchKey), over(String), ignored }
-    static let watchSays: [UInt8: String] = [1: "The watch said no. On the watch, open the screen named The watch and press it. Then press Allow phone control here within two minutes.", 2: "The watch waited a minute for you. Try again.",
-                                             3: "The watch could not check this phone. Try again.", 4: "Your watch may be showing this question. Wait ten seconds and try again.",
+    static let watchSays: [UInt8: String] = [1: "The watch said no. On the watch, open the screen named The watch and press Allow a phone. Then press Allow phone control here within two minutes.", 2: "The watch waited a minute for you. Try again.",
+                                             3: "The watch could not check this phone. Try again.", 4: "Your watch may be showing a question that is not from this app. Press No there. Then wait ten seconds and try again.",
                                              5: "Phone control is off on the watch. Turn it on there first, on the screen named The watch."]
     let seq: UInt16
     private let mine: P256.KeyAgreement.PrivateKey, salt: Data

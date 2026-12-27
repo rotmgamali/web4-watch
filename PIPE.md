@@ -269,7 +269,8 @@ a new port and secret each time, every message authenticated), the app (`Control
 `Controls.swift`: the engine and the sink), the watch. Nothing on it is kept for later or sent twice.
 
 - **seq** is the phone's one link counter, shared with `SYNC`, `LINE` and `TALK`, so every `ACK` names exactly one frame:
-  the sink claims the `ACK`s of the HID frames it has in flight, and the rest go to the SYNC handling as before.
+  the sink claims the `ACK`s of the HID frames it has in flight, and the rest go to the SYNC handling as before. Of those it
+  claims only a sealed one counts ("Update 25" item 3); any other is passed over, and the real one may still come.
 - **age** is written at the write itself: now minus the gesture's time on the phone's clock. HID frames wait in a queue of
   their own, taken before everything else the relay has for the watch, so a download never makes one late unseen. The page
   keeps the phone's clock itself (it asks `echo` four times a second and the extension answers at once) and stamps each
@@ -287,7 +288,7 @@ a new port and secret each time, every message authenticated), the app (`Control
   sent by words:** once typing is on, "open", "go to" and "search for" type their words and wait 3 s, from the watch's 0 to
   the last of them, for a pinch begun at least 250 ms later, which sends Return; anything else at all ends the wait. The
   flows on Command-L and Full Keyboard Access's Find are off too (`addressKey`, `findKey`).
-- **Answers:** 0 taken; 1 ends the session (the switch or the key is off on the watch, or the seal was wrong); 2, 3 and 4 are
+- **Answers:** 0 taken; 1 ends the session (phone control is off on the watch, or the phone has not subscribed); 2, 3 and 4 are
   told to him. No frame is ever sent again.
 - **A held button** (the grab) is only ever a fresh finger-down, never a move. It is reported again every 500 ms, so the
   watch's 1.5 s let-go never fires under a slow hold, even with one report lost. After 1,200 ms without a report, or when its
@@ -295,6 +296,9 @@ a new port and secret each time, every message authenticated), the app (`Control
   let-go, on the end of the session or a link, on "phone off", and after 1 s without a word of it from the page.
 - The app never sends kind 4 (glide): no part of the control map needs it (Clash Royale is tap card, tap arena).
 - The app's "Phone control from Lily" switch is off by default.
+- **An older watch** is one that sent a second short `PING`, 3 s or more after the first: a new watch sends short ones too, until the MTU rises.
+- **A `keyid` that is neither four zeros nor this app's own** (nor the one he took back here) is told to him: something else was allowed.
+- "Take back the permission" lets go of a held finger first, sealed, and then deletes the key.
 
 ## Update 25: a key of the app's own, and frame 14 on the pipe (both sides build this)
 
