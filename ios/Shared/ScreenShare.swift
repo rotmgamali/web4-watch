@@ -123,7 +123,7 @@ final class ScreenShare {
 
     private func tick() {
         let mono = phoneMonoMs()
-        appRoad?.tick(mono)   // three seconds without the page's echo: the road to the glasses broke
+        if mono - handAt > 3000 { handGone() } else { appRoad?.tick(mono) }   // three seconds without the page's echo: the road to the glasses broke
         let now = ScreenShare.now()
         if now - lastSecond >= 1000 {
             lastSecond = now

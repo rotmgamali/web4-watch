@@ -69,7 +69,7 @@ final class RoadLink {
             self.read(n + 16) { d in
                 let body = Data(d.prefix(n)), from: Side = self.side == .app ? .screen : .app
                 guard let key = self.key, let s = String(data: body, encoding: .utf8),
-                      Data(HMAC<SHA256>.authenticationCode(for: RoadLink.row(.screen, 0) + body, using: key)).prefix(16) == d.suffix(16) else { return self.close() }
+                      Data(HMAC<SHA256>.authenticationCode(for: RoadLink.row(from, self.got) + body, using: key)).prefix(16) == d.suffix(16) else { return self.close() }
                 self.got += 1
                 self.heard?(s)
                 if !self.over { self.next() }
@@ -82,7 +82,7 @@ final class RoadLink {
     func send(_ s: String) {
         let body = Data(s.utf8)
         guard let key, !over, !body.isEmpty, body.count <= RoadLink.most else { return }
-        let mac = Data(HMAC<SHA256>.authenticationCode(for: RoadLink.row(.screen, 0) + body, using: key)).prefix(16)
+        let mac = Data(HMAC<SHA256>.authenticationCode(for: RoadLink.row(side, sent) + body, using: key)).prefix(16)
         sent += 1
         c.send(content: Data([UInt8(body.count >> 8), UInt8(body.count & 0xFF)]) + body + mac, completion: .idempotent)
     }
@@ -118,7 +118,7 @@ final class AppRoad {
     func send(_ s: String) { if here { link?.send(s) } }
 
     func tick(_ now: Int64) {
-        if link != nil, now - (here ? now : tried) > AppRoad.silence { close() }
+        if link != nil, now - (here ? heard : tried) > AppRoad.silence { close() }
         if link == nil, now - tried >= 1000 { tried = now; meet() }
         if here, now - spoke >= 1000 { spoke = now; link?.send(".") }   // the glasses are still there
         if !here, now - told >= 1000 { told = now; say(AppRoad.away(now)) }
@@ -146,6 +146,6 @@ final class AppRoad {
 /// The page's clock question, answered by the extension at once; nil for anything else. Only a short line that names it is parsed.
 func handEcho(_ s: String, now: Int64) -> String? {
     guard s.utf8.count < 100, s.contains("\"echo\""), let o = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any],
-          o["k"] as? String == "echo", let e = (o["e"] as? NSNumber)?.doubleValue, e.isFinite, e < 0 else { return nil }
+          o["k"] as? String == "echo", let e = (o["e"] as? NSNumber)?.doubleValue, e.isFinite else { return nil }
     return #"{"k":"echo","e":\#(e),"p":\#(now)}"#
 }

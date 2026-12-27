@@ -147,7 +147,9 @@ struct RoadMeter {
             if trip > best + RoadMeter.slack {                           // and no faster than this
                 wall = bits / (trip - best)
                 kbps = max(RoadMeter.least, min(kbps, Int(bits / (trip - best) * 0.8)))
+                let was = step
                 shrinkToFit()
+                if step > was { failed() }
             }
         }
         best = min(trip, best + 0.1)   // creeps up, so a road that became longer is learned
