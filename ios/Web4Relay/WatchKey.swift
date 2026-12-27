@@ -46,9 +46,9 @@ struct WatchKey: Equatable {
 /// Giving the key, once: ask with a commitment, take the watch's half, show ours, then he compares the six digits and presses Allow.
 struct KeyExchange {
     enum Step: Equatable { case show(Frame, number: String), kept(WatchKey), over(String), ignored }
-    static let watchSays: [UInt8: String] = [1: "The watch said no. On the watch, open the screen named The watch and press Allow a phone. Then press Allow phone control here within two minutes.", 2: "The watch waited a minute for you. Try again.",
+    static let watchSays: [UInt8: String] = [1: "The watch said no. On the watch, open the screen named Watch, go to the bottom and press Allow a phone. Then press Allow phone control here within two minutes.", 2: "The watch waited a minute for you. Try again.",
                                              3: "The watch could not check this phone. Try again.", 4: "Your watch may be showing a question that is not from this app. Press No there. Then wait ten seconds and try again.",
-                                             5: "Phone control is off on the watch. Turn it on there first, on the screen named The watch."]
+                                             5: "Phone control is off on the watch. Turn it on there first, at the bottom of the screen named Watch."]
     let seq: UInt16
     private let mine: P256.KeyAgreement.PrivateKey, salt: Data
     private var key: WatchKey?

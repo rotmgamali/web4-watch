@@ -140,7 +140,7 @@ struct PhoneControlSection: View {
             if let why = controls.why, why != .off { Text(ControlHost.words(why)).font(.footnote) }
             if !controls.note.isEmpty { Text(controls.note).font(.footnote) }
             if controls.why == .key || controls.why == .other, !controls.asking {
-                Text("First on your watch: open the screen named The watch and press Allow a phone. Then press here within two minutes.").font(.footnote)
+                Text("First on your watch: open the screen named Watch, go to the bottom and press Allow a phone. Then press here within two minutes.").font(.footnote)
                 Button("Allow phone control") { controls.allow() }
             }
             if let n = controls.number { Text("\(n.prefix(3)) \(n.suffix(3))").font(.largeTitle.monospacedDigit()) }
