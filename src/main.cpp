@@ -34,8 +34,9 @@
 #endif
 // The battery life rests on these (platformio.ini custom_sdkconfig): never ship an image built without them.
 #if !CONFIG_PM_ENABLE || !CONFIG_FREERTOS_USE_TICKLESS_IDLE || !CONFIG_PM_LIGHT_SLEEP_CALLBACKS || CONFIG_BT_CTRL_SLEEP_MODE_EFF != 1 || \
-    CONFIG_BT_CTRL_SLEEP_CLOCK_EFF != 1 || !CONFIG_BT_CTRL_MAIN_XTAL_PU_DURING_LIGHT_SLEEP
-#error "the framework was not rebuilt with sleep: see custom_sdkconfig in platformio.ini"
+    CONFIG_BT_CTRL_SLEEP_CLOCK_EFF != 1 || !CONFIG_BT_CTRL_MAIN_XTAL_PU_DURING_LIGHT_SLEEP || \
+    !CONFIG_SPIRAM_BOOT_HW_INIT || !CONFIG_SPIRAM_BOOT_INIT || !CONFIG_SPIRAM_PRE_CONFIGURE_MEMORY_PROTECTION || !CONFIG_SPIRAM_IGNORE_NOTFOUND
+#error "the framework was not rebuilt with sleep and the early PSRAM start: see custom_sdkconfig in platformio.ini"
 #endif
 
 static const uint16_t CHARGE_LIMIT_MA = 125;      // maker: under 130 mA or the 470 mAh cell can be damaged
@@ -83,6 +84,7 @@ static const char *const STEP_NAMES[ST_N] = {"device", "serial", "button", "dark
 static const uint32_t LOOP_WDT_MS = 30000, STALL_MS = 300, STEP_MAGIC = 0x57345354;  // "W4ST"
 RTC_NOINIT_ATTR static uint32_t stepMagic, stepBoots, stallMaxMs, crashes;
 RTC_NOINIT_ATTR static uint8_t stepNow, stallStep, crashStep, crashReason;  // the last crash or watchdog: kept until the next
+RTC_NOINIT_ATTR static uint8_t dozeWas, dozeCrashes;  // was the chip allowed to sleep; crashes while it was, since the last cable
 static uint32_t stepAt;
 bool web4LoopWdtOn = false;  // web4_ota.cpp turns it off for a download
 static const char *stepName(uint8_t s) { return s < ST_N ? STEP_NAMES[s] : "none"; }
@@ -115,15 +117,18 @@ static void bootRecord()
         crashes = 0;
         crashReason = 0;
         crashStep = ST_N;
+        dozeWas = dozeCrashes = 0;
     }
     if (crash) {
+        if (dozeWas == 1 && dozeCrashes < 255) dozeCrashes++;
         crashes++;
         crashReason = (uint8_t)r;
         crashStep = kept ? stepNow : ST_N;
     }
-    Serial.printf("BOOT reason=%d boots=%u last_step=%s worst_stall_ms=%u worst_step=%s crashes=%u last_crash_reason=%u last_crash_step=%s\n",
+    Serial.printf("BOOT reason=%d boots=%u last_step=%s worst_stall_ms=%u worst_step=%s crashes=%u last_crash_reason=%u last_crash_step=%s doze_crashes=%u\n",
                   (int)r, (unsigned)stepBoots, kept ? stepName(stepNow) : "none", kept ? (unsigned)stallMaxMs : 0u,
-                  kept ? stepName(stallStep) : "none", (unsigned)crashes, (unsigned)crashReason, stepName(crashStep));
+                  kept ? stepName(stallStep) : "none", (unsigned)crashes, (unsigned)crashReason, stepName(crashStep), (unsigned)dozeCrashes);
+    dozeWas = 0;
     stepMagic = STEP_MAGIC;
     stepNow = stallStep = ST_N;
     stallMaxMs = 0;
@@ -305,9 +310,12 @@ static void dozeCheck()
     b.talk = web4TalkLive();
     b.pairing = blePairPending();
     b.link = bleWorking() || secondBuzzAt;
+    if (usbNow) dozeCrashes = 0;
+    b.dozeCrashes = dozeCrashes;
     bool doze = sleepOk && web4MayDoze(b);
     if (doze == dozing) return;
     dozing = doze;
+    dozeWas = doze;
     if (doze) {
         if (pmuOk) instance.powerControl(POWER_HAPTIC_DRIVER, false);
         esp_pm_lock_release(awakeLock);
@@ -714,8 +722,8 @@ static void runSelfTest()
     web4TalkSelfTest();
     Serial.println("SELFTEST amp off driver=not_installed");
     Serial.printf("SELFTEST lora %s (not used)\n", (probe & HW_RADIO_ONLINE) ? "asleep" : "absent");
-    Serial.printf("SELFTEST sleep %s dozing=%s sleeps=%u slept_s=%u cable=%s low_saving=%s batt_records=%u\n", sleepOk ? "ok" : "fail",
-                  yn(dozing), (unsigned)sleeps, (unsigned)(sleptMs / 1000), yn(usbNow), yn(lowBatt.saving), (unsigned)(battRing.next - 1));
+    Serial.printf("SELFTEST sleep %s dozing=%s sleeps=%u slept_s=%u cable=%s low_saving=%s batt_records=%u doze_crashes=%u\n", sleepOk ? "ok" : "fail",
+                  yn(dozing), (unsigned)sleeps, (unsigned)(sleptMs / 1000), yn(usbNow), yn(lowBatt.saving), (unsigned)(battRing.next - 1), (unsigned)dozeCrashes);
 
     bool saved = savedCount > 0, joined = wifiState == W_JOINED;
     Serial.printf("SELFTEST wifi %s saved=%d joined=%s rssi=%d setup_open=%s web4=%d\n", joined ? "ok" : saved ? "fail" : "absent",

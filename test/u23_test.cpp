@@ -58,6 +58,11 @@ int main()
         *why[i] = true;
         assert(!web4MayDoze(b));
     }
+    Web4Busy c;
+    c.dozeCrashes = 1;
+    assert(web4MayDoze(c));
+    c.dozeCrashes = 2;
+    assert(!web4MayDoze(c));
     assert(web4MsTo(500, 400) == 100 && web4MsTo(400, 400) == 0 && web4MsTo(300, 400) == 0);
     assert(web4MsTo(50, 0xFFFFFFF0u) == 66);  // over the wrap
 

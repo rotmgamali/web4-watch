@@ -8,8 +8,9 @@
 // cable: the port must answer.
 struct Web4Busy {
     bool screenOn = false, usb = false, wifi = false, talk = false, pairing = false, link = false;  // link: a glide, typing, a burst
+    uint8_t dozeCrashes = 0;  // two crashes while it slept: awake (a short battery, not a restart loop) until the cable is in
 };
-inline bool web4MayDoze(const Web4Busy &b) { return !(b.screenOn || b.usb || b.wifi || b.talk || b.pairing || b.link); }
+inline bool web4MayDoze(const Web4Busy &b) { return !(b.screenOn || b.usb || b.wifi || b.talk || b.pairing || b.link || b.dozeCrashes >= 2); }
 
 // Milliseconds from now to at; 0 once it has come. Both are millis() readings, so the 49-day wrap is safe.
 inline uint32_t web4MsTo(uint32_t at, uint32_t now) { return (int32_t)(at - now) > 0 ? at - now : 0; }

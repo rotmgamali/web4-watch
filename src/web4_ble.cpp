@@ -229,7 +229,10 @@ static void advertise(bool fast)
     adv->stop();
     adv->setMinInterval(fast ? ADV_FAST : ADV_SLOW);
     adv->setMaxInterval(fast ? ADV_FAST : ADV_SLOW);
-    adv->start();
+    if (!adv->start()) {  // or the phone could not find the watch until a restart
+        restartAdv = true;
+        advHoldUntil = millis() + 1000;
+    }
     fastAdv = fast;
     if (fast) fastUntil = millis() + ADV_FAST_MS;
 }
