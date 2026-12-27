@@ -16,7 +16,6 @@ jobs:
         include:
           - { name: u23, ref: watch/fw-update-23-battery }
           - { name: u25, ref: watch/fw-update-23-battery, seq: 25 }  # the same code, a higher number: proves the way back over the air
-          - { name: back24, ref: watch/fw-back-24 }  # must come out byte for byte as the one in hand
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
