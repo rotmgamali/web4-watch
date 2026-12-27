@@ -14,7 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: u26, ref: watch/fw-update-26-key }
+          # u28 is u26's code under the next number (26 -> 27 -> 28 over the air); red is the commit that holds only the tests
+          - { name: u26, seq: 26, ref: 0a07ee1112142910570c70a950f22ebe6dcc7646 }
+          - { name: u28, seq: 28, ref: 0a07ee1112142910570c70a950f22ebe6dcc7646 }
+          - { name: red, seq: 26, ref: 8c4065730203969a515e399f8caf65bfc07e7b46 }
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
@@ -38,18 +41,22 @@ jobs:
           d = json.load(open(f)); t = d['packages']['tool-scons']; assert t['package-version'] == '4.40801.0', t
           t['version'] = sys.argv[1]; t['package-version'] = '4.41101.0'; json.dump(d, open(f, 'w'), indent=2); print('SCons set in', f)
           EOF
+          sed -i 's/-D WEB4_FW_SEQ=26$/-D WEB4_FW_SEQ=${{ matrix.seq }}/' platformio.ini; grep -x '    -D WEB4_FW_SEQ=${{ matrix.seq }}' platformio.ini
+          git diff --stat
           WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
       - name: If it failed, where the tools are
         if: failure()
         run: ls -la $WEB4_BOX_DIR/pio/packages $WEB4_BOX_DIR/pio/tools; find $WEB4_BOX_DIR/pio -name FortranCommon.py
       - name: Pictures
-        if: matrix.name == 'u26'
-        run: set -o pipefail; sh host/render.sh /tmp/shots 2>&1 | tail -40
+        if: ${{ !cancelled() && matrix.name != 'u28' }}
+        run: |
+          sh host/render.sh /tmp/shots > pictures-log.txt 2>&1 || { rc=$?; tail -40 pictures-log.txt; grep 'ASK wrong' pictures-log.txt; exit $rc; }
+          tail -5 pictures-log.txt
       - name: Gather
         if: always()
         run: |
           O=out/${{ matrix.name }}; mkdir -p $O; B=.pio/build/twatchs3_sx1262
-          cp build-log*.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
+          cp build-log*.txt pictures-log.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
           cp $B/firmware.bin $O/web4-watch-${{ matrix.name }}-app.bin || true
           cp $B/firmware.factory.bin $O/web4-watch-${{ matrix.name }}-merged-0x0.bin || true
           gzip -c $B/firmware.elf > $O/web4-watch-${{ matrix.name }}.elf.gz || true
