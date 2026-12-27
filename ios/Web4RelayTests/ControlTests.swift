@@ -23,7 +23,7 @@ final class ControlEngineTests: XCTestCase {
     }
 
     @discardableResult
-    private func say(_ s: String, at: Int64 = 1000) -> [HidCommand] { take(.say(s, confidence: 0.9, final: true), at: at) }
+    private func say(_ s: String, at: Int64 = 1000) -> [HidCommand] { take(.say(s, confidence: 0.9, isFinal: true), at: at) }
 
     private func down(_ at: Int64) -> [HidCommand] { take(.drag(.down, dx: 0, dy: 0), at: at) }
     private func move(_ dx: Double, _ dy: Double, _ at: Int64, age: Int64 = 20) -> [HidCommand] { take(.drag(.move, dx: dx, dy: dy), at: at, age: age) }
@@ -117,7 +117,7 @@ final class ControlEngineTests: XCTestCase {
         down(5000)
         XCTAssertEqual(move(10, 0, 5300, age: 251), [])
         XCTAssertEqual(move(10, 0, 5400, age: 250), [pt(0, 20, 0)])
-        XCTAssertEqual(take(.say("home", confidence: 0.9, final: true), at: 6000, age: 1001), [])
+        XCTAssertEqual(take(.say("home", confidence: 0.9, isFinal: true), at: 6000, age: 1001), [])
     }
 
     func testARepeatedReplayedOrOldNumberNeverActs() {
@@ -215,8 +215,8 @@ final class ControlEngineTests: XCTestCase {
     }
 
     func testOnlyTheClosedListActsUnlessTheClutchIsHeld() {
-        XCTAssertEqual(take(.say("home", confidence: 0.3, final: true), at: 1000), [])
-        XCTAssertEqual(take(.say("home", confidence: 0.9, final: false), at: 1000), [])
+        XCTAssertEqual(take(.say("home", confidence: 0.3, isFinal: true), at: 1000), [])
+        XCTAssertEqual(take(.say("home", confidence: 0.9, isFinal: false), at: 1000), [])
         XCTAssertEqual(say("I think we should go home now", at: 1100), [])
         down(2000)
         XCTAssertEqual(say("See you at six", at: 2100), [.type("See you at six")])
@@ -387,7 +387,7 @@ final class LilyRoadTests: XCTestCase {
         XCTAssertEqual(r.event(j(#"{"v":1,"sid":"k3f9","s":4185,"t":83341400,"k":"grab","ph":"move","dx":3,"dy":-2}"#), now: 5300)?.input,
                        .drag(.move, dx: 3, dy: -2))
         XCTAssertEqual(r.event(j(#"{"v":1,"sid":"k3f9","s":4186,"t":83341500,"k":"sys","a":"apps"}"#), now: 5400)?.input,
-                       .say("switch apps", confidence: 1, final: true))
+                       .say("switch apps", confidence: 1, isFinal: true))
         XCTAssertEqual(r.event(j(#"{"v":1,"sid":"z1","s":1,"t":9,"k":"press"}"#), now: 6000)?.from, "lily:z1")
         XCTAssertNil(r.event(j(#"{"v":1,"sid":"k3f9","s":4187,"t":83341600,"k":"press"}"#), now: 6100))   // an old session
         XCTAssertNil(r.event(j("{}"), now: 6200))

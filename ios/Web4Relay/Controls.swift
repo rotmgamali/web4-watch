@@ -28,7 +28,7 @@ enum ControlInput: Equatable {
     case pinch
     case drag(DragPhase, dx: Double, dy: Double)
     case back
-    case say(String, confidence: Double, final: Bool)
+    case say(String, confidence: Double, isFinal: Bool)
     case aim(x: Double, y: Double)   // absolute, 0...1 across the phone's screen (Lily's page reads the wrist's direction)
 }
 
@@ -60,6 +60,9 @@ enum HidCommand: Equatable {
         return false
     }
 
+    /// Printable ASCII, Enter and Tab: what the watch types on its US layout.
+    static func typable(_ c: UInt8) -> Bool { (c >= 0x20 && c <= 0x7E) || c == 0x0A || c == 0x09 }
+
     /// `kind(1) age(2)` then the kind's fields, big-endian; nil for anything the watch would answer 3.
     func payload(age: Int64) -> Data? {
         return nil   // red-first stub
@@ -67,12 +70,14 @@ enum HidCommand: Equatable {
         let a = be(UInt16(clamping: max(0, age)))   // stops at 0xFFFF, never wraps
         switch self {
         case .key(let page, let mods, let usage):
-            guard (page == 7 && usage <= 0x65) || (page == 0x0C && mods == 0 && (1...0x3FF).contains(usage)) else { return nil }
+            let keyboard = page == 7 && usage <= 0x65
+            let consumer = page == 0x0C && mods == 0 && usage >= 1 && usage <= 0x3FF
+            guard keyboard || consumer else { return nil }
             let bytes: [UInt8] = [1] + a + [page, mods]
             return Data(bytes + be(usage))
         case .type(let s):
             let b = Array(s.utf8)
-            guard (1...200).contains(b.count), b.allSatisfy({ (0x20...0x7E).contains($0) || $0 == 0x0A || $0 == 0x09 }) else { return nil }
+            guard (1...200).contains(b.count), b.allSatisfy(Self.typable) else { return nil }
             let head: [UInt8] = [2] + a
             return Data(head + b)
         case .point(let buttons, let dx, let dy, let w):
@@ -177,7 +182,7 @@ struct ControlEngine {
         var second = false                 // a second pinch within mergeMs: a grab if it moves
         var spoke = false                  // words were typed while it was held: its let-go presses nothing
         var ax = 0.0, ay = 0.0, stillFrom: Int64 = 0
-        var px = 0.0, py = 0.0, emitted = Int64.min
+        var px = 0.0, py = 0.0, emitted: Int64 = 0
     }
 
     private enum Undo { case keys([HidCommand]), typed(Int), opened(String?) }
@@ -229,8 +234,8 @@ struct ControlEngine {
         case .aim(let x, let y):
             guard age <= tuning.moveMaxAgeMs, x.isFinite, y.isFinite else { return [] }
             return aim(x, y, at: e.at)
-        case .say(let text, let conf, let final):
-            guard final, conf >= tuning.minConfidence else { return [] }
+        case .say(let text, let conf, let isFinal):
+            guard isFinal, conf >= tuning.minConfidence else { return [] }
             return say(text, at: e.at)
         case .drag(let phase, let rx, let ry):
             lastDragAt = now
@@ -311,7 +316,9 @@ struct ControlEngine {
             let far = max(abs(g.sx), abs(g.sy))
             if at - g.start <= tuning.flickMs {
                 if far >= tuning.flickDist {
-                    g.kind = .flick(abs(g.sx) > abs(g.sy) ? (g.sx > 0 ? .right : .left) : (g.sy > 0 ? .down : .up))
+                    let across: Dir = g.sx > 0 ? .right : .left
+                    let along: Dir = g.sy > 0 ? .down : .up
+                    g.kind = .flick(abs(g.sx) > abs(g.sy) ? across : along)
                     g.ax = g.sx; g.ay = g.sy; g.stillFrom = at
                 }
             } else if far >= tuning.tapDist {
@@ -445,7 +452,8 @@ struct ControlEngine {
             app = prev
             armedUntil = nil
             mode = prev.flatMap { appModes[$0] } ?? .navigate
-            return out(prev.map { [Keys.search] + Self.typing($0 + "\n") } ?? [Keys.home], at)
+            guard let prev else { return out([Keys.home], at) }
+            return out([Keys.search] + Self.typing(prev + "\n"), at)
         }
     }
 
@@ -470,7 +478,8 @@ struct ControlEngine {
 
     /// An absolute aim on a relative pointer: one run into the corner, then only the difference from where it should be.
     private mutating func aim(_ x: Double, _ y: Double, at: Int64) -> [HidOut] {
-        let to = Pt(x: Int((min(1, max(0, x)) * tuning.screenW).rounded()), y: Int((min(1, max(0, y)) * tuning.screenH).rounded()))
+        let cx: Double = min(1.0, max(0.0, x)), cy: Double = min(1.0, max(0.0, y))
+        let to = Pt(x: Int((cx * tuning.screenW).rounded()), y: Int((cy * tuning.screenH).rounded()))
         guard aimed else { aimed = true; return jump(to, at: at) }
         let dx = Int16(clamping: to.x - pos.x), dy = Int16(clamping: to.y - pos.y)
         pointerLast = true
@@ -561,7 +570,8 @@ struct ControlEngine {
         if w[0] == "type", w.count > 1 { return typeWords(rest(1), at: at) }
         if w.starts(with: ["search", "for"]), w.count > 2 {
             note = "Search"
-            return out(mode == .web ? [Keys.address] + Self.typing(rest(2) + "\n") : [Keys.search] + Self.typing(rest(2)), at)
+            let cmds: [HidCommand] = mode == .web ? [Keys.address] + Self.typing(rest(2) + "\n") : [Keys.search] + Self.typing(rest(2))
+            return out(cmds, at)
         }
         if w[0] == "find", w.count > 1, mode == .web { note = "Find"; return out([Keys.findInPage] + Self.typing(rest(1)), at) }
         if w.starts(with: ["go", "to"]), w.count > 2, mode == .web, rest(2).contains(".") || w.contains("dot") {
@@ -630,8 +640,10 @@ struct ControlEngine {
         return []   // red-first stub
         let ascii = s.replacingOccurrences(of: "\u{2019}", with: "'").replacingOccurrences(of: "\u{2018}", with: "'")
             .replacingOccurrences(of: "\u{201C}", with: "\"").replacingOccurrences(of: "\u{201D}", with: "\"")
-        let b = Array(ascii.utf8).filter { (0x20...0x7E).contains($0) || $0 == 0x0A || $0 == 0x09 }
-        return stride(from: 0, to: b.count, by: 200).map { .type(String(decoding: b[$0..<min($0 + 200, b.count)], as: UTF8.self)) }
+        let b = Array(ascii.utf8).filter(HidCommand.typable)
+        return stride(from: 0, to: b.count, by: 200).map { i -> HidCommand in
+            HidCommand.type(String(decoding: b[i..<min(i + 200, b.count)], as: UTF8.self))
+        }
     }
 
     /// Lowercased words without their outer punctuation; "one" to "four" as digits.
@@ -747,13 +759,13 @@ struct LilyRoad: ControlRoad {
             input = .drag(p, dx: (o["dx"] as? NSNumber)?.doubleValue ?? 0, dy: (o["dy"] as? NSNumber)?.doubleValue ?? 0)
         case "say":
             guard let text = o["text"] as? String else { return nil }
-            input = .say(text, confidence: (o["conf"] as? NSNumber)?.doubleValue ?? 0, final: o["final"] as? Bool ?? false)
+            input = .say(text, confidence: (o["conf"] as? NSNumber)?.doubleValue ?? 0, isFinal: o["final"] as? Bool ?? false)
         case "sys":
             let words = ["home": "home", "back": "back", "apps": "switch apps", "search": "search"]
             guard let w = (o["a"] as? String).flatMap({ words[$0] }) else { return nil }
-            input = .say(w, confidence: 1, final: true)
+            input = .say(w, confidence: 1, isFinal: true)
         case "undo":
-            input = .say("undo", confidence: 1, final: true)
+            input = .say("undo", confidence: 1, isFinal: true)
         case "aim":
             guard let x = (o["x"] as? NSNumber)?.doubleValue, let y = (o["y"] as? NSNumber)?.doubleValue else { return nil }
             input = .aim(x: x, y: y)
