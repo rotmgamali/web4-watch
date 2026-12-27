@@ -74,6 +74,8 @@ struct KeyExchange {
             key = WatchKey(bytes: mac("web4 key 25"))
             let n = mac("web4 number 25").prefix(4).reduce(0) { $0 << 8 | Int($1) } % 1_000_000
             return .show(frame(Data([3]) + pub + salt), number: String(format: "%06d", n))
+        case 4 where p.count >= 2 && p[1] == 4 && key != nil:
+            return .ignored   // the watch is busy with this very exchange: another app asked under its number
         case 4 where p.count >= 2 && p[1] != 0:
             return .over(KeyExchange.watchSays[p[1]] ?? "The watch said no.")
         case 4:

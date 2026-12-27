@@ -101,8 +101,10 @@ final class RoadLink {
 /// kept for later: while the app does not answer (iOS put it to sleep, or it is not running) his glasses are told so instead.
 final class AppRoad {
     static let silence: Int64 = 2500   // ms without a word from the app, which speaks every second: it is asleep
+    static let longest: Int64 = 10_000   // ms the most patient knock is given
     private let queue: DispatchQueue, pass: () -> RoadPass?, say: (String) -> Void
     private var link: RoadLink?, here = false
+    private var patience = AppRoad.silence   // ms for this knock: twice as long after each one given up, so a slow road is not cut off for ever
     private var tried = Int64.min / 2, heard: Int64 = 0, spoke: Int64 = 0, told: Int64
 
     /// Everything on `queue`. `say` is the glasses' ear.
@@ -118,7 +120,10 @@ final class AppRoad {
     func send(_ s: String) { if here { link?.send(s) } }
 
     func tick(_ now: Int64) {
-        if link != nil, now - (here ? heard : tried) > AppRoad.silence { close() }
+        if link != nil, now - (here ? heard : tried) > (here ? AppRoad.silence : patience) {
+            if !here { patience = min(patience * 2, AppRoad.longest) }
+            close()
+        }
         if link == nil, now - tried >= 1000 { tried = now; meet() }
         if here, now - spoke >= 1000 { spoke = now; link?.send(".") }   // the glasses are still there
         if !here, now - told >= 1000 { told = now; say(AppRoad.away(now)) }
@@ -131,6 +136,7 @@ final class AppRoad {
         l.heard = { [weak self] s in
             guard let self else { return }
             self.here = true
+            self.patience = AppRoad.silence
             self.heard = phoneMonoMs()
             self.say(s)
         }

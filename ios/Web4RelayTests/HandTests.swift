@@ -210,7 +210,7 @@ final class AppRoadTests: XCTestCase {
         XCTAssertTrue(heard.isEmpty)
     }
 
-    /// Everything the app says takes three seconds to arrive: more than the first knock is given, and still he gets in.
+    /// Everything the app says takes three seconds to arrive: six there and back, more than the first knocks are given, and still he gets in.
     func testASlowRoadIsGivenLongerEachTimeAndNeverBecomesNever() throws {
         let slow = try NWListener(using: .tcp), port = NWEndpoint.Port(rawValue: pass!.port)!
         var all: [NWConnection] = [], knocks: [Int64] = []
@@ -231,7 +231,8 @@ final class AppRoadTests: XCTestCase {
         slow.start(queue: .main)
         XCTAssertTrue(until(20) { (slow.port?.rawValue ?? 0) != 0 })
         _ = screen(.init(port: slow.port!.rawValue, secret: pass!.secret))
-        XCTAssertTrue(until(40) { self.changes == [true] }, "slow became never: \(knocks.count) knocks")
+        door.changed = { [unowned self] on in self.changes.append(on); if on { self.door.send("hello") } }
+        XCTAssertTrue(until(60) { self.said.contains("hello") }, "slow became never: \(knocks.count) knocks"); XCTAssertEqual(changes.last, true)
         XCTAssertGreaterThan(knocks.count, 1, "the first is given up, so a dead road is still found out soon")
     }
 

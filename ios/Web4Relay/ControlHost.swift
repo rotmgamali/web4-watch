@@ -38,7 +38,7 @@ final class LensDoor {
     func wake() { if link == nil { open() } }
 
     private func knock(_ l: RoadLink) {
-        if knocking.count >= 8 { knocking[0].close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
+        if knocking.count >= 8 { knocking[0].close() }   // any app may knock, and has ten seconds to prove itself: the oldest makes room, so his own is never the one turned away
         knocking.append(l)
         l.gone = { [weak self, weak l] in
             guard let self, let l else { return }
@@ -57,7 +57,7 @@ final class LensDoor {
             if s != "." { self.heard(s) }
         }
         l.start(on: .main)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak l] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(AppRoad.longest) / 1000) { [weak self, weak l] in   // as long as the extension gives its slowest knock
             if let self, let l, self.knocking.contains(where: { $0 === l }) { l.close() }
         }
     }
@@ -112,7 +112,7 @@ final class ControlHost: ObservableObject {
     private var key: WatchKey?
     private var hello: WatchHello?
     private var shortPing: Int64?, old = false    // the first PING without a key's fields on this link; a second one says it is an older watch
-    private var giving: KeyExchange? { didSet { if asking != (giving != nil) { asking = giving != nil } } }
+    private var giving: KeyExchange?
     private var lens = false                      // the glasses use `hand`
     private var sid: String?, past: [String] = []
     private var starting: (n: Int64, since: Int64)?
@@ -266,15 +266,17 @@ final class ControlHost: ObservableObject {
 
     /// "Allow phone control": the watch then asks him, with the same six digits.
     func allow() {
-        guard linkUp(), hello != nil, giving == nil else { return }
+        guard linkUp(), hello != nil, !asking else { return }
         let e = KeyExchange(seq: nextSeq())
         giving = e
+        asking = true
         number = nil
         keyNote = "Asking your watch..."
         post(e.ask)
         for (s, always) in [(10.0, false), (75, true)] {   // its half comes at once or not at all; his own answer has a minute
             DispatchQueue.main.asyncAfter(deadline: .now() + s) { [weak self] in
-                if let self, self.giving?.seq == e.seq, always || self.number == nil { self.over("The watch did not answer. Try again.") }
+                guard let self, self.giving?.seq == e.seq, always || self.number == nil else { return }
+                self.over(self.asking ? "The watch did not answer. Try again. If your watch shows no question, wait a minute first." : KeyExchange.watchSays[1]!)
             }
         }
     }
@@ -289,6 +291,10 @@ final class ControlHost: ObservableObject {
             number = n
             keyNote = "Your watch asks you too. Press Allow there only if it shows this same number. Any other number: press No."
             post(frame)
+        case .over(let s) where number != nil && s == KeyExchange.watchSays[1]:
+            // his own No, or an answer to another app: he may ask again at once, and until he does his Allow still counts
+            asking = false
+            keyNote = "The watch said no. If you did not press No and it still shows this same number, press Allow there. To ask again, wait ten seconds and press Allow phone control."
         case .over(let s): over(s)
         case .kept(let k):
             guard k.save(keys) else { return over("This phone could not keep the key. Try again.") }
@@ -300,7 +306,7 @@ final class ControlHost: ObservableObject {
         publish()
     }
 
-    private func over(_ s: String) { giving = nil; number = nil; keyNote = s }
+    private func over(_ s: String) { giving = nil; asking = false; number = nil; keyNote = s }
 
     /// Without the phone's half the watch's is worth nothing; the next Allow replaces it. A held finger is let go while there is
     /// still a key to seal it with. shortcut: only if the radio has room at this moment, else the watch lets go by itself in 1.5 s.

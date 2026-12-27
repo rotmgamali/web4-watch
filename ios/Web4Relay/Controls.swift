@@ -180,7 +180,7 @@ struct ControlEngine {
 
     private(set) var on = false
     private(set) var mode = ControlMode.navigate
-    private(set) var note = "" { didSet { notes += 1 } }   // the strip's line. What he typed or searched for is only ever a count here
+    private(set) var note = "" { didSet { notes += 1; noteOf = n } }   // the strip's line. What he typed or searched for is only ever a count here
     private(set) var notes = 0                // rises each time a note is set, even to the same words, so his lens says it again
     private(set) var refusal: Got?            // why the last event did nothing; nil when it acted
     private(set) var app: String?             // the app we last opened
@@ -191,6 +191,7 @@ struct ControlEngine {
 
     private var now: Int64 = 0
     private var n: Int64 = 0                  // the event being taken; 0 when nobody waits for its answer
+    private var noteOf: Int64 = 0             // the event whose doing `note` tells
     private var lastN: Int64 = 0, lastMove: Int64 = 0      // two lines of numbers: what he does, and the steps on the way
     private var lastInput: Int64 = 0
     private var pinchOver: Int64 = 0          // his last pinch ended then: one that began before is the same pinch
@@ -217,6 +218,7 @@ struct ControlEngine {
     /// A new session: its own totals, and numbers from its `begin` on. The mode, the app and the spots are his phone's, so they stay.
     mutating func start(now: Int64, after: Int64 = 0) {
         self.now = now
+        n = 0
         on = true
         (lastN, lastMove, grabOver) = (after, after, 0)
         pointerLast = false
@@ -356,9 +358,14 @@ struct ControlEngine {
 
     // MARK: what the watch did with it
 
+    /// The strip's line instead of what the event had said it did. `late` is also one the watch never answered: nobody knows.
+    private static let notTaken: [Got: String] = [.busy: "Your watch was busy. Not done", .refused: "Your watch could not do that",
+                                                  .late: "Your watch did not say yes in time. Look before you pinch", .off: "Not sent: your watch is not linked"]
+
     /// Every frame of event `n` has its answer.
     mutating func finished(_ n: Int64, _ got: Got, now: Int64) {
         self.now = now
+        if noteOf == n, let s = Self.notTaken[got] { note = s }
         if n == entered {
             entered = nil
             if got != .done { note = "Return was not sent. Say it again" }
@@ -381,7 +388,7 @@ struct ControlEngine {
         self.now = now
         n = 0
         guard held != 0 else { return [] }
-        note = "Your phone let go"
+        if !Self.notTaken.values.contains(note) { note = "Your phone let go" }   // a finger the watch never took down was not let go
         return letGo(now)
     }
 
@@ -480,7 +487,7 @@ struct ControlEngine {
         grab = nil
         guard held != 0 else { return [] }
         held = 0
-        if note == "Holding" { note = "Let go" }
+        if note == "Holding" { note = "Let go"; noteOf = 0 }   // true whatever became of the last move: the watch lets go by itself too
         return out([.release], at)
     }
 
