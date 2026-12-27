@@ -14,7 +14,7 @@ final class ScreenPress {
     private var mover: VTPixelTransferSession?
     private var encoder: VTCompressionSession?
     private var pool: CVPixelBufferPool?
-    private var width = 0, height = 0
+    private var width = 0, height = 0, clock = 0.0
     private(set) var last: CVPixelBuffer?   // what the lens was last sent, to tell a resting screen
 
     init(queue: DispatchQueue) { self.queue = queue }
@@ -53,11 +53,14 @@ final class ScreenPress {
         return true
     }
 
-    func press(_ picture: CVPixelBuffer, time: Double, key: Bool, turn: Int) -> Bool {
+    /// The presser spends its bits by its own clock, `gap` ms on from the last picture. A picture that had to wait for the road is
+    /// still one of thirty: given the real gap it would be made larger, wait longer, and the pictures would thin out to a few a second.
+    func press(_ picture: CVPixelBuffer, time: Double, key: Bool, turn: Int, gap: Double = 1000 / 30) -> Bool {
         guard let encoder else { return false }
+        clock += gap
         last = picture
         let options = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
-        let r = VTCompressionSessionEncodeFrame(encoder, imageBuffer: picture, presentationTimeStamp: CMTime(value: Int64(time * 1000), timescale: 1_000_000),
+        let r = VTCompressionSessionEncodeFrame(encoder, imageBuffer: picture, presentationTimeStamp: CMTime(value: Int64(clock * 1000), timescale: 1_000_000),
                                                 duration: .invalid, frameProperties: options, infoFlagsOut: nil) { [weak self, queue, run] status, _, sample in
             let out = status == noErr ? sample.flatMap { ScreenPress.unpack($0, time: time, turn: turn) } : nil
             queue.async { self?.back(out, broken: status != noErr, needsKey: out == nil && (key || sample != nil), run: run) }

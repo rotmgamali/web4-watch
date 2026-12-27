@@ -122,8 +122,8 @@ final class ScreenPlanTests: XCTestCase {
                     let key = meter.shrink != size, pressed = points * meter.shrink * meter.shrink
                     if key { size = meter.shrink; keys += 1 }
                     dice = dice &* 1_664_525 &+ 1_013_904_223
-                    let miss = 0.6 + 0.8 * Double(dice >> 8) / Double(1 << 24), since = min(max(now - beat.last, 1000 / 30), 200)
-                    let bytes: Double = 60 + (key ? 27.4 * pressed.squareRoot() : max(Double(meter.kbps) * 0.125 * since, 0.0028 * pressed) * miss)
+                    let miss = 0.6 + 0.8 * Double(dice >> 8) / Double(1 << 24)
+                    let bytes: Double = 60 + (key ? 27.4 * pressed.squareRoot() : max(Double(meter.kbps) * 125 / 30, 0.0028 * pressed) * miss)
                     free = max(free, now) + bytes * 8 / kbps
                     answers.append((free + trip, now)); beat.pressed(changed: true, at: now)
                     meter.sent(now, bytes: Int(bytes), key: key, at: now)

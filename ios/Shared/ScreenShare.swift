@@ -126,10 +126,11 @@ final class ScreenShare {
         let changed = !press.same(small)
         fresh = false
         guard changed || wantKey || beat.due(changed: false, at: now) else { return }
+        let gap = changed ? 1000 / 30 : min(now - beat.last, 2000)   // at rest the time that passed is there to sharpen with
         beat.pressed(changed: changed, at: now)
         // a picture sent again to sharpen it carries the present time: its age on the lens is the road's, not the screen's
         lastTime = max(lastTime + 1, changed ? screen.time : now)   // never backwards: each picture's time is its name
-        wantKey = !press.press(small, time: lastTime, key: wantKey, turn: screen.turn)
+        wantKey = !press.press(small, time: lastTime, key: wantKey, turn: screen.turn, gap: gap)
     }
 
     private func send(_ out: ScreenPress.Out?, _ needsKey: Bool) {
