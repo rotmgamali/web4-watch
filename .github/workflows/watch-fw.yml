@@ -1,0 +1,45 @@
+# Watch firmware on GitHub's hosted Linux machine: Claude's cloud machines may not reach the chip maker's download sites.
+# Starts only on a push to ci/watch-*. Needs no secret, installs nothing on a watch.
+name: watch-fw
+on:
+  push:
+    branches: ['ci/watch-*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: u23, ref: watch/fw-update-23-battery }
+          - { name: back24, ref: watch/fw-back-24 }
+    env:
+      WEB4_BOX_DIR: /tmp/web4-watch
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}' }
+      - name: Build and host tests
+        run: |
+          set -o pipefail
+          WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
+      - name: Pictures
+        if: matrix.name == 'u23'
+        continue-on-error: true
+        run: sh host/render.sh /tmp/shots 2>&1 | tail -40
+      - name: Gather
+        if: always()
+        run: |
+          O=out/${{ matrix.name }}; mkdir -p $O; B=.pio/build/twatchs3_sx1262
+          cp build-log.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
+          cp $B/firmware.bin $O/web4-watch-${{ matrix.name }}-app.bin || true
+          cp $B/firmware.factory.bin $O/web4-watch-${{ matrix.name }}-merged-0x0.bin || true
+          gzip -c $B/firmware.elf > $O/web4-watch-${{ matrix.name }}.elf.gz || true
+          for f in $(ls sdkconfig* 2>/dev/null; find .pio /tmp/web4-watch/pio/packages/framework-arduinoespressif32-libs/esp32s3 -maxdepth 4 -name 'sdkconfig*' 2>/dev/null); do cp "$f" "$O/$(echo "$f" | tr / _)"; done
+          cp -R /tmp/shots $O/ 2>/dev/null || true
+          cd $O && sha256sum *.bin *.gz > SHA256SUMS; cat SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'watch-${{ matrix.name }}', path: out, retention-days: 14 }
