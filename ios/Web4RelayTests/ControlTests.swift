@@ -11,23 +11,29 @@ private let corner = pt(0, -4000, -4000)
 final class ControlEngineTests: XCTestCase {
     private var e = ControlEngine()
     private var n: Int64 = 0
+    private var hand = (x: 0.0, y: 0.0)   // his hand's totals, as the page keeps them
 
     override func setUp() {
         e = ControlEngine()
         n = 0
+        hand = (0, 0)
         e.start(now: 0)
     }
 
     @discardableResult
     private func take(_ i: ControlInput, at: Int64, age: Int64 = 20, mode: ControlMode? = nil) -> [HidCommand] {
         n += 1
+        switch i {
+        case .point(let x, let y), .press(_, let x, let y, _), .grab(_, _, let x, let y): hand = (x, y)
+        default: break
+        }
         return e.take(ControlEvent(input: i, at: at, n: n, mode: mode), now: at + age).map(\.cmd)
     }
 
     /// His pinch, 80 ms long, let go at `at`.
     @discardableResult
     private func pinch(_ at: Int64, from: Int64? = nil, _ x: Double? = nil, _ y: Double? = nil, saw: NextPinch? = nil, age: Int64 = 20) -> [HidCommand] {
-        take(.press(began: from ?? at - 80, x: x, y: y, saw: saw), at: at, age: age)
+        take(.press(began: from ?? at - 80, x: x ?? hand.x, y: y ?? hand.y, saw: saw ?? e.next), at: at, age: age)
     }
 
     @discardableResult
@@ -188,7 +194,7 @@ final class ControlEngineTests: XCTestCase {
         let again = ControlEvent(input: .swipe(.right), at: 6200, n: n)
         XCTAssertEqual(e.take(again, now: 6210).map(\.cmd), []); XCTAssertEqual(e.refusal, .late)
         n += 5
-        take(.point(x: 1, y: 0), at: 6300)
+        take(.swipe(.left), at: 6300)
         XCTAssertEqual(e.take(ControlEvent(input: .swipe(.right), at: 6290, n: n - 1), now: 6330).map(\.cmd), [])   // overtaken
     }
 
@@ -207,12 +213,28 @@ final class ControlEngineTests: XCTestCase {
         XCTAssertEqual(pinch(1200, 5, 0, saw: .select), []); XCTAssertEqual(e.refusal, .mode)   // his swipe was lost
         XCTAssertEqual(pinch(1400, 5, 0, saw: .tap), [pt(1), pt(0)])
         take(.swipe(.right), at: 1500)
-        XCTAssertEqual(pinch(1700, 9, 0, saw: .select), [Keys.press])   // an arm that crept does not matter
-        XCTAssertEqual(pinch(1900, 9, 0, saw: .tap), [pt(0, 8, 0), pt(1), pt(0)])   // his move was lost: it comes with the pinch
+        XCTAssertEqual(pinch(1700, 5, 0, saw: .select), [Keys.press])
+        XCTAssertEqual(pinch(1900, 9, 0, saw: .tap), [pt(0, 8, 0), pt(1), pt(0)])   // his move was lost: it comes with the pinch, first
         take(.swipe(.right), at: 2000)
-        XCTAssertEqual(pinch(2200, 12, 0), []); XCTAssertEqual(e.refusal, .mode)   // a page that does not say what it showed
+        XCTAssertEqual(pinch(2200, 12, 0, saw: .select), [pt(0, 6, 0)]); XCTAssertEqual(e.refusal, .mode)   // the pointer goes there, and nothing is pressed
         XCTAssertEqual(e.next, .tap)
-        XCTAssertEqual(pinch(2200 + 200, 12, 0, saw: .enter), []); XCTAssertEqual(e.refusal, .mode)
+        XCTAssertEqual(pinch(2400, 12, 0, saw: .enter), []); XCTAssertEqual(e.refusal, .mode)
+    }
+
+    func testTwoNumberLinesAStepThatOvertakesAPinchDoesNotKillItNorTheOtherWayRound() {
+        func ev(_ i: ControlInput, _ at: Int64, _ n: Int64) -> [HidCommand] { e.take(ControlEvent(input: i, at: at, n: n), now: 1100).map(\.cmd) }
+        XCTAssertEqual(ev(.point(x: 5, y: 0), 1000, 1), [pt(0, 10, 0)])
+        XCTAssertEqual(ev(.point(x: 9, y: 0), 1060, 3), [pt(0, 8, 0)])
+        XCTAssertEqual(ev(.press(began: 1000, x: 5, y: 0, saw: .tap), 1040, 2), [pt(0, -8, 0), pt(1), pt(0)])   // back to where he aimed, then the tap
+        XCTAssertEqual(ev(.point(x: 7, y: 0), 1050, 2), [])                // a step older than the last one
+        XCTAssertEqual(ev(.swipe(.right), 1090, 6), [Keys.next])
+        XCTAssertEqual(ev(.point(x: 11, y: 0), 1080, 5), [pt(0, 12, 0)])   // made before the swipe: the pointer goes there, the swipe stays the last thing he did
+        XCTAssertEqual(e.next, .select)
+        XCTAssertEqual(ev(.swipe(.left), 1085, 4), [])
+        XCTAssertEqual(ev(.grab(.up, id: 1, x: 11, y: 0), 1095, 8), [])    // the let-go was faster than its own down
+        XCTAssertEqual(ev(.grab(.down, id: 1, x: 11, y: 0), 1092, 9), [])
+        XCTAssertEqual(e.held, 0); XCTAssertEqual(e.refusal, .refused)
+        XCTAssertEqual(ev(.grab(.down, id: 2, x: 11, y: 0), 1096, 10), [pt(1)])
     }
 
     /// Any stream: an event that is late, repeated, overtaken, from the future or the wrong mode never presses, and after an
@@ -223,11 +245,11 @@ final class ControlEngineTests: XCTestCase {
         for _ in 0..<300 {
             setUp()
             e.tuning.typing = true
-            var now: Int64 = 1000
+            var now: Int64 = 1000, acts: Int64 = 0, steps: Int64 = 0
             for _ in 0..<40 {
                 now += Int64(roll(400))
                 let d = { Double(roll(100) - 50) }, id = Int64(1 + roll(2))
-                let inputs: [ControlInput] = [.press(began: now - 220, x: d(), y: d(), saw: nil), .grab(.down, id: id, x: d(), y: d()),
+                let inputs: [ControlInput] = [.press(began: now - 220, x: d(), y: d(), saw: .tap), .grab(.down, id: id, x: d(), y: d()),
                                               .grab(.move, id: id, x: d(), y: d()), .grab(.up, id: id, x: d(), y: d()), .point(x: d(), y: d()),
                                               .swipe(.right), .say("open Notes"), .roll(d() * 9), .system(.back)]
                 n += 1
@@ -235,11 +257,12 @@ final class ControlEngineTests: XCTestCase {
                 let bad = roll(9)
                 switch bad {
                 case 0: ev.at = now - 1001 - Int64(roll(5000))
-                case 1: ev.n = max(0, n - 1 - Int64(roll(3))); n -= 1
+                case 1: ev.n = max(0, (ev.input.moving ? steps : acts) - Int64(roll(3))); n -= 1   // each has its own line
                 case 2: ev.at = now + 51 + Int64(roll(5000))
                 case 3: ev.mode = .web
                 default: break
                 }
+                if bad != 1 { if ev.input.moving { steps = n } else { acts = n } }
                 let was = e.held, out = e.take(ev, now: now).map(\.cmd)
                 if bad < 4 { XCTAssertFalse(out.contains { $0.presses && was == 0 }, "\(ev)") }
                 if roll(3) == 0 { e.finished(ev.n, roll(4) == 0 ? .busy : .done, now: now) }
@@ -738,8 +761,7 @@ final class LensMessageTests: XCTestCase {
         XCTAssertEqual(a, LensMessage(#"{"v":1,"sid":"k3f9","s":7,"t":1234,"m":"nav","k":"nav","d":"right"}"#))
         XCTAssertEqual([a?.sid, a?.mode?.rawValue], ["k3f9", "nav"]); XCTAssertEqual([a?.n, a?.at], [7, 1234])
         XCTAssertEqual(input(#""k":"nav","d":"right""#), .swipe(.right))
-        XCTAssertEqual(input(#""k":"press","b":1100,"x":3.5,"y":-2"#), .press(began: 1100, x: 3.5, y: -2, saw: nil))
-        XCTAssertEqual(input(#""k":"press","b":1100,"as":"return""#), .press(began: 1100, x: nil, y: nil, saw: .enter))
+        XCTAssertEqual(input(#""k":"press","b":1100,"as":"return","x":3.5,"y":-2"#), .press(began: 1100, x: 3.5, y: -2, saw: .enter))
         for a in ["home", "back", "search", "undo"] { XCTAssertEqual(input("\"k\":\"sys\",\"a\":\"\(a)\""), .system(Sys(rawValue: a)!)) }
         XCTAssertEqual(input(#""k":"say","text":"page down""#), .say("page down"))
         XCTAssertEqual(input(#""k":"ptr","x":0.5,"y":-0.25"#), .point(x: 0.5, y: -0.25))
@@ -753,7 +775,8 @@ final class LensMessageTests: XCTestCase {
     }
 
     func testWhatIsNotOneOfThemIsNothing() {
-        for bad in [#""k":"nav","d":"in""#, #""k":"press""#, #""k":"press","b":-5"#, #""k":"ptr","x":1"#, #""k":"ptr","x":1e9,"y":0"#, #""k":"grab","ph":"down","g":1"#,
+        for bad in [#""k":"nav","d":"in""#, #""k":"press","x":1,"y":1,"as":"tap""#, #""k":"press","b":-5,"x":1,"y":1,"as":"tap""#, #""k":"press","b":5,"x":1,"y":1"#,
+                    #""k":"press","b":5,"as":"tap""#, #""k":"press","b":5,"x":1,"y":1,"as":"pay""#, #""k":"ptr","x":1"#, #""k":"ptr","x":1e9,"y":0"#, #""k":"grab","ph":"down","g":1"#,
                     #""k":"sys","a":"power""#, #""k":"say""#, #""k":"type","text":"x""#] { XCTAssertEqual(m(bad)?.what, .unknown, bad) }
         XCTAssertEqual(m(#""k":"nav","d":"up""#, mode: nil)?.what, .unknown)
         XCTAssertEqual(m(#""k":"nav","d":"up""#, mode: "x")?.what, .unknown)
@@ -823,6 +846,10 @@ final class ControlHostTests: XCTestCase {
         h.hear(#"{"v":1,"sid":"\#(sid)","s":\#(s),"t":\#(t ?? now),"m":"\#(h.mode.rawValue)",\#(rest)}"#)
     }
 
+    private func press(_ began: Int64, x: Double = 0, as what: String = "select", sid: String = "a", n: Int? = nil, t: Int64? = nil) {
+        page("\"k\":\"press\",\"b\":\(began),\"x\":\(x),\"y\":0,\"as\":\"\(what)\"", sid: sid, n: n, t: t)
+    }
+
     private func got(_ n: Int) -> [String] { told.filter { $0["k"] as? String == "got" && $0["s"] as? Int == n }.compactMap { $0["r"] as? String } }
     private var state: [String: Any] { told.last { $0["k"] as? String == "state" } ?? [:] }
     private func begin(_ sid: String = "a") { s = 0; page(#""k":"begin""#, sid: sid); run(100) }
@@ -853,11 +880,11 @@ final class ControlHostTests: XCTestCase {
         run(50)
         XCTAssertTrue(h.on); XCTAssertEqual(got(1), ["done"]); XCTAssertEqual(state["on"] as? Bool, true)
         run(200)
-        page("\"k\":\"press\",\"b\":\(now - 80)")
+        press(now - 80)
         XCTAssertEqual(got(2), [], "done is the watch's word, not the app's")
         run(30)
         XCTAssertEqual(got(2), ["done"]); XCTAssertEqual(played, [[1, 0, 0, 7, 0, 0, 0x2C]])
-        page("\"k\":\"press\",\"b\":\(now - 80)", n: 2)   // the same number again
+        press(now - 80, n: 2)   // the same number again
         XCTAssertEqual(got(2), ["done", "done"]); XCTAssertEqual(played.count, 1)
         page(#""k":"ptr","x":4,"y":0"#); run(50)
         XCTAssertEqual(got(3), []); XCTAssertEqual(state["next"] as? String, "tap")
@@ -902,7 +929,7 @@ final class ControlHostTests: XCTestCase {
         s = 0
         page(#""k":"begin""#, t: old); run(100); XCTAssertFalse(h.on)            // a begin kept somewhere
         begin("b"); XCTAssertTrue(h.on)
-        for i in 0..<5 { page("\"k\":\"press\",\"b\":\(old + Int64(i) * 300)", sid: "b", t: old + Int64(i) * 300 + 80); XCTAssertEqual(got(s), ["late"]) }
+        for i in 0..<5 { press(old + Int64(i) * 300, sid: "b", t: old + Int64(i) * 300 + 80); XCTAssertEqual(got(s), ["late"]) }
         run(100); XCTAssertTrue(played.isEmpty)
         page(#""k":"nav","d":"up""#, sid: "b", t: now + 51); XCTAssertEqual(got(s), ["refused"])   // a clock ahead of the phone's
         page(#""k":"end""#, sid: "b"); XCTAssertFalse(h.on)
@@ -938,7 +965,7 @@ final class ControlHostTests: XCTestCase {
         page(#""k":"grab","ph":"move","g":1,"x":9,"y":0"#); run(40)
         XCTAssertFalse(played.dropFirst().contains { $0[0] == 3 && $0[3] != 0 })
         code = 4; page(#""k":"ptr","x":5,"y":0"#); run(40); code = 0; played = []
-        page("\"k\":\"press\",\"b\":\(now - 5),\"x\":5,\"y\":0"); run(100)
+        press(now - 5, x: 5, as: "tap"); run(100)
         XCTAssertEqual(played.first.map { Array($0[3...5]) }, [0, 0, 10], "the lost move goes first")
         XCTAssertEqual(played.map { $0[3] }, [0, 1, 0]); XCTAssertEqual(got(s), ["done"])
     }

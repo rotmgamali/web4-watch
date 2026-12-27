@@ -89,7 +89,7 @@ final class TalkFrameTests: XCTestCase {
         XCTAssertEqual(r.receive(frame(0xFF, .view, 9, [1, 255, 4, 65])), [])   // id past the end
         XCTAssertEqual(r.receive(frame(0, .view, 9, [1, 255, 0])), [])          // not the link stream
         XCTAssertEqual(r.receive(frame(0xFF, .talk, 1, [1, 0, 0, 0, 0, 0, 0, 0])), [])   // phone to watch only
-        XCTAssertNil(Frame(Data([0xFF, 15, 0, 0])))                              // a type nobody knows yet (14 is HID)
+        XCTAssertNil(Frame(Data([0xFF, 16, 0, 0])))                              // a type nobody knows yet (15 is KEY)
     }
 
     func testTalkStreamOpensClosesAndStaysAlone() {

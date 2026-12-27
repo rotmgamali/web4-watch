@@ -64,9 +64,10 @@ final class ScreenShare {
         p.hand = { [weak self, weak p] s in
             guard let self, let p, self.peer === p else { return }
             let now = phoneMonoMs()
+            guard let back = handEcho(s, now: now) else { self.appRoad?.send(s); return }
+            p.sendHand(back)
             self.handAt = now
             if self.appRoad == nil { self.hand() }   // it had gone quiet and is back
-            if let back = handEcho(s, now: now) { p.sendHand(back) } else { self.appRoad?.send(s) }
         }
         peer = p
         if !p.take(offer: o.sdp) { leave() }

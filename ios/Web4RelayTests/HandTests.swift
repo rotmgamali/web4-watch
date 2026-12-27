@@ -93,7 +93,7 @@ final class AppRoadTests: XCTestCase {
         door.heard = { [unowned self] s in self.heard.append(s) }
         door.changed = { [unowned self] on in self.changes.append(on) }
         door.open()
-        XCTAssertTrue(until(3) { self.pass != nil }, "nothing listens")
+        XCTAssertTrue(until(60) { self.pass != nil }, "nothing listens")   // the hosted Mac stops for half a minute now and then
     }
 
     override func tearDown() { road?.close(); door.close(); until(0.05) { false } }

@@ -191,7 +191,8 @@ final class ScreenPlanTests: XCTestCase {
             XCTAssertGreaterThan(p.fps, 28, name); XCTAssertLessThan(p.worst, 200, name); XCTAssertLessThan(swing.keys.count, 12, name)
         }
         for (name, points) in [("whole", whole), ("middle", middle), ("wide", wide)] {   // a dip every 8 s fails each larger size on its own key picture: tried ever more seldom
-            let d = Drive(points, seconds: 300, trip: 60) { Int($0) % 8000 < 1000 ? 100 : 500 }, p = say("\(name), a dip every 8 s", d, 60)
+            let d = Drive(points, seconds: 300, trip: 60) { Int($0) % 8000 < 1000 ? 100 : 500 }, p = d.pace(60, 300)
+            print("DIPS: \(name): \(d.keys.count) key pictures in 300 s, \(p.fps) pictures a second")
             XCTAssertLessThan(d.keys.count, 12, name); XCTAssertGreaterThan(p.fps, 28, name)
         }
         for kbps in [700.0, 900] {

@@ -31,13 +31,21 @@ enum Got: String { case done, late, mode, off, busy, refused }
 
 enum ControlInput: Equatable {
     case swipe(Dir)
-    /// His pinch: when it began, where his hand's totals then were, and what the strip said it would do.
-    case press(began: Int64, x: Double?, y: Double?, saw: NextPinch?)
+    /// His pinch: when it began, where his hand's totals then were, and what the strip promised when his fingers closed.
+    case press(began: Int64, x: Double, y: Double, saw: NextPinch)
     case system(Sys)
     case say(String)
     case point(x: Double, y: Double)                  // running totals since the session began, so a lost one loses nothing
     case grab(GrabPhase, id: Int64, x: Double, y: Double)
     case roll(Double)                                 // a running total too: how far the page would have scrolled
+
+    /// A step on the way: 30 a second, never answered, and numbered apart from what he does, so one that overtakes a pinch does not kill it.
+    var moving: Bool {
+        switch self {
+        case .point, .roll, .grab(.move, _, _, _): return true
+        default: return false
+        }
+    }
 }
 
 struct ControlEvent: Equatable {
@@ -182,10 +190,11 @@ struct ControlEngine {
 
     private var now: Int64 = 0
     private var n: Int64 = 0                  // the event being taken; 0 when nobody waits for its answer
-    private var lastN: Int64 = 0
+    private var lastN: Int64 = 0, lastMove: Int64 = 0      // two lines of numbers: what he does, and the steps on the way
     private var lastInput: Int64 = 0
     private var pinchOver: Int64 = 0          // his last pinch ended then: one that began before is the same pinch
     private var grab: Int64?                  // the held grab's id
+    private var grabOver: Int64 = 0           // the last one that had its let-go: it never goes down again
     private var grabHeard: Int64 = 0, heldReport: Int64 = 0
     private var x = 0.0, y = 0.0, rolled = 0.0            // the totals taken so far
     private var px = 0.0, py = 0.0, wheel = 0.0           // movement not yet sent, or lost on the way
@@ -208,7 +217,7 @@ struct ControlEngine {
     mutating func start(now: Int64) {
         self.now = now
         on = true
-        lastN = 0
+        (lastN, lastMove, grabOver) = (0, 0, 0)
         lastInput = now
         pinchOver = now
         (x, y, rolled, px, py, wheel) = (0, 0, 0, 0, 0, 0)
@@ -242,22 +251,24 @@ struct ControlEngine {
         let age = now - e.at, stale = age > tuning.moveMaxAgeMs || age < -tuning.aheadMs
         // a let-go always lets go of its own grab, however late, repeated or overtaken; its last travel only counts fresh
         if case .grab(.up, let id, let x, let y) = e.input {
+            grabOver = max(grabOver, id)
             
             n = e.n
-            let last = e.n > lastN && !stale && x.isFinite && y.isFinite ? travel(x, y, e.at) : []
-            lastN = max(lastN, e.n)
+            let last = e.n > lastMove && !stale && x.isFinite && y.isFinite ? travel(x, y, e.at) : []
+            (lastN, lastMove) = (max(lastN, e.n), max(lastMove, e.n))
             pinchOver = max(pinchOver, min(e.at, now))
             return last + letGo(e.at)
         }
         // The guard (§2.6): a repeat, a replay, an overtaken or late event, a clock from the future or a wrong mode never acts.
-        
-        lastN = e.n
+        let moving = e.input.moving
+        let news = true   // a step he made before the last thing he did changes where the pointer is, and nothing else
+        if moving { lastMove = e.n } else { lastN = e.n }
         guard age <= tuning.pressMaxAgeMs else { note = "Late: dropped"; return drop(.late, e) }
         guard e.mode == nil || e.mode == mode else { return drop(.mode, e) }
         switch e.input {
         case .point(let x, let y):
             guard !stale else { return drop(.late, e) }
-            return travel(x, y, e.at)
+            return travel(x, y, e.at, news: news)
         case .roll(let total):
             guard !stale, held == 0 else { return drop(.late, e) }
             wheel += (rolled - total) / tuning.rollStep   // the page scrolls down with more; the wheel does with less
@@ -266,7 +277,7 @@ struct ControlEngine {
             guard steps != 0 else { return [] }
             wheel -= Double(steps)
             lastInput = now
-            endWait("Not entered: you scrolled")
+            if news { endWait("Not entered: you scrolled") }
             return [HidOut(cmd: .point(buttons: 0, dx: 0, dy: 0, wheel: steps), at: e.at, carry: true)]
         case .grab(let phase, let id, let x, let y):
             guard !stale else { return drop(.late, e) }
@@ -279,6 +290,7 @@ struct ControlEngine {
             let old = letGo(e.at)
             n = e.n
             let there = travel(x, y, e.at)
+            lastMove = max(lastMove, e.n)
             lastInput = now
             endWait("Not entered: you moved the pointer")
             pointerLast = true
@@ -372,10 +384,10 @@ struct ControlEngine {
     }
 
     /// The pointer goes to where his hand's totals say, with whatever was lost before.
-    private mutating func travel(_ tx: Double, _ ty: Double, _ at: Int64) -> [HidOut] {
+    private mutating func travel(_ tx: Double, _ ty: Double, _ at: Int64, news: Bool = true) -> [HidOut] {
         px += (tx - x) * tuning.gain
         py += (ty - y) * tuning.gain
-        if tx != x || ty != y {
+        if news, tx != x || ty != y {
             lastInput = now
             pointerLast = true
             endWait("Not entered: you moved the pointer")
@@ -392,19 +404,16 @@ struct ControlEngine {
         return [HidOut(cmd: .point(buttons: held, dx: dx, dy: dy, wheel: 0), at: at, n: n, carry: true)]
     }
 
-    /// The pinch: his own fresh press, the only press that needs no arming (§2.6 rule 1), and only what the strip told him.
-    private mutating func press(_ from: Int64, _ tx: Double?, _ ty: Double?, _ saw: NextPinch?, _ e: ControlEvent) -> [HidOut] {
+    /// The pinch: his own fresh press, the only press that needs no arming (§2.6 rule 1). The pointer goes first to where he aimed,
+    /// then it does exactly what the strip promised him, or nothing.
+    private mutating func press(_ from: Int64, _ tx: Double, _ ty: Double, _ saw: NextPinch, _ e: ControlEvent) -> [HidOut] {
         // the pinch that holds the grab, or began before the session, the last pinch's end or its own let-go, is not a new one
         guard held == 0 else { return no() }
         pinchOver = min(e.at, now)
-        let tx = tx ?? x, ty = ty ?? y
-        if tx != x || ty != y, next != .tap, saw == nil || saw == .tap {   // the move that made it a tap was lost
-            pointerLast = true
-            endWait("Not entered: you moved the pointer")
-            if saw == nil { refusal = .mode; return [] }
-        }
-        guard saw == nil || saw == next else { refusal = .mode; return [] }
+        var there = tx != x || ty != y || next == .tap ? travel(tx, ty, e.at) : []
+        lastMove = max(lastMove, e.n)
         n = e.n
+        for i in there.indices { there[i].n = n }   // the tap leans on it
         if let w = words {
             guard let landed = w.from, from >= landed + tuning.returnMinMs else { return no() }   // he had not seen them yet: they go on waiting
             words = nil
@@ -413,7 +422,6 @@ struct ControlEngine {
             return out([Keys.enter], e.at)
         }
         if let names = calibrating, !names.isEmpty {
-            let there = travel(tx, ty, e.at)
             spots[appKey, default: [:]][names[0]] = pos
             let rest = Array(names.dropFirst())
             if rest.isEmpty { calibrating = nil; note = "Calibrated"; return there }
@@ -422,7 +430,7 @@ struct ControlEngine {
             return there + jump(spots[appKey]![rest[0]]!, at: e.at)
         }
         note = next == .tap ? "Tapped" : "Pressed"
-        return next == .tap ? travel(tx, ty, e.at) + tap(e.at) : out([Keys.press], e.at)
+        return next == .tap ? there + tap(e.at) : out([Keys.press], e.at)
     }
 
     private mutating func swipe(_ d: Dir, at: Int64) -> [HidOut] {
@@ -833,10 +841,8 @@ struct LensMessage: Equatable {
 
     /// Everything but where the pointer goes and how far a page scrolls has an answer.
     var answered: Bool {
-        switch what {
-        case .event(.point), .event(.roll), .event(.grab(.move, _, _, _)): return false
-        default: return true
-        }
+        if case .event(let i) = what { return !i.moving }
+        return true
     }
 
     init?(_ s: String) {
@@ -854,7 +860,8 @@ struct LensMessage: Equatable {
         case "begin": what = .begin; return
         case "end": what = .end; return
         case "nav": input = (o["d"] as? String).flatMap(Dir.init(word:)).map { .swipe($0) }
-        case "press": input = ms("b").map { .press(began: $0, x: x, y: y, saw: (o["as"] as? String).flatMap(NextPinch.init(rawValue:))) }
+        case "press":
+            if let b = ms("b"), let x, let y, let saw = (o["as"] as? String).flatMap(NextPinch.init(rawValue:)) { input = .press(began: b, x: x, y: y, saw: saw) }
         case "sys": input = (o["a"] as? String).flatMap(Sys.init(rawValue:)).map { .system($0) }
         case "say": input = (o["text"] as? String).map { .say($0) }
         case "ptr": if let x, let y { input = .point(x: x, y: y) }
