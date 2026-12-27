@@ -38,8 +38,8 @@ struct ControlEvent: Equatable {
     var from: String               // the road and its session ("dat:1", "lily:k3f9"); numbers rise within one
     var n: Int64                   // the event's number on that road
     var mode: ControlMode? = nil   // the mode the sender believed it was in; a mismatch is dropped
-    var timed = true               // red-first stub: not read yet
-    var taps = true                // red-first stub: not read yet
+    var timed = true               // false: its age cannot be known yet (the first event of a road's clock), so it never acts
+    var taps = true                // false: the road sends its own presses, so a pinch's down and up without travel is none
 }
 
 /// One command of frame 14 (PIPE.md "Update 21" item 2). Glide is left out: no part of the map needs it.
@@ -73,7 +73,7 @@ enum HidCommand: Equatable {
         let a = be(UInt16(clamping: max(0, age)))   // stops at 0xFFFF, never wraps
         switch self {
         case .key(let page, let mods, let usage):
-            let keyboard = page == 7 && usage <= 0x65
+            let keyboard = page == 7 && usage <= 0x65 && (usage != 0 || mods != 0)
             let consumer = page == 0x0C && mods == 0 && usage >= 1 && usage <= 0x3FF
             guard keyboard || consumer else { return nil }
             let bytes: [UInt8] = [1] + a + [page, mods]
@@ -84,6 +84,7 @@ enum HidCommand: Equatable {
             let head: [UInt8] = [2] + a
             return Data(head + b)
         case .point(let buttons, let dx, let dy, let w):
+            guard dx > .min, dy > .min, w > .min else { return nil }
             var bytes: [UInt8] = [3] + a
             bytes.append(buttons)
             bytes += be(UInt16(bitPattern: dx))
@@ -107,7 +108,7 @@ enum Keys {
     static func c(_ usage: UInt16) -> HidCommand { .key(page: 0x0C, mods: 0, usage: usage) }
     static let next = k(0x2B), previous = k(0x2B, shift), up = k(0x52), down = k(0x51)
     static let press = k(0x2C)                      // Space: Full Keyboard Access's Activate
-    static let enter = k(0x28)
+    static let enter = k(0x28)                      // Return: only ever his own pinch, after words that wait for it
     static let backspace = k(0x2A)
     static let home = c(0x40), search = c(0x221), keyboard = c(0x1AE)
     static let back = k(0x29)                       // Escape †
@@ -135,9 +136,12 @@ struct Tuning {
     var flipY = false                 // Meta guarantees no axis direction: up is dy < 0 unless flipped
     var gain = 2.0                    // pointer units per drag unit (Lily's page uses 2)
     var moveEveryMs: Int64 = 33       // at most 30 moves a second
-    var holdRepeatMs: Int64 = 700     // a held button is reported again within each second (the watch lets go at 1.5 s)
-    var holdLostMs: Int64 = 3000      // no drag event this long while held: let go
-    var findKey = false, addressKey = false   // red-first stub: not read yet
+    var holdRepeatMs: Int64 = 500     // a held button is reported again this often: one lost report is survivable
+    var holdGoneMs: Int64 = 1400      // no report this long: the watch lets go at 1.5 s, so another would be a new press
+    var holdLostMs: Int64 = 3000      // no drag event this long while a pinch is held: it is over
+    var returnWaitMs: Int64 = 5000    // typed words wait this long for the pinch that sends Return
+    var findKey = false               // Keys.find reaches Full Keyboard Access's Find on his phone: step 1 confirms (†)
+    var addressKey = false            // Keys.address reaches Safari's address bar on his phone: step 1 confirms (†)
     var armMs: Int64 = 360_000        // "battle" arms Play's presses for one match
     var idleOffMs: Int64 = 180_000    // hands down 3 minutes: phone control off
     var minConfidence = 0.5
@@ -155,16 +159,13 @@ struct ControlEngine {
 
     private(set) var on = false
     private(set) var mode = ControlMode.navigate
-    private(set) var note = ""                // the strip's line: what was just heard or done (never typed text)
+    private(set) var note = ""                // the strip's line: what was just heard or done (dictated text only as a count)
     private(set) var app: String?             // the app we last opened
     private(set) var held: UInt8 = 0          // buttons down on the phone
     private(set) var pointerLast = false      // rule 2: the last thing moved decides what a pinch presses
     private(set) var armedUntil: Int64?
     private(set) var lily: [String] = []      // "Lily, ..." asks, for the full mind
     private(set) var pos = Pt(x: 0, y: 0)
-
-    static let neverSpoken = ["send", "pay", "buy", "confirm", "approv", "delet", "submit", "post", "order", "transfer",
-                              "purchase", "checkout"]
 
     private var now: Int64 = 0
     private var lastN: [String: Int64] = [:]
@@ -173,6 +174,8 @@ struct ControlEngine {
     private var heldReport: Int64 = 0
     private var gesture: Gesture?
     private var lastPinch: (at: Int64, drag: Bool, select: Bool)?
+    private var mutedUp: Int64?               // when a muted pinch was let go: the same pinch as a select presses nothing either
+    private var returnFrom: Int64?            // words were typed then and wait for his pinch to send Return
     private var undo: [Undo] = []
     private var card = 1
     private var spotIndex = -1
@@ -185,7 +188,7 @@ struct ControlEngine {
         var sx = 0.0, sy = 0.0
         var kind = Kind.open
         var second = false                 // a second pinch within mergeMs: a grab if it moves
-        var spoke = false                  // words were typed while it was held: its let-go presses nothing
+        var mute = false                   // he spoke while it was held, or part of its travel was lost: no press
         var ax = 0.0, ay = 0.0, stillFrom: Int64 = 0
         var px = 0.0, py = 0.0, emitted: Int64 = 0
     }
@@ -210,6 +213,7 @@ struct ControlEngine {
         self.now = now
         let res = letGo(now)
         on = false
+        returnFrom = nil
         armedUntil = nil
         calibrating = nil
         note = why
@@ -219,17 +223,22 @@ struct ControlEngine {
     mutating func take(_ e: ControlEvent, now: Int64) -> [HidOut] {
         self.now = now
         guard on else { return [] }
-        var isUp = false
-        if case .drag(.up, _, _) = e.input { isUp = true }
-        // The guard (§2.6): a repeat, a replay, an old number, a late event or a wrong mode never acts. A let-go still lets go.
-        if let last = lastN[e.from], e.n <= last { return isUp ? letGo(now) : [] }
+        let gone = letGoIfUnreported()
+        return gone + act(e)
+    }
+
+    private mutating func act(_ e: ControlEvent) -> [HidOut] {
+        // The guard (§2.6): a repeat, a replay, an old number, a late event or a wrong mode never acts.
+        if let last = lastN[e.from], e.n <= last { return dropped(e) }
         lastN[e.from] = e.n
         let age = now - e.at
-        if age > tuning.pressMaxAgeMs || (e.mode != nil && e.mode != mode) {
-            if case .drag(.down, _, _) = e.input { gesture = nil }
-            return isUp ? letGo(now) : []
-        }
+        if age > tuning.pressMaxAgeMs { note = "Late: dropped" }
+        if !e.timed || age > tuning.pressMaxAgeMs || (e.mode != nil && e.mode != mode) { return dropped(e) }
         lastInput = now
+        switch e.input {
+        case .pinch, .drag, .say: break   // a drag that moves clears it below, words once they are taken
+        case .swipe, .back, .aim: returnFrom = nil
+        }
         switch e.input {
         case .swipe(let d): return swipe(d, at: e.at)
         case .pinch: return pinch(at: e.at)
@@ -239,6 +248,8 @@ struct ControlEngine {
             return aim(x, y, at: e.at)
         case .say(let text, let conf, let isFinal):
             guard isFinal, conf >= tuning.minConfidence else { return [] }
+            returnFrom = nil
+            gesture?.mute = true   // the pinch held while he spoke is not a fresh one: its let-go presses nothing
             return say(text, at: e.at)
         case .drag(let phase, let rx, let ry):
             lastDragAt = now
@@ -246,10 +257,21 @@ struct ControlEngine {
             let dy = tuning.flipY ? -dy0 : dy0
             switch phase {
             case .down: return dragDown(at: e.at)
-            case .move: return age > tuning.moveMaxAgeMs ? [] : dragMove(dx, dy, at: e.at)
-            case .up: return dragUp(at: e.at)
+            case .move: return age > tuning.moveMaxAgeMs ? dropped(e) : dragMove(dx, dy, at: e.at)
+            case .up: return dragUp(at: e.at, taps: e.taps)
             }
         }
+    }
+
+    /// An event that does not act: a let-go still lets go, and a pinch that lost part of its travel is no longer a press.
+    private mutating func dropped(_ e: ControlEvent) -> [HidOut] {
+        guard case .drag(let phase, _, _) = e.input else { return [] }
+        switch phase {
+        case .down: gesture = nil
+        case .move: gesture?.mute = true
+        case .up: return letGo(now)
+        }
+        return []
     }
 
     mutating func tick(now: Int64) -> [HidOut] {
@@ -257,9 +279,13 @@ struct ControlEngine {
         guard on else { return [] }
         if now - lastInput >= tuning.idleOffMs { return stop("Phone control off: no input for 3 minutes", now: now) }
         if let a = armedUntil, now >= a { armedUntil = nil; note = "Match over: disarmed" }
-        guard held != 0 else { return [] }
-        if now - lastDragAt >= tuning.holdLostMs { note = "Let go: the band went quiet"; return letGo(now) }
-        guard now - heldReport >= tuning.holdRepeatMs else { return [] }
+        if let from = returnFrom, now - from > tuning.returnWaitMs { returnFrom = nil; note = "Not entered: no pinch" }
+        let gone = letGoIfUnreported()
+        if gesture != nil || held != 0, now - lastDragAt >= tuning.holdLostMs {
+            if held != 0 { note = "Let go: the band went quiet" }
+            return gone + letGo(now)
+        }
+        guard held != 0, now - heldReport >= tuning.holdRepeatMs else { return gone }
         heldReport = now
         return [HidOut(cmd: .point(buttons: held, dx: 0, dy: 0, wheel: 0), at: now)]
     }
@@ -293,6 +319,7 @@ struct ControlEngine {
     private mutating func pinch(at: Int64) -> [HidOut] {
         if gesture != nil, now - lastDragAt < tuning.holdLostMs { return [] }   // a pinch held as a drag decides for itself
         gesture = nil
+        if let m = mutedUp, at - m <= tuning.mergeMs { mutedUp = nil; return [] }
         // one pinch delivered as select and as drag is pressed once (§2.6 rule 7)
         if let p = lastPinch, p.drag, !p.select, at - p.at <= tuning.mergeMs { lastPinch?.select = true; return [] }
         lastPinch = (at, false, true)
@@ -322,8 +349,10 @@ struct ControlEngine {
                     let along: Dir = g.sy > 0 ? .down : .up
                     g.kind = .flick(abs(g.sx) > abs(g.sy) ? across : along)
                     g.ax = g.sx; g.ay = g.sy; g.stillFrom = at
+                    returnFrom = nil
                 }
             } else if far >= tuning.tapDist {
+                returnFrom = nil
                 pointerLast = true
                 if g.second {
                     // pinch twice, hold the second, move: grab and drag (a page scrolls under it like a finger)
@@ -349,7 +378,7 @@ struct ControlEngine {
         return res
     }
 
-    private mutating func dragUp(at: Int64) -> [HidOut] {
+    private mutating func dragUp(at: Int64, taps: Bool) -> [HidOut] {
         guard var g = gesture else { return letGo(now) }
         gesture = nil
         switch g.kind {
@@ -366,7 +395,8 @@ struct ControlEngine {
         case .grab:
             return flushMove(&g, at: at, force: true) + letGo(at)
         case .open:
-            guard !g.spoke, max(abs(g.sx), abs(g.sy)) < tuning.tapDist, at - g.start <= tuning.tapMaxMs else { return [] }
+            guard !g.mute else { mutedUp = at; return [] }
+            guard taps, max(abs(g.sx), abs(g.sy)) < tuning.tapDist, at - g.start <= tuning.tapMaxMs else { return [] }
             if let p = lastPinch, p.select, !p.drag, at - p.at <= tuning.mergeMs { lastPinch?.drag = true; return [] }
             lastPinch = (at, true, false)
             return press(at: at)
@@ -388,6 +418,11 @@ struct ControlEngine {
 
     /// The pinch: his own fresh press, the only press that needs no arming (§2.6 rule 1).
     private mutating func press(at: Int64) -> [HidOut] {
+        if let from = returnFrom {
+            guard at >= from else { return [] }   // made before the words were typed: he had not seen them
+            returnFrom = nil
+            if now - from <= tuning.returnWaitMs { note = "Entered"; return out([Keys.enter], at) }
+        }
         if let names = calibrating, !names.isEmpty {
             spots[appKey, default: [:]][names[0]] = pos
             let rest = Array(names.dropFirst())
@@ -398,6 +433,14 @@ struct ControlEngine {
         }
         note = "Pressed"
         return mode == .play || pointerLast ? tap(at) : out([Keys.press], at)
+    }
+
+    /// The watch lets go by itself 1.5 s after the last report, and a report after that is a press nobody made: so after a
+    /// gap (the app was asleep) the button is let go here too, and only a fresh pinch presses again.
+    private mutating func letGoIfUnreported() -> [HidOut] {
+        guard held != 0, now - heldReport > tuning.holdGoneMs else { return [] }
+        note = "Let go: the hold was interrupted"
+        return letGo(now)
     }
 
     private mutating func letGo(_ at: Int64) -> [HidOut] {
@@ -422,6 +465,7 @@ struct ControlEngine {
             note = "Back"
             return out([Keys.back], at)
         case .search:
+            armedUntil = nil   // Spotlight is over the game (§2.6 rule 2)
             note = "Search"
             return out([Keys.search], at)
         }
@@ -455,7 +499,7 @@ struct ControlEngine {
             armedUntil = nil
             mode = prev.flatMap { appModes[$0] } ?? .navigate
             guard let prev else { return out([Keys.home], at) }
-            return out([Keys.search] + Self.typing(prev + "\n"), at)
+            return typeThenWait(Keys.search, prev, "Back to", at: at)
         }
     }
 
@@ -566,33 +610,27 @@ struct ControlEngine {
             armedUntil = nil
             setMode(appModes[name.lowercased()] ?? .navigate)
             record(.opened(prev))
-            note = "Open \(name)"
-            return out([Keys.search] + Self.typing(name + "\n"), at)
+            return typeThenWait(Keys.search, name, "Open", at: at)
         }
         if w[0] == "type", w.count > 1 { return typeWords(rest(1), at: at) }
         if w.starts(with: ["search", "for"]), w.count > 2 {
+            if mode == .web { return typeThenWait(Keys.address, rest(2), "Search for", at: at) }
+            armedUntil = nil
             note = "Search"
-            let cmds: [HidCommand] = mode == .web ? [Keys.address] + Self.typing(rest(2) + "\n") : [Keys.search] + Self.typing(rest(2))
-            return out(cmds, at)
+            return out([Keys.search] + Self.typing(rest(2)), at)
         }
         if w[0] == "find", w.count > 1, mode == .web { note = "Find"; return out([Keys.findInPage] + Self.typing(rest(1)), at) }
         if w.starts(with: ["go", "to"]), w.count > 2, mode == .web, rest(2).contains(".") || w.contains("dot") {
             let address = rest(2).replacingOccurrences(of: " dot ", with: ".").replacingOccurrences(of: " ", with: "")
                 .trimmingCharacters(in: CharacterSet(charactersIn: ",!?"))
-            note = "Go to \(address)"
-            return out([Keys.address] + Self.typing(address + "\n"), at)
+            return typeThenWait(Keys.address, address, "Go to", at: at)
         }
         if navOrWeb, (w[0] == "tap" && w.count > 1) || (w.starts(with: ["go", "to"]) && w.count > 2) {
+            guard tuning.findKey else { note = Self.unconfirmed; return [] }
             let label = rest(w[0] == "tap" ? 1 : 2)
             pointerLast = false
-            // "tap Send" only highlights it: no spoken word sends, pays, buys, confirms, approves, deletes, submits,
-            // posts, orders or transfers (§2.4 stop 3); his pinch presses it
-            if Self.words(label).contains(where: { word in Self.neverSpoken.contains { word.hasPrefix($0) } }) {
-                note = "\(label): pinch to press"
-                return out([Keys.find] + Self.typing(label), at)
-            }
-            note = "Tapped \(label)"
-            return out([Keys.find] + Self.typing(label) + [Keys.press], at)
+            note = "\(label): pinch to press"   // the highlight only moves there, whatever the label: his pinch presses it
+            return out([Keys.find] + Self.typing(label), at)
         }
         if w.starts(with: ["name", "this"]), w.count > 2 {
             let name = w.dropFirst(2).joined(separator: " ")
@@ -612,17 +650,26 @@ struct ControlEngine {
             return jump(from, at: at) + tap(at) + jump(to, at: at) + tap(at)
         }
         // the clutch held (pinched, not a flick or a grab): his words are typed
-        if var g = gesture, now - lastDragAt < tuning.holdLostMs {
+        if let g = gesture, now - lastDragAt < tuning.holdLostMs {
             switch g.kind {
-            case .open, .clutch:
-                g.spoke = true
-                gesture = g
-                return typeWords(raw, at: at)
-            default:
-                break
+            case .open, .clutch: return typeWords(raw, at: at)
+            default: break
             }
         }
         return []
+    }
+
+    private static let unconfirmed = "Not yet: that key is not confirmed on this phone"
+
+    /// No spoken word presses Return (§2.6 rule 1): if the key before them did not land, the words are in the wrong place.
+    /// They are typed and shown, and his next fresh pinch sends the Return.
+    private mutating func typeThenWait(_ key: HidCommand, _ words: String, _ said: String, at: Int64) -> [HidOut] {
+        guard key != Keys.address || tuning.addressKey else { note = Self.unconfirmed; return [] }
+        let typed = Self.typing(words)
+        guard !typed.isEmpty else { note = "Nothing in that can be typed"; return [] }
+        returnFrom = now
+        note = "\(said) \(words): pinch to go"
+        return out([key] + typed, at)
     }
 
     /// Typing never ends with Return (§2.5): the send is his own pinch. Words are counted, never shown or logged.
@@ -637,11 +684,13 @@ struct ControlEngine {
 
     private func out(_ cmds: [HidCommand], _ at: Int64) -> [HidOut] { cmds.map { HidOut(cmd: $0, at: at) } }
 
-    /// ASCII the watch can type (US layout), in pieces of 200; anything else is left out.
+    /// ASCII the watch can type (US layout), in pieces of 200; anything else is left out. Never a Return or a Tab: a line
+    /// break in what was heard is a space.
     static func typing(_ s: String) -> [HidCommand] {
         let ascii = s.replacingOccurrences(of: "\u{2019}", with: "'").replacingOccurrences(of: "\u{2018}", with: "'")
             .replacingOccurrences(of: "\u{201C}", with: "\"").replacingOccurrences(of: "\u{201D}", with: "\"")
-        let b = Array(ascii.utf8).filter(HidCommand.typable)
+        let line = ascii.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let b = Array(line.utf8).filter(HidCommand.typable)
         return stride(from: 0, to: b.count, by: 200).map { i -> HidCommand in
             HidCommand.type(String(decoding: b[i..<min(i + 200, b.count)], as: UTF8.self))
         }
@@ -660,31 +709,44 @@ struct ControlEngine {
 struct HidSink {
     struct Pending { var out: HidOut; var since: Int64; var tries: Int }
     static let room = 8   // the watch holds 8 behind the one playing
+    static let answerMs: Int64 = 10_000   // how long a frame's number is remembered as ours
 
     var tuning = Tuning()
     private(set) var waiting: [Pending] = []
     private(set) var flying: [UInt16: Pending] = [:]
     private(set) var note = ""
-    private(set) var unavailable = false   // the watch answered 1: phone control is not on for this app
+    private var downAt: Int64?   // when a frame with a button down was last written; nil after a release
+    private var gone = false     // the watch has let go by itself: no button down until the next release
 
     mutating func push(_ outs: [HidOut], now: Int64) { waiting += outs.map { Pending(out: $0, since: now, tries: 0) } }
 
+    /// Call it at the write itself, for as many frames as the radio takes now: the ages and limits are of that moment.
     mutating func pump(now: Int64, linkUp: Bool, nextSeq: () -> UInt16, max: Int = .max) -> [Frame] {
-        flying = flying.filter { now - $0.value.since < tuning.pressMaxAgeMs }   // an answer never came: forget it
+        flying = flying.filter { now - $0.value.since < Self.answerMs }
         guard linkUp else {
             if !waiting.isEmpty { note = "Not sent: the watch is not connected" }
             waiting = []
             return []
         }
         // a press is sent within 300 ms or never (§2.6 rule 3)
-        if waiting.contains(where: { $0.out.cmd.presses && now - $0.since > tuning.pressSendMs }) { note = "Not sent: pinch again" }
+        let cancelled = waiting.filter { $0.out.cmd.presses && now - $0.since > tuning.pressSendMs }
+        if !cancelled.isEmpty { note = "Not sent: pinch again" }
+        // a grab whose first report was cancelled: its later moves would be that press, late
+        if downAt == nil, cancelled.contains(where: { if case .point = $0.out.cmd { return true } else { return false } }) { gone = true }
         waiting.removeAll { $0.out.cmd.presses && now - $0.since > tuning.pressSendMs }
         var frames: [Frame] = []
-        while !waiting.isEmpty, flying.count < Self.room {
-            let w = waiting.removeFirst()
+        var busy = flying.values.filter { now - $0.since < tuning.pressMaxAgeMs }.count   // no answer in a second: not counted
+        // a release is never dropped for its age or kept behind a full watch: the watch keeps a place for it
+        while frames.count < max, let w = waiting.first, busy < Self.room || w.out.cmd == .release {
+            waiting.removeFirst()
             let age = now - w.out.at
-            if age > tuning.pressMaxAgeMs || (w.out.cmd.moves && age > tuning.moveMaxAgeMs) { continue }
+            if w.out.cmd != .release, age > tuning.pressMaxAgeMs || (w.out.cmd.moves && age > tuning.moveMaxAgeMs) { continue }
             guard let p = w.out.cmd.payload(age: age) else { note = "Not a valid command"; continue }
+            if case .point(let buttons, _, _, _) = w.out.cmd {
+                if let d = downAt, now - d > tuning.holdGoneMs { gone = true }
+                if buttons == 0 { downAt = nil; gone = false } else if gone { continue } else { downAt = now }
+            }
+            busy += 1
             let seq = nextSeq()
             flying[seq] = Pending(out: w.out, since: now, tries: w.tries)
             frames.append(Frame(stream: Frame.linkStream, type: .hid, seq: seq, payload: p))
@@ -695,15 +757,15 @@ struct HidSink {
     /// The watch's ACK; false when the seq is not one of ours (a SYNC's ACK).
     mutating func answer(seq: UInt16, code: UInt8, now: Int64) -> Bool {
         guard let f = flying.removeValue(forKey: seq) else { return false }
+        // a refused pointer command is played by the watch as a release only
+        if code != 0, downAt != nil, case .point = f.out.cmd { gone = true }
         switch code {
         case 0:
-            unavailable = false
+            break
         case 1:
-            // refused until the app has a key of its own (fix round 1, item 7); never sent again, and a refused pointer
-            // command is played by the watch as a release only
-            unavailable = true
+            // refused until the app has a key of its own (fix round 1, item 7); never sent again
             note = "Phone control is not available on the watch yet"
-        case 4 where !f.out.cmd.presses && f.tries < 2:
+        case 4 where f.out.cmd.moves && !f.out.cmd.presses && f.tries < 2:   // a key or words would land out of order
             waiting.insert(Pending(out: f.out, since: now, tries: f.tries + 1), at: 0)   // a new seq at the next pump
         case 4:
             note = "Not sent: the watch was busy, pinch again"
@@ -718,11 +780,15 @@ struct HidSink {
     mutating func linkDropped() {
         waiting = []
         flying = [:]
+        downAt = nil
+        gone = false
     }
 }
 
 /// A road into the engine: one message in, at most one event out. Lily's socket today; the WebRTC data channel of the
-/// screen-on-the-lens piece carries the same JSON, so it implements this the same way.
+/// screen-on-the-lens piece carries the same JSON, so it implements this the same way. What the engine needs of a road:
+/// while a pinch is held, a move at least once a second (0, 0 if still), or after 3 s it counts as let go; and a road
+/// that sends its own presses sends one after the pinch's up, never between its down and up.
 protocol ControlRoad {
     mutating func event(_ message: Data, now: Int64) -> ControlEvent?
 }
@@ -732,17 +798,23 @@ protocol ControlRoad {
 struct LilyRoad: ControlRoad {
     private var sid: String?
     private var seen: Set<String> = []
-    private var floor = DelayFloor()
+    /// Her clock, learned from the smallest gap seen (arrival minus gesture time): one per road of the session (`dat` and
+    /// `page` have different clocks), never reset inside it. A sender whose clock restarts comes with a new `sid`.
+    /// shortcut: an age is "above the fastest event", not absolute; a steady delay needs an echo on the road to be seen.
+    private var floors: [String: Int64] = [:]
 
     mutating func event(_ json: Data, now: Int64) -> ControlEvent? {
         guard let o = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any], o["v"] as? Int == 1,
               let sid = o["sid"] as? String, let s = (o["s"] as? NSNumber)?.int64Value,
-              let t = (o["t"] as? NSNumber)?.int64Value, let k = o["k"] as? String else { return nil }
+              let t = (o["t"] as? NSNumber)?.int64Value, (0...1_000_000_000_000_000).contains(t), let k = o["k"] as? String else { return nil }
+        let mode = (o["m"] as? String).flatMap(ControlMode.init(rawValue:))
+        // required, but a let-go counts without it
+        guard mode != nil || (k == "grab" && o["ph"] as? String == "up") else { return nil }
         if sid != self.sid {
             guard !seen.contains(sid) else { return nil }   // a number from an old session is refused
             seen.insert(sid)
             self.sid = sid
-            floor = DelayFloor()
+            floors = [:]
         }
         let input: ControlInput
         switch k {
@@ -770,23 +842,12 @@ struct LilyRoad: ControlRoad {
         default:
             return nil
         }
-        // her t is on her own clock: its age is measured against the smallest gap seen (§2.6 rule 5)
-        let at = now - floor.delay(raw: now - t)
-        return ControlEvent(input: input, at: at, from: "lily:\(sid)", n: s,
-                            mode: (o["m"] as? String).flatMap(ControlMode.init(rawValue:)))
-    }
-}
-
-/// The clock step (from Band Probe): a sender's clock is learned from the smallest gap seen, arrival minus gesture time.
-/// shortcut: the age is "above the fastest event", not absolute; the fastest event's own hop is hidden in the floor.
-struct DelayFloor {
-    private(set) var floor: Int64?
-    static let resetMs: Int64 = 60_000   // a jump this large means the sender's clock restarted
-
-    mutating func delay(raw: Int64) -> Int64 {
-        if let f = floor, abs(raw - f) > Self.resetMs { floor = nil }
-        if floor == nil || raw < floor! { floor = raw }
-        return raw - floor!
+        // her t is on her own clock: its age is measured against the smallest gap seen (§2.6 rule 5); the first event only
+        // sets that gap, so it cannot be told from an old one and does not act
+        let road = o["road"] as? String ?? "", gap = now - t, known = floors[road], floor = min(gap, known ?? gap)
+        floors[road] = floor
+        return ControlEvent(input: input, at: now - (gap - floor), from: "lily:\(sid)", n: s, mode: mode,
+                            timed: known != nil, taps: false)
     }
 }
 

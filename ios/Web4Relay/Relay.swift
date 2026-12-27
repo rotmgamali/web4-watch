@@ -184,7 +184,7 @@ final class Relay: NSObject, ObservableObject {
         credential = store.load()
         if credential != nil { account = .paired(UserDefaults.standard.string(forKey: Relay.savedName) ?? "Watch") }
         router.speechAllowed = { [weak self] in self?.speech.enabled ?? false }
-        controls.write = { [weak self] frames in self?.perform(frames.map { .send($0) }) }
+        controls.wake = { [weak self] in self?.flush() }
         controls.linkUp = { [weak self] in self?.link == .paired }
         controls.nextSeq = { [weak self] in
             guard let self else { return 0 }
@@ -312,16 +312,15 @@ final class Relay: NSObject, ObservableObject {
         flush()
     }
 
-    /// Red-first stub: the outbox only.
-    static func drain(_ outbox: inout [Data], hid: () -> Data?, canWrite: () -> Bool, write: (Data) -> Void) {
-        while canWrite(), !outbox.isEmpty { write(outbox.removeFirst()) }
-    }
-
     private func flush() {
         guard let watch, let downChar else { return }
-        while !outbox.isEmpty, watch.canSendWriteWithoutResponse {
-            watch.writeValue(outbox.removeFirst(), for: downChar, type: .withoutResponse)
-        }
+        Relay.drain(&outbox, hid: controls.nextFrame, canWrite: { watch.canSendWriteWithoutResponse },
+                    write: { watch.writeValue($0, for: downChar, type: .withoutResponse) })
+    }
+
+    /// Phone control goes before the outbox: a download's backlog would make a press late after its age was written.
+    static func drain(_ outbox: inout [Data], hid: () -> Data?, canWrite: () -> Bool, write: (Data) -> Void) {
+        while canWrite(), let next = hid() ?? (outbox.isEmpty ? nil : outbox.removeFirst()) { write(next) }
     }
 
     private func openAPI(_ s: UInt8) {

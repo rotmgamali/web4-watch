@@ -268,17 +268,23 @@ Built to `PIPE.md` "Update 21" on `watch/fw-update-21-hid` at `eb07e8c9` (fix ro
 
 - **seq** is the phone's one link counter, shared with `SYNC`, `LINE` and `TALK`, so every `ACK` names exactly one frame:
   the sink claims the `ACK`s of the HID frames it has in flight, and the rest go to the SYNC handling as before.
-- **age** is written at the moment the frame is made: now minus the gesture's time on the phone's clock (Lily's `t` is
-  turned into the phone's clock by the smallest gap seen). It stops at 0xFFFF.
+- **age** is written at the write itself: now minus the gesture's time on the phone's clock. HID frames wait in a queue of
+  their own, taken before everything else the relay has for the watch, so a download never makes one late unseen. Lily's
+  `t` is turned into the phone's clock by the smallest gap seen, one per `sid` and `road`, never reset inside a session;
+  the first event only sets that gap (and starts phone mode). It stops at 0xFFFF.
 - **The app's own limits, tighter than the watch's:** nothing over 1,000 ms is sent; movement over 250 ms is dropped; a
-  press (Space, Return, a typed Return, any point or glide with a button down) not written within 300 ms of being made is
-  cancelled, and a press is never sent twice. At most 8 HID frames wait for an answer; an answer that never comes is
-  forgotten after a second.
+  press (Space, Return, any point with a button down) not written within 300 ms of reaching the queue is
+  cancelled, and a press is never sent twice. At most 8 HID frames wait for an answer; one with no answer in a second no
+  longer counts, and its number is remembered for ten. A release is never dropped for its age or held back by the 8.
+- **Return is never sent by words.** "Open", "go to" and "search for" type their words and wait 5 s for his next fresh
+  pinch, which sends Return; any other input clears the wait. "Tap (label)" only moves the highlight. The flows on
+  Command-L and Full Keyboard Access's Find are off (`Tuning.addressKey`, `findKey`) until those keys are confirmed.
 - **Answers:** 0 taken; **1 = phone control not available** (until the app has a key of its own, item 7): shown, never
-  sent again; 2 dropped as late, shown; 3 shown; 4 (full): a command that is not a press is sent again under a new seq,
-  twice at most; a press is not.
-- **A held button** (the grab) is reported again every 700 ms with no movement, so the watch's 1.5 s let-go never fires
-  under a slow hold; it is let go at once on the band's release, on a session or link drop, on "phone off", and after
+  sent again, and phone mode ends; 2 dropped as late, shown; 3 shown; 4 (full): a finger-up movement is sent again under
+  a new seq, twice at most; nothing else is.
+- **A held button** (the grab) is reported again every 500 ms with no movement, so the watch's 1.5 s let-go never fires
+  under a slow hold, even with one report lost. After 1,400 ms without a report, or a refused one, the watch has let go:
+  the app sends no button down again until a release and a new pinch. It is let go at once on the band's release, on a session or link drop, on "phone off", and after
   3 s with no drag event.
 - The app never sends kind 4 (glide): no part of the control map needs it (Clash Royale is tap card, tap arena).
 - Off until Lily's road is ruled: the app's "Phone control from Lily" switch is off by default, and nothing calls its

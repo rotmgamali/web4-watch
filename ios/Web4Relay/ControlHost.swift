@@ -19,9 +19,7 @@ final class ControlHost: ObservableObject {
     @Published private(set) var note = ""        // the strip's line (never typed words)
     @Published private(set) var watchNote = ""   // the watch's last answer worth saying
 
-    var write: ([Frame]) -> Void = { _ in }
-    var wake: () -> Void = {}             // red-first stub: not called yet
-    func nextFrame() -> Data? { nil }     // red-first stub
+    var wake: () -> Void = {}   // something waits: Relay takes it with nextFrame() when the radio has room
     var linkUp: () -> Bool = { false }
     var nextSeq: () -> UInt16 = { 0 }
 
@@ -45,7 +43,8 @@ final class ControlHost: ObservableObject {
         savedAppModes = engine.appModes
     }
 
-    /// The internet road's entry: not called yet. Lily's socket, or the lens page's data channel, hands each message here.
+    /// The internet road's entry: not called yet. Lily's socket, or the lens page's data channel, hands each message here,
+    /// on the main thread. A session's first event only starts phone mode (it sets the clock, and acts on nothing).
     func lilyEvent(_ message: Data) {
         guard lilyOn else { return }
         let now = phoneMonoMs()
@@ -59,8 +58,14 @@ final class ControlHost: ObservableObject {
     func answer(seq: UInt16, code: UInt8) -> Bool {
         let now = phoneMonoMs()
         guard sink.answer(seq: seq, code: code, now: now) else { return false }
+        if code == 1 { end(sink.note) }   // he never swipes at a dead link (§2.3)
         send([], now)
         return true
+    }
+
+    /// The next frame 14 for the radio, made at the write itself so its age and the limits are of that moment.
+    func nextFrame() -> Data? {
+        sink.pump(now: phoneMonoMs(), linkUp: linkUp(), nextSeq: nextSeq, max: 1).first?.bytes
     }
 
     /// Any failure of the road ends phone mode, visibly (§2.3); the watch lets go of anything held by itself.
@@ -77,8 +82,8 @@ final class ControlHost: ObservableObject {
 
     private func send(_ outs: [HidOut], _ now: Int64) {
         sink.push(outs, now: now)
-        let frames = sink.pump(now: now, linkUp: linkUp(), nextSeq: nextSeq)
-        if !frames.isEmpty { write(frames) }
+        _ = sink.pump(now: now, linkUp: linkUp(), nextSeq: nextSeq, max: 0)   // cancels what waited too long
+        wake()
         publish()
     }
 
