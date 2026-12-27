@@ -10,6 +10,7 @@
 #include "nimble/nimble/host/include/host/ble_store.h"
 #include "web4_ancs.h"
 #include "web4_batt.h"
+#include "web4_key.h"
 #include "web4_pipe.h"
 #include "web4_logic.h"
 #include "web4_talk.h"
@@ -111,6 +112,17 @@ static const uint8_t HID_MAP[] = {
     0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xC0, 0xC0,
 };
+// update 25: the key he gave one app (PIPE.md; the arithmetic is web4_key.h). In NVS namespace web4key, kept by an update,
+// gone with bleForget. No line on the serial port ever holds a key, a digit or a nonce.
+static uint8_t keyNow[KEY_LEN];
+static bool keyHeld;
+static uint8_t linkNonce[KEY_NONCE];  // new at every connection, before anything on it can be sent
+static KeyExchange keyEx;
+static uint8_t keyOut[KEY_OUT_MAX], keyOutLen;  // a KEY answer the radio had no room for: sent on a later pass
+static uint16_t keyOutSeq;
+static uint32_t hidUnsealed;  // frames 14 refused for their seal
+static volatile bool pingNow;
+
 static NimBLEHIDDevice *hid;
 static NimBLECharacteristic *hidIn[4];  // input reports by id (1 to 3)
 static HidGate hidGate[2];              // 0 the pipe, 1 the serial line: each sender has its own numbers
@@ -139,6 +151,7 @@ class ServerCb : public NimBLEServerCallbacks {
         connAt = millis();  // before conn: bleLoop must never see the new link with an old time
         encrypted = false;
         upReady = false;
+        esp_fill_random(linkNonce, sizeof(linkNonce));
         conn = ci.getConnHandle();
         NimBLEDevice::startSecurity(conn);  // encryption first: the pipe and ANCS both need it
         s->setDataLen(conn, 251);
@@ -214,7 +227,9 @@ class UpCb : public NimBLECharacteristicCallbacks {
         // No second startSecurity either (v1c read, should 3): onConnect asked once; a surplus request timed out
         // after 30 s and came back as a second auth event.
         (void)ci;
-        (void)sub;
+        if (!sub) return;
+        pingNow = true;  // the app learns what the watch can do from the PING, so not up to 15 s later (update 25)
+        web4WakeLoop();
     }
 };
 
@@ -293,9 +308,58 @@ static bool dropBond(const NimBLEAddress *one)
     return ok;
 }
 
+// ---------- update 25: the key ----------
+static int keyRng(void *, unsigned char *out, size_t n)
+{
+    esp_fill_random(out, n);  // the chip's true random numbers: Bluetooth is on
+    return 0;
+}
+
+static void keyLoad()
+{
+    keyHeld = false;
+    Preferences p;
+    if (!p.begin("web4key", true)) return;  // never given one
+    keyHeld = p.getBytesLength("k") == KEY_LEN && p.getBytes("k", keyNow, KEY_LEN) == KEY_LEN;
+    p.end();
+}
+
+static bool keySave(const uint8_t *k)
+{
+    Preferences p;
+    if (!p.begin("web4key", false)) return false;
+    p.putBytes("k", k, KEY_LEN);
+    p.end();
+    keyLoad();  // what the flash really holds: this one, or after a failed write the one before
+    return keyHeld && web4Same(keyNow, k, KEY_LEN);
+}
+
+static void keyForget()
+{
+    Preferences p;
+    bool gone = false;
+    if (p.begin("web4key", false)) {
+        p.remove("k");
+        gone = !p.isKey("k");
+        p.end();
+    }
+    Serial.printf("KEY forget held=%s gone=%s\n", keyHeld ? "yes" : "no", gone ? "yes" : "no");
+    keyHeld = false;
+    mbedtls_platform_zeroize(keyNow, sizeof(keyNow));
+}
+
+static void keyEnd()  // the link or the phone is going: no answer can go, and nothing he presses may count
+{
+    if (keyEx.asked()) web4OnKeyAsk(false, 0);
+    keyEx.reset();
+    keyOutLen = 0;
+}
+
 void bleForget()
 {
     if (!bleUp) return;
+    keyEnd();
+    keyForget();
     int before = NimBLEDevice::getNumBonds();
     if (conn != BLE_HS_CONN_HANDLE_NONE) server->disconnect(conn);
     bool ok = dropBond(nullptr);
@@ -321,6 +385,42 @@ static bool sendFrame(uint8_t stream, uint8_t type, uint16_t seq, const uint8_t 
     return true;
 }
 
+static void keySend(uint16_t seq, const uint8_t *p, size_t n)
+{
+    if (!n || sendFrame(PIPE_PING_STREAM, PIPE_KEY, seq, p, n) || keyOutLen) return;
+    memcpy(keyOut, p, n);
+    keyOutLen = (uint8_t)n;
+    keyOutSeq = seq;
+}
+
+static void keyAnswer(uint8_t r)
+{
+    uint8_t out[KEY_OUT_MAX];
+    uint16_t seq = keyEx.seq;
+    size_t n = keyEx.answer(r, millis(), out);
+    Serial.printf("KEY answer=%u held=%s\n", r, keyHeld ? "yes" : "no");
+    keySend(seq, out, n);
+}
+
+// His press on the question; false: it was Allow and the key could not be kept.
+bool bleKeyPress(bool allow)
+{
+    if (!keyEx.asked()) return !allow;
+    bool kept = allow && keySave(keyEx.key);
+    keyAnswer(kept ? KEY_ALLOWED : allow ? KEY_WRONG : KEY_NO);
+    pingNow = true;  // the next PING names the key held now
+    return kept || !allow;
+}
+
+static void keyLoop()
+{
+    if (keyEx.tooLate(millis())) {
+        keyAnswer(KEY_NOBODY);
+        web4OnKeyAsk(false, 0);
+    }
+    if (keyOutLen && sendFrame(PIPE_PING_STREAM, PIPE_KEY, keyOutSeq, keyOut, keyOutLen)) keyOutLen = 0;
+}
+
 // DATA spends a credit of its stream; false (nothing sent, nothing spent) when there is none or the radio is full.
 static bool sendData(uint8_t stream, const uint8_t *data, size_t len)
 {
@@ -336,14 +436,16 @@ static uint8_t hidTake(const PipeFrame &f, uint8_t src, uint32_t held)
 {
     HidCmd c;
     if (!web4PipeHid(f, c)) return HID_ACK_BAD;
-    // Battery under 5%: no pointer. A point goes in as a release only, so no finger is left down; a glide is refused.
-    if (lowPower && web4HidReportId(c) == HID_RID_MOUSE && !web4HidReleaseOnly(c)) {
+    // Battery under 5%: no pointer. A point goes in as a release only, so no finger is left down; a glide is refused, and
+    // a beat says that a pointer move could not play now.
+    if (lowPower && (c.kind == HID_BEAT || (web4HidReportId(c) == HID_RID_MOUSE && !web4HidReleaseOnly(c)))) {
         hidRefused++;
         return HID_ACK_REFUSED;
     }
     bool kept;  // a refused point that still lowers buttons went in as a release (must 3: a release is never lost)
-    // linked: refused (1) when the phone has not subscribed to that report: it would drop it unseen
-    uint8_t a = web4HidAdmit(hidGate[src], hidQ, c, f.seq, held, millis(), bleLinkHeld() && subscribed(conn, hidIn[web4HidReportId(c)]), kept);
+    // linked: refused (1) when the phone has not subscribed to that report: it would drop it unseen (a beat asks for both)
+    bool linked = bleLinkHeld() && subscribed(conn, hidIn[web4HidReportId(c)]) && (c.kind != HID_BEAT || subscribed(conn, hidIn[HID_RID_MOUSE]));
+    uint8_t a = web4HidAdmit(hidGate[src], hidQ, c, f.seq, held, millis(), linked, kept);
     if (a == HID_ACK_LATE) hidLate++;
     if (a == HID_ACK_REFUSED) hidRefused++;
     if (kept) hidKept++;
@@ -451,7 +553,7 @@ static void onFrame(const uint8_t *b, size_t n, uint32_t held)
         }
         break;
     case PIPE_PONG:
-        if (f.seq == pingSeq && f.len == 2 && f.data[0] == 'w' && f.data[1] == '4') pongAt = millis() | 1;
+        if (f.seq == pingSeq && f.len >= 2 && f.data[0] == 'w' && f.data[1] == '4') pongAt = millis() | 1;
         break;
     case PIPE_ACK: {
         uint8_t r;
@@ -482,13 +584,26 @@ static void onFrame(const uint8_t *b, size_t n, uint32_t held)
         }
         break;
     }
-    case PIPE_HID: {  // update 21: built for step 2's app; today's app never sends it
-        // Fix round 1 (read should 5): iOS lets every app on the phone write on the bonded link, so frame 14 is refused
-        // (1) until step 2 gives the Relay app a key of its own; step 2 puts back: a = hidTake(f, 0, held).
-        uint8_t a = HID_ACK_REFUSED;
-        (void)held;
+    case PIPE_HID: {
+        // iOS lets every app on the phone write on the bonded link, so the seal of the key he gave comes first (update 25):
+        // without it 1, and neither the walls, the busy link nor a release moves.
+        bool sealed = web4KeyUnseal(keyHeld ? keyNow : nullptr, linkNonce, f);
+        uint8_t a = sealed ? hidTake(f, 0, held) : HID_ACK_REFUSED;
+        if (!sealed) hidUnsealed++;
         sendFrame(PIPE_PING_STREAM, PIPE_ACK, f.seq, &a, 1);
-        Serial.printf("HID src=pipe seq=%u kind=%u len=%u ack=%u\n", f.seq, f.len ? f.data[0] : 0, (unsigned)f.len, a);
+        if (a || f.data[0] != HID_POINT)  // his hand is up to 30 points a second: those taken are only counted (sent=)
+            Serial.printf("HID src=pipe seq=%u kind=%u len=%u ack=%u sealed=%s\n", f.seq, f.len ? f.data[0] : 0, (unsigned)f.len, a, sealed ? "yes" : "no");
+        break;
+    }
+    case PIPE_KEY: {
+        uint8_t out[KEY_OUT_MAX];
+        bool was = keyEx.asked();
+        uint32_t t0 = millis();
+        size_t n = keyEx.take(f, t0, !hidOff, keyRng, nullptr, out);
+        Serial.printf("KEY kind=%u len=%u out=%u result=%d ms=%u\n", f.len ? f.data[0] : 0, (unsigned)f.len, (unsigned)n, n == 2 ? out[1] : -1,
+                      (unsigned)(millis() - t0));
+        keySend(f.seq, out, n);
+        if (!was && keyEx.asked()) web4OnKeyAsk(true, keyEx.number);
         break;
     }
     case PIPE_ACT:   // only the watch sends ACT
@@ -663,6 +778,7 @@ void bleBegin()
         hidChanged = p.getBool("chg", false);
         p.end();
     }
+    keyLoad();
     if (!hidOff) {
         hid = new NimBLEHIDDevice(server);  // Device Information, HID and Battery, on the same server and the same bonded link
         hid->setManufacturer("Web4");
@@ -717,6 +833,7 @@ void bleLoop()
         burstLeft = 0;
         hidReset();
         hidGate[0] = HidGate();
+        keyEnd();
         busy = false;
         linkGen++;
         ancsOn = false;
@@ -732,7 +849,7 @@ void bleLoop()
         server->disconnect(conn);
         connAt = millis();  // one try per 40 s while the radio closes it
     }
-    if (conn == BLE_HS_CONN_HANDLE_NONE && fastAdv && (int32_t)(millis() - fastUntil) > 0) advertise(false);
+    if (web4AdvSlow(conn != BLE_HS_CONN_HANDLE_NONE, fastAdv, restartAdv, millis(), fastUntil)) advertise(false);
 
     if (pairPending) {
         if (!pairAt) {
@@ -797,6 +914,7 @@ void bleLoop()
         }
     }
 
+    keyLoop();
     Chunk c;
     while (xQueueReceive(rxQ, &c, 0) == pdTRUE)
         if (bleLinkHeld()) onFrame(c.b, c.len, millis() - c.at);  // v1d read, should 1: a link not held (not yet, or no more) is dropped
@@ -808,6 +926,10 @@ void bleLoop()
     if (mtuChanged) {
         mtuChanged = false;
         Serial.printf("BLE mtu=%u\n", (unsigned)mtu);  // v1d read, should 2: does iOS raise it past 23?
+        pingNow = true;
+    }
+    if (pingNow) {
+        pingNow = false;
         pingAt = millis() - PING_EVERY_MS;
     }
     if (busyAskedAt && millis() - busyAskedAt > 3000) {  // what the phone granted (design section 1, piece 1)
@@ -828,8 +950,10 @@ void bleLoop()
     }
     if (bleLinkHeld() && millis() - pingAt >= PING_EVERY_MS) {
         pingAt = millis();
-        const uint8_t p[2] = {'w', '4'};
-        sendFrame(PIPE_PING_STREAM, PIPE_PING, ++pingSeq, p, 2);
+        uint8_t p[KEY_PING_LEN];
+        web4KeyPing(p, keyHeld ? keyNow : nullptr, linkNonce);
+        // Before the MTU is raised (23: 16 bytes of room) the old 2 bytes go, so the app still counts as there; the raise pings again.
+        sendFrame(PIPE_PING_STREAM, PIPE_PING, ++pingSeq, p, web4PipeMaxPayload(mtu) < sizeof(p) ? 2 : sizeof(p));
     }
 }
 
@@ -846,7 +970,7 @@ uint32_t bleDueMs()
         if (ms < due) due = ms;
     };
     if (restartAdv) by(advHoldUntil);
-    if (fastAdv && conn == BLE_HS_CONN_HANDLE_NONE) by(fastUntil + 1);
+    if (fastAdv && !restartAdv && conn == BLE_HS_CONN_HANDLE_NONE) by(fastUntil + 1);
     if (busy && conn != BLE_HS_CONN_HANDLE_NONE) by(busyUntil + 1);
     if (busyAskedAt) by(busyAskedAt + 3001);
     if (bleLinkHeld()) by(pingAt + PING_EVERY_MS);
@@ -867,6 +991,7 @@ bool bleQuiet()
     if (!bleUp) return !bleOffForUpdate;
     quietStep(1, "stop_advertising");
     NimBLEDevice::stopAdvertising();
+    keyEnd();
     quietStep(2, pairPending ? "refuse_pairing" : "no_pairing");
     if (pairPending) bleConfirm(false);
     uint16_t h = conn;
@@ -1057,4 +1182,5 @@ void bleHidSelfTest()
                   subscribed(h, hidIn[HID_RID_MOUSE]) ? "yes" : "no",
                   h != BLE_HS_CONN_HANDLE_NONE ? server->getPeerInfoByHandle(h).getConnInterval() : 0, (unsigned)hidSent,
                   (unsigned)hidLate, (unsigned)hidRefused, (unsigned)hidKept, (unsigned)hidLetGo, (unsigned)hidQ.count);
+    Serial.printf("SELFTEST key held=%s asking=%s unsealed=%u\n", keyHeld ? "yes" : "no", keyEx.asked() ? "yes" : "no", (unsigned)hidUnsealed);
 }

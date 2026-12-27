@@ -9,7 +9,8 @@ bool blePairPending();          // six digits are on the screen, waiting for the
 void bleConfirm(bool yes);      // the side button said yes (or the 30 s ran out)
 bool bleLinkHeld();             // connected, encrypted, authenticated (digits confirmed) and bonded
 bool bleAlive();                // advertising or connected: part of "healthy" for the update rollback
-void bleForget();               // delete every bond and drop the link; the line says how many were left
+void bleForget();               // delete every bond and the app's key, and drop the link; the lines say what was left
+bool bleKeyPress(bool allow);    // update 25: his answer to "Let this phone control itself?"; false: Allow, but the key could not be kept
 bool bleQuiet();                // for an update's download: Bluetooth off and its memory freed until restart; false if NimBLE was kept
 bool bleWorking();              // a glide, typing, a held key or a burst is going out: full speed
 uint32_t bleDueMs();            // how long the loop may sleep before Bluetooth needs it (at most 5 s)
@@ -39,4 +40,5 @@ void web4OnTalkClosed(uint8_t reason);        // the phone sent CLOSE on the tal
 void web4WakeLoop();
 // Called by bleLoop, defined in main.cpp.
 void web4OnPairPrompt(uint32_t pin);  // 0 when the prompt is over
+void web4OnKeyAsk(bool on, uint32_t number);  // update 25: an app asks to control the phone (its six digits); false: the question is over
 // (the notification and the pipe's ACK and LINE go to the backend: web4_store.h)

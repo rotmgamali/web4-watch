@@ -31,6 +31,8 @@ $CXX -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/u20_
 $CXX -std=c++17 -I src test/u21_test.cpp -o "$W/u21_test" && "$W/u21_test"
 # update 23's battery rules and its record in flash
 $CXX -std=c++17 -I src test/u23_test.cpp -o "$W/u23_test" && "$W/u23_test"
+# update 25's key, seal and beat, against the app's vectors and the Mbed TLS that is in the image
+sh test/u25_test.sh "$(ls -d "$W"/pio/packages/framework-espidf*/components/mbedtls/mbedtls | head -1)" "$W/u25"
 
 IMG=.pio/build/twatchs3_sx1262/firmware.factory.bin  # merged 0x0 image, written by the platform
 "$W/venv/bin/python" - "$IMG" <<'EOF'

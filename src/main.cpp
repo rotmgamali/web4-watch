@@ -998,6 +998,17 @@ void web4OnPairPrompt(uint32_t pin)
     web4HwBuzz(WEB4_BUZZ_KNOW);
 }
 
+// Update 25: an app on the phone asks to control it. The buzz lights a dark screen; a finger already down presses nothing.
+void web4OnKeyAsk(bool on, uint32_t number)
+{
+    if (on && !sysPairing) lv_obj_add_flag(sysLbl, LV_OBJ_FLAG_HIDDEN);  // an old message would lie over the question
+    web4UiAsk(on, number);
+    if (!on) return;
+    if (touchIn) lv_indev_wait_release(touchIn);
+    web4HwBuzz(WEB4_BUZZ_YOU);
+}
+bool web4HwKeyPress(bool allow) { return bleKeyPress(allow); }
+
 void web4OnUpdating(const String &text) { sysShow(text.c_str(), false); }
 
 // ---------- buttons, touch, sleep ----------
@@ -1110,6 +1121,7 @@ static void saveBattery(bool on)
 
 static void sleepCheck()
 {
+    if (!screenOff && web4UiCurrent() == WEB4_SCR_ASK) lv_display_trigger_activity(NULL);  // lit for its minute at most
     uint32_t idle = lv_display_get_inactive_time(NULL);
     if (web4TalkLive()) {  // never dark and no sleep during a talk: dimmed after 20 s untouched, bright again on a touch
         if (screenOff) wakeScreen("talk");

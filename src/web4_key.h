@@ -2,7 +2,6 @@
 // so no other app on the phone can play keys through the watch. Mbed TLS does the arithmetic; the rest is plain, so
 // test/u25_test.cpp runs all of it on any computer.
 #pragma once
-#include <stdio.h>
 #include <string.h>
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecp.h>
@@ -71,8 +70,6 @@ inline bool web4KeyUnseal(const uint8_t *key, const uint8_t *nonce, PipeFrame &f
     f.len = n;
     return true;
 }
-
-inline void web4KeyDigits(char out[8], uint32_t number) { snprintf(out, 8, "%03u %03u", (unsigned)(number / 1000 % 1000), (unsigned)(number % 1000)); }
 
 // One exchange at a time: ASK, OFFER, SHOW, his press, ANSWER. take() and answer() write a KEY payload to send back under
 // the exchange's number and return its length (0: nothing to send). Nothing here outlives its exchange.

@@ -310,3 +310,6 @@ inline void web4ClockText(int64_t utc, const char *zone, char *clock, size_t clo
     snprintf(clock, clockCap, "%d:%02d", secs / 3600, secs / 60 % 60);
     snprintf(date, dateCap, "%s %d %s%s", DAYS[(days + 4) % 7], d, MONTHS[m - 1], !known || off == 0 ? " UTC" : "");  // only UTC is 0
 }
+
+// Update 25: the six digits as both screens show them, a space after the third.
+inline void web4KeyDigits(char out[8], uint32_t number) { snprintf(out, 8, "%03u %03u", (unsigned)(number / 1000 % 1000), (unsigned)(number % 1000)); }

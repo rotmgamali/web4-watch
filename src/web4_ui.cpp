@@ -53,6 +53,12 @@ static bool talkOn() { return web4Store.talk.mode == WEB4_TALK_LIVE || web4Store
 // notice, locked, no link
 static lv_obj_t *noticeFrom, *noticeText, *noticeScroll, *lockTime, *lockDots[4], *lockHint, *nolinkText;
 static char pin[5];
+// update 25: "Let this phone control itself?"
+static const uint32_t ASK_DEAF_MS = 1000;  // a tap meant for the page before must never land on Allow
+static lv_obj_t *askDigits;
+static bool askOn;         // a question waits for him
+static uint32_t askAt;
+static Web4Screen askBack = WEB4_SCR_HOME;
 // undo bar
 static lv_obj_t *toast, *toastTxt;
 static lv_timer_t *toastTimer;
@@ -323,9 +329,9 @@ static void hideOverlays()
 }
 
 static const char *const NAMES[WEB4_SCR_COUNT] = {"home", "needs", "conv", "now", "prompts", "watch", "card", "replies",
-                                                  "notice", "locked", "phone", "nolink"};
+                                                  "notice", "locked", "phone", "nolink", "ask"};
 // VIEW's page numbers on the wire (PIPE.md): the five of update 19 kept, the conversation 7, the rest 8 and up ("Other")
-static const uint8_t WIRE[WEB4_SCR_COUNT] = {0, 1, 7, 2, 3, 4, 5, 6, 8, 9, 10, 11};
+static const uint8_t WIRE[WEB4_SCR_COUNT] = {0, 1, 7, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12};
 const char *web4UiName(Web4Screen s) { return s >= 0 && s < WEB4_SCR_COUNT ? NAMES[s] : "?"; }
 
 static void setCur(Web4Screen s)  // one serial line per page change (asked for after v0)
@@ -339,6 +345,10 @@ static void setCur(Web4Screen s)  // one serial line per page change (asked for 
 
 static void show(Web4Screen s, bool anim)
 {
+    if (askOn && cur == WEB4_SCR_ASK && s != WEB4_SCR_ASK) {  // whatever takes him off the question is a no
+        askOn = false;
+        web4HwKeyPress(false);
+    }
     hideOverlays();
     if (s < WEB4_SCR_CARD) {
         lv_tileview_set_tile_by_index(tv, s, 0, anim ? LV_ANIM_ON : LV_ANIM_OFF);
@@ -366,6 +376,35 @@ static void onTileChanged(lv_event_t *)
 
 static void goTile(lv_event_t *e) { show((Web4Screen)(intptr_t)lv_event_get_user_data(e), true); }
 static void goBackOverlay(lv_event_t *) { show(overlayBack, true); }
+
+// ---------- update 25: an app asks to control the phone ----------
+static void askShow()
+{
+    askBack = cur;
+    if (!toastUndo) toastHide(NULL);  // it lies over the two buttons
+    askAt = lv_tick_get();
+    show(WEB4_SCR_ASK, false);
+}
+
+static void onAskAllow(lv_event_t *)
+{
+    if (!askOn || lv_tick_elaps(askAt) < ASK_DEAF_MS) return;
+    askOn = false;
+    bool kept = web4HwKeyPress(true);
+    show(askBack, false);
+    toastInfo(kept ? "Allowed" : "Could not be saved. Try again.");
+}
+
+void web4UiAsk(bool on, uint32_t number)
+{
+    bool was = askOn;
+    askOn = on;
+    char t[8] = "";
+    if (on) web4KeyDigits(t, number);
+    setText(askDigits, t);
+    if (on && cur != WEB4_SCR_LOCKED) askShow();
+    if (was && !on && cur == WEB4_SCR_ASK) show(askBack, false);
+}
 
 // ---------- the full card ----------
 // The choice goes back as the door wants it (watch_card_answer): "yes", "no", or the option's number.
@@ -622,7 +661,8 @@ static void onKey(lv_event_t *e)
         pin[0] = 0;
         showPin();
         if (ok) show(WEB4_SCR_HOME, false);
-        else setText(lockHint, "Wrong code");
+        if (ok && askOn) askShow();
+        if (!ok) setText(lockHint, "Wrong code");
     }
 }
 
@@ -787,6 +827,22 @@ static void buildOverlays(lv_obj_t *scr)
     ok = button(o, "OK", false, goBackOverlay, NULL);
     lv_obj_set_size(ok, 208, 44);
     lv_obj_set_pos(ok, 16, 184);
+
+    // update 25: an app asks to control the phone. Clear of the talk bar (22 px); its digits as big as the clock.
+    o = buildOverlay(scr, WEB4_SCR_ASK, WEB4_ART_LOCKED);
+    l = wrapLabel(o, &lv_font_montserrat_18, C_TEXT, "Let this phone\ncontrol itself?", 220);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(l, 10, 28);
+    askDigits = label(o, &lv_font_montserrat_48, C_GOLDL, "");
+    lv_obj_align(askDigits, LV_ALIGN_TOP_MID, 0, 76);
+    l = wrapLabel(o, &lv_font_montserrat_14, C_TEXT, "Allow only if your phone\nshows this same number.", 220);
+    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(l, 10, 134);
+    lv_obj_t *row = buttonRow(o);
+    lv_obj_set_width(row, 208);
+    lv_obj_set_pos(row, 16, 184);
+    lv_obj_set_flex_grow(button(row, "No", false, [](lv_event_t *) { show(askBack, false); }, NULL), 1);
+    lv_obj_set_flex_grow(button(row, "Allow", true, onAskAllow, NULL), 1);
 }
 
 void web4UiBegin()
@@ -1071,7 +1127,7 @@ void web4UiLoop()
     }
     // never over his talk (it would change the page he is talking about): a line that came during it shows when it
     // stops (talk read, should 4); on the lock the buzz alone tells him, as before
-    if (lineHeld && !talkOn()) {
+    if (lineHeld && !talkOn() && cur != WEB4_SCR_ASK) {  // nor over the question: it would answer it no
         lineHeld = false;
         if (cur != WEB4_SCR_LOCKED) {
             fillNotice();
@@ -1096,6 +1152,7 @@ void web4UiPressDouble()
         web4HwTalk(false);
         return;
     }
+    if (cur == WEB4_SCR_ASK) show(askBack, false);  // the side button never allows
     if (web4Store.conn != WEB4_LINKED) {  // no phone app to take the sound: say so, start nothing
         overlayBack = cur == WEB4_SCR_CARD || cur == WEB4_SCR_REPLIES || cur < WEB4_SCR_CARD ? cur : WEB4_SCR_HOME;
         show(WEB4_SCR_NOLINK, true);

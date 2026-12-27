@@ -28,6 +28,8 @@ void web4HwSelfTest() { fprintf(stderr, "SELFTEST\n"); }
 void web4HwTalk(bool start) { fprintf(stderr, "TALK %s\n", start ? "start" : "stop"); }  // the bar is set below
 bool web4HwPhoneKeyboard() { fprintf(stderr, "PHONE KEYBOARD\n"); return true; }
 bool web4HwHidOn() { return true; }
+static int keyPress = -1;  // update 25: what he answered (1 Allow, 0 no), -1 nothing
+bool web4HwKeyPress(bool allow) { keyPress = allow; return true; }
 bool web4HwHidSet(bool on) { fprintf(stderr, "HID %s\n", on ? "on" : "off"); return true; }
 
 // Live talk's bar as web4_talk.cpp writes it, in its three states.
@@ -89,6 +91,15 @@ bool web4LinkSendAct(uint16_t seq, uint8_t, const char *, const char *)
 
 static uint32_t tick() { return fakeMs; }
 
+// A finger, for the one screen whose buttons must be where they look (update 25).
+static lv_point_t finger;
+static bool fingerDown;
+static void readFinger(lv_indev_t *, lv_indev_data_t *d)
+{
+    d->point = finger;
+    d->state = fingerDown ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
 static void flush(lv_display_t *d, const lv_area_t *a, uint8_t *px)
 {
     int w = a->x2 - a->x1 + 1;
@@ -108,6 +119,22 @@ static void advance(uint32_t ms)
         web4UiLoop();
         lv_timer_handler();
     }
+}
+
+static void tap(int x, int y)
+{
+    finger = {x, y};
+    fingerDown = true;
+    advance(100);
+    fingerDown = false;
+    advance(100);
+}
+
+static void must(bool ok, const char *what)
+{
+    if (ok) return;
+    fprintf(stderr, "ASK wrong: %s\n", what);
+    exit(1);
 }
 
 static void snap(const char *name)
@@ -376,6 +403,62 @@ int main(int argc, char **argv)
     web4Store.onCable = web4Store.charging = false;
     hostConn = WEB4_LINKED;
     web4Touch();
+
+    // ---- update 25: an app asks to control the phone. Only Allow says yes ----
+    {
+        lv_indev_t *in = lv_indev_create();
+        lv_indev_set_type(in, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(in, readFinger);
+        web4UiShow(WEB4_SCR_WATCH);
+        auto ask = [](uint32_t n) { keyPress = -1; web4UiAsk(true, n); must(web4UiCurrent() == WEB4_SCR_ASK && keyPress < 0, "not shown"); };
+        ask(304921);
+        snap("u25-ask");
+        web4UiAsk(false, 0);
+        ask(7);
+        snap("u25-ask-leading-zeros");
+        web4UiAsk(false, 0);
+        must(keyPress < 0 && web4UiCurrent() == WEB4_SCR_WATCH, "over: no answer, and back where he was");
+        ask(888888);  // the widest digits
+        talkBar(WEB4_TALK_AMBER, "Holding: phone out of reach. 12 s held", 4, 4, 4, 60);
+        snap("u25-ask-during-a-talk");
+        talkBar(WEB4_TALK_OFF, "", 0, 0, 0, 0);
+        web4UiAsk(false, 0);
+        ask(304921);
+        tap(170, 206);
+        must(keyPress < 0 && web4UiCurrent() == WEB4_SCR_ASK, "a tap in the first second counted");
+        advance(1000);
+        tap(120, 100);
+        must(keyPress < 0, "a tap beside the buttons counted");
+        web4OnNotification("com.apple.MobileSMS", "Sam", "Hello", WEB4_BUZZ_KNOW);
+        advance(100);
+        must(keyPress < 0 && web4UiCurrent() == WEB4_SCR_ASK, "a notification answered it");
+        tap(170, 206);
+        must(keyPress == 1, "Allow");
+        advance(200);
+        snap("u25-ask-allowed-then-the-notification");
+        ask(304921);
+        advance(1100);
+        tap(70, 206);
+        must(keyPress == 0 && web4UiCurrent() != WEB4_SCR_ASK, "No");
+        ask(304921);
+        web4UiPressSingle();
+        must(keyPress == 0 && web4UiCurrent() == WEB4_SCR_HOME, "the side button");
+        ask(304921);
+        web4UiPressDouble();
+        must(keyPress == 0 && web4UiCurrent() == WEB4_SCR_HOME, "the side button twice");
+        ask(304921);
+        web4UiShow(WEB4_SCR_NEEDS);
+        must(keyPress == 0, "another page");
+        web4UiLock();
+        keyPress = -1;
+        web4UiAsk(true, 304921);
+        advance(100);
+        must(web4UiCurrent() == WEB4_SCR_LOCKED && keyPress < 0, "shown on a locked watch");
+        web4UiAsk(false, 0);
+        must(web4UiCurrent() == WEB4_SCR_LOCKED, "its end unlocked the watch");
+        lv_indev_delete(in);
+        advance(2000);
+    }
 
     // ---- demo: after the serial command "demo on" ----
     web4DemoSet(true);
