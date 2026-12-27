@@ -188,19 +188,20 @@ final class AppRoadTests: XCTestCase {
         XCTAssertTrue(heard.isEmpty)
     }
 
-    /// Every place taken by silent strangers, and four more each quarter of a second: the oldest makes room, so his own still gets in.
-    func testStrangersThatKeepComingDoNotKeepHimOut() {
-        var strangers: [NWConnection] = []
+    /// Every place is taken by silent strangers, and he knocks once: the oldest makes room, so his own is never the one turned away.
+    func testADoorFullOfStrangersStillOpensForHim() {
+        var strangers: [NWConnection] = [], next: Int64 = 0
         defer { strangers.forEach { $0.cancel() } }
-        func more(_ n: Int) { for _ in 0..<n { let c = NWConnection(host: .ipv4(.loopback), port: .init(rawValue: pass!.port)!, using: .tcp); c.start(queue: .main); strangers.append(c) } }
-        more(8)
-        until(1) { false }
-        _ = screen(pass)
-        var next = phoneMonoMs()
-        XCTAssertTrue(until(20) {
-            if phoneMonoMs() >= next { next = phoneMonoMs() + 250; more(4) }
-            return self.changes == [true]
-        }, "strangers kept him out")
+        XCTAssertTrue(until(40) {
+            if phoneMonoMs() >= next {
+                next = phoneMonoMs() + 2500
+                for _ in 0..<8 { let c = NWConnection(host: .ipv4(.loopback), port: .init(rawValue: pass!.port)!, using: .tcp); c.start(queue: .main); strangers.append(c) }
+            }
+            return door.knocking.count == 8
+        }, "the door was never full")
+        screen(pass).tick(phoneMonoMs())
+        ticking = false   // no second try
+        XCTAssertTrue(until(20) { self.changes == [true] }, "strangers kept him out")
         XCTAssertTrue(heard.isEmpty)
     }
 

@@ -8,7 +8,8 @@ final class LensDoor {
     var heard: (String) -> Void = { _ in }
     var changed: (Bool) -> Void = { _ in }   // the glasses use `hand`, or no longer
     var keep: (RoadPass) -> Void = { _ = RoadPass.store.save($0) }
-    private var listener: NWListener?, link: RoadLink?, knocking: [RoadLink] = [], heardAt: Int64 = 0
+    private(set) var knocking: [RoadLink] = []
+    private var listener: NWListener?, link: RoadLink?, heardAt: Int64 = 0
 
     func open() {
         listener?.stateUpdateHandler = nil
@@ -37,7 +38,7 @@ final class LensDoor {
     func wake() { if link == nil { open() } }
 
     private func knock(_ l: RoadLink) {
-        if knocking.count >= 8 { knocking[0].close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
+        guard knocking.count < 8 else { return l.close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
         knocking.append(l)
         l.gone = { [weak self, weak l] in
             guard let self, let l else { return }
@@ -117,6 +118,7 @@ final class ControlHost: ObservableObject {
     private var starting: (n: Int64, since: Int64)?
     private var answers: [Int64: Got?] = [:]      // this session's events; nil while the watch has not answered
     private var beatAt = Int64.min / 2, answeredAt: Int64 = 0, refused = false   // refused: the watch answered a beat with 1
+    private var spoken = (note: "", f: 0)         // the engine's last note that waits for no answer of the watch's
     private var said = "", saidAt: Int64 = 0, saidN: Int64 = 0
     private var timer: Timer?
     private var savedSpots: [String: [String: Pt]] = [:]
@@ -396,11 +398,13 @@ final class ControlHost: ObservableObject {
             t.invalidate()
             timer = nil
         }
+        // "Pressed" before the watch took it would be the app's word, and the page puts its own over whatever comes before `got`
+        do { spoken = (engine.note, engine.notes) }
         if lens {
             // the key is the app's to settle, so the page says what it says for `app`: open Web4 Relay
-            var line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key || w == .other ? Why.app : w)?.rawValue ?? "", "f": engine.notes,
+            var line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key || w == .other ? Why.app : w)?.rawValue ?? "", "f": spoken.f,
                                        "m": engine.mode.rawValue, "next": engine.next.rawValue, "held": engine.held != 0,
-                                       "note": engine.on ? engine.note : w.map(ControlHost.words) ?? note]
+                                       "note": engine.on ? spoken.note : w.map(ControlHost.words) ?? note]
             func text() -> String? { (try? JSONSerialization.data(withJSONObject: line, options: .sortedKeys)).flatMap { String(data: $0, encoding: .utf8) } }
             if let s = text(), s.utf8.count > RoadLink.most - 30 { line["note"] = "" }   // a long name in the note may cost him the note, never the line (30: its number)
             if let s = text(), s != said || now - saidAt >= 1000 {

@@ -1072,6 +1072,18 @@ final class ControlHostTests: XCTestCase {
         XCTAssertEqual(got(2).last, "refused"); XCTAssertEqual(state["note"] as? String, "Nothing to undo")
     }
 
+    /// Found by playing the app's lines to the page: the note came before the watch's word, which then wiped it off his strip.
+    func testANoteWaitsForTheWatchesWord() throws {
+        begin(); lines = []
+        press(now - 5); run(10)
+        XCTAssertEqual(got(2), []); XCTAssertNotEqual(state["note"] as? String, "Pressed", "nobody has taken it yet")
+        run(30)
+        let said = lines.map(\.line), answer = said.firstIndex { $0.contains(#""k":"got""#) }, note = said.firstIndex { $0.contains("Pressed") }
+        XCTAssertLessThan(try XCTUnwrap(answer), try XCTUnwrap(note))
+        code = 4; press(now - 5); run(30); XCTAssertEqual(got(3), ["busy"])
+        code = 0; page(#""k":"say","text":"play""#); XCTAssertEqual(state["note"] as? String, "PLAY", "what needs no watch is said at once")
+    }
+
     func testALineTooLongForTheRoadLosesItsNoteAndNotItself() {
         begin()
         page(#""k":"say","text":"name this short""#); XCTAssertEqual(state["note"] as? String, "Saved short for this app")
@@ -1110,7 +1122,12 @@ final class ControlHostTests: XCTestCase {
         }
         to(now + 1500); keep(rows.count - 1)
         XCTAssertFalse(h.on)
-        for (i, r) in rows.enumerated() { if let want = r.want, let m = LensMessage(r.line) { XCTAssertEqual(got(Int(m.n)).first, want, "line \(i): \(r.line)") } }
+        for (i, r) in rows.enumerated() {
+            guard let want = r.want, let m = LensMessage(r.line) else { continue }
+            // his leaving takes the let-go's answer with it when both come at once: the page has left too, and hears neither
+            let left = rows[(i + 1)...].first.map { $0.at == r.at && LensMessage($0.line)?.what == .end } ?? false
+            XCTAssertEqual(got(Int(m.n)).first, left ? nil : want, "line \(i): \(r.line)")
+        }
         // a press is Space, Return, or a button that was up going down
         var down = false, presses = 0
         for p in played {
