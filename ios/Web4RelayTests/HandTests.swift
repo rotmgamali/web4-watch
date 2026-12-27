@@ -33,7 +33,9 @@ final class WatchKeyTests: XCTestCase {
         XCTAssertEqual(key.id, try v("keyid")); XCTAssertEqual(key.proof, try v("proof"))
         var no = try exchange()
         _ = no.take(try frame("offer"))
-        XCTAssertEqual(no.take(try frame("answer_no")), .over("You pressed No on the watch."))
+        XCTAssertEqual(no.take(try frame("answer_no")), .over(KeyExchange.watchSays[1]!))
+        XCTAssertTrue(KeyExchange.watchSays[1]!.contains("Allow a phone"), "an ASK he did not open on the watch is answered 1 too")
+        XCTAssertTrue(KeyExchange.watchSays[4]!.contains("not from this app. Press No there"))
     }
 
     func testAnythingElseGivesNoKey() throws {
@@ -61,6 +63,22 @@ final class WatchKeyTests: XCTestCase {
             let f = Frame(stream: Frame.linkStream, type: .hid, seq: seq, payload: try XCTUnwrap(cmd.payload(age: age)))
             XCTAssertEqual(key.seal(f, nonce: nonce).bytes, try v(name), name)
         }
+    }
+
+    func testTheWatchesWordIsTheVectorsAndNothingElseIs() throws {
+        let key = WatchKey(bytes: try v("key")), nonce = try v("nonce")
+        for (name, seq, result) in [("ack_beat", UInt16(0x0103), UInt8(0)), ("ack_beat_cannot", 0x0103, 1), ("ack_home", 0x0104, 0), ("ack_point_old", 0x0105, 2), ("ack_type_full", 0xFFFF, 4)] {
+            let f = try frame(name)
+            XCTAssertEqual(f.type, .ack); XCTAssertEqual(f.seq, seq, name); XCTAssertEqual(f.payload.first, result, name)
+            XCTAssertTrue(key.vouches(for: f, nonce: nonce), name)
+            for i in 0..<f.payload.count { var bad = f; bad.payload[bad.payload.startIndex + i] ^= 1; XCTAssertFalse(key.vouches(for: bad, nonce: nonce), "\(name), byte \(i)") }
+            var other = f; other.seq ^= 1; XCTAssertFalse(key.vouches(for: other, nonce: nonce), "another frame's answer")
+            XCTAssertFalse(key.vouches(for: f, nonce: Data(count: 16)), "another connection's")
+            XCTAssertFalse(WatchKey(bytes: Data(count: 32)).vouches(for: f, nonce: nonce))
+            for n in 0..<f.payload.count { var short = f; short.payload = f.payload.prefix(n); XCTAssertFalse(key.vouches(for: short, nonce: nonce)) }
+        }
+        XCTAssertFalse(key.vouches(for: try frame("ack_wrong_seal"), nonce: nonce))
+        XCTAssertFalse(key.vouches(for: key.seal(Frame(stream: 0xFF, type: .ack, seq: 0x0104, payload: Data([0])), nonce: nonce), nonce: nonce), "our own seal sent back")
     }
 
     func testWhatAWatchSaysAndWhatAnOlderOneSays() throws {
@@ -167,6 +185,22 @@ final class AppRoadTests: XCTestCase {
         _ = screen(pass)
         XCTAssertTrue(until(40) { self.changes == [true] }, "strangers kept him out")   // long only for the hosted Mac's own stops
         print("STRANGERS: his own road was up after \(phoneMonoMs() - t) ms")
+        XCTAssertTrue(heard.isEmpty)
+    }
+
+    /// Every place taken by silent strangers, and four more each quarter of a second: the oldest makes room, so his own still gets in.
+    func testStrangersThatKeepComingDoNotKeepHimOut() {
+        var strangers: [NWConnection] = []
+        defer { strangers.forEach { $0.cancel() } }
+        func more(_ n: Int) { for _ in 0..<n { let c = NWConnection(host: .ipv4(.loopback), port: .init(rawValue: pass!.port)!, using: .tcp); c.start(queue: .main); strangers.append(c) } }
+        more(8)
+        until(1) { false }
+        _ = screen(pass)
+        var next = phoneMonoMs()
+        XCTAssertTrue(until(20) {
+            if phoneMonoMs() >= next { next = phoneMonoMs() + 250; more(4) }
+            return self.changes == [true]
+        }, "strangers kept him out")
         XCTAssertTrue(heard.isEmpty)
     }
 

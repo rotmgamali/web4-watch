@@ -63,10 +63,10 @@ jobs:
           print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
           mkdir replay
           TEST_RUNNER_REPLAY_DIR="$PWD/replay" xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
-      - name: The presser's own pictures of made-up screens, to be replayed to a real decoder
+      - name: The presser's own pictures of made-up screens, and the app's lines to the page, to be replayed to a real decoder and page
         if: success() || failure()
         uses: actions/upload-artifact@v4
         with:
           name: replay
-          path: ios/replay/*.bin
+          path: ios/replay/*
           retention-days: 30

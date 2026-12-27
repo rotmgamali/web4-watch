@@ -32,7 +32,7 @@ final class ActTests: XCTestCase {
     }
 
     func testWatchAckToASyncIsPassedUp() {
-        XCTAssertEqual(PipeRouter().receive(Frame(stream: 0xFF, type: .ack, seq: 12, payload: Data([1])).bytes), [.watchAck(12, 1)])
+        XCTAssertEqual(PipeRouter().receive(Frame(stream: 0xFF, type: .ack, seq: 12, payload: Data([1])).bytes), [.watchAck(Frame(stream: 0xFF, type: .ack, seq: 12, payload: Data([1])))])
     }
 }
 

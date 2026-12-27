@@ -139,14 +139,17 @@ struct PhoneControlSection: View {
             LabeledContent("Now", value: controls.on ? controls.mode.rawValue.uppercased() : "Off")
             if let why = controls.why, why != .off { Text(ControlHost.words(why)).font(.footnote) }
             if !controls.note.isEmpty { Text(controls.note).font(.footnote) }
-            if controls.why == .key { Button("Allow phone control") { controls.allow() } }
+            if controls.why == .key || controls.why == .other, !controls.asking {
+                Text("First on your watch: open the screen named The watch and press Allow a phone. Then press here within two minutes.").font(.footnote)
+                Button("Allow phone control") { controls.allow() }
+            }
             if let n = controls.number { Text("\(n.prefix(3)) \(n.suffix(3))").font(.largeTitle.monospacedDigit()) }
             if let k = controls.keyNote { Text(k).font(.footnote) }
             if controls.hasKey { Button("Take back the permission", role: .destructive) { controls.forget() } }
         } header: {
             Text("Phone control")
         } footer: {
-            Text("Off until you turn it on. You allow it once, on your watch, by comparing six digits. A press goes only from your own fresh pinch: nothing older than a second reaches the watch, and no spoken word sends, pays or approves.")
+            Text("Off until you turn it on. You allow it once, on your watch, by comparing six digits. If your watch shows a number and this app does not, press No on the watch. A press goes only from your own fresh pinch: nothing older than a second reaches the watch, and no spoken word sends, pays or approves.")
         }
     }
 }

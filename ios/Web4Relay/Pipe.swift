@@ -228,7 +228,7 @@ enum PipeAction: Equatable {
     case closeTalk(UInt8, UInt8)        // the talk ended; the watch's reason (PIPE.md), 6 for a link drop
     case view(WatchView)
     case action(WatchAction)            // a whole ACT, for the door
-    case watchAck(UInt16, UInt8)        // the watch's ACK to a SYNC: 0 taken, 1 could not parse
+    case watchAck(Frame)                // the watch's ACK to a SYNC (0 taken, 1 could not parse), or a sealed one to a frame 14
     case talkLog([WatchTalkEnd])        // the watch's last talk ends, newest first
     case key(Frame)                     // the watch's part of giving the key
 }
@@ -318,7 +318,7 @@ final class PipeRouter {
             return acts.add(f).map { [.action($0)] } ?? []
         case .ack:
             guard s == Frame.linkStream else { return [] }
-            return [.watchAck(f.seq, f.payload.first ?? 1)]
+            return [.watchAck(f)]
         case .view:
             guard s == Frame.linkStream, let v = WatchView(f.payload) else { return [] }
             return [.view(v)]

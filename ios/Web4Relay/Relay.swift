@@ -298,8 +298,8 @@ final class Relay: NSObject, ObservableObject {
                 speech.close()
             case .action(let a):
                 handle(a)
-            case .watchAck(let seq, let code):
-                if !controls.answer(seq: seq, code: code), code != 0 { lastAction = "The watch could not read the last sync" }
+            case .watchAck(let ack):
+                if !controls.answer(ack), ack.payload.first != 0 { lastAction = "The watch could not read the last sync" }
             case .openTalk(let s, let format, number: let number, resume: let resume):
                 openTalk(s, format, number: number, resume: resume)
             case .talkLog(let ends):

@@ -788,17 +788,21 @@ final class LensMessageTests: XCTestCase {
     }
 }
 
+/// One line of page-lines.jsonl: what the page's own code sent in a made-up sitting (its test, `--record`), when it was there on
+/// the phone's clock, and the answer it was given.
+private struct PageLine: Decodable { var at: Int64, want: String?, line: String }
+
 /// The host with a made-up watch that has the key, checks every seal and answers, and a page that keeps what it is told.
 final class ControlHostTests: XCTestCase {
     private let keys = CredentialStore(service: "web4.test.control-key"), key = WatchKey(bytes: Data(repeating: 7, count: 32)), nonce = Data(repeating: 9, count: 16)
     private var h: ControlHost!
     private var now: Int64 = 1_000_000, up = true, seq: UInt16 = 0, s = 0, answersAfter: Int64 = 20
     private var told: [[String: Any]] = [], played: [[UInt8]] = [], owing: [(at: Int64, seq: UInt16)] = [], posted: [Frame] = []
-    private var code: UInt8 = 0, mute = false
+    private var code: UInt8 = 0, mute = false, lines: [(at: Int64, line: String)] = []
     private var kept: [String: Any?] = [:]
 
     override func setUp() {
-        for k in [ControlHost.savedLily, ControlHost.savedModes, ControlHost.savedSpots] { kept[k] = UserDefaults.standard.object(forKey: k); UserDefaults.standard.removeObject(forKey: k) }
+        for k in [ControlHost.savedLily, ControlHost.savedModes, ControlHost.savedSpots, ControlHost.savedTaken] { kept[k] = UserDefaults.standard.object(forKey: k); UserDefaults.standard.removeObject(forKey: k) }
         XCTAssertTrue(key.save(keys))
         make()
         h.lilyOn = true
@@ -818,11 +822,17 @@ final class ControlHostTests: XCTestCase {
         h.linkUp = { [unowned self] in self.up }
         h.nextSeq = { [unowned self] in self.seq += 1; return self.seq }
         h.post = { [unowned self] in self.posted.append($0) }
-        h.tell = { [unowned self] in self.told.append((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? ["bad": $0]) }
+        h.tell = { [unowned self] in self.lines.append((self.now, $0)); self.told.append((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? ["bad": $0]) }
         h.wake = { [unowned self] in self.radio() }
     }
 
     private func hello(_ k: WatchKey?) -> Data { Data([0x77, 0x34, 1]) + (k?.id ?? Data(count: 4)) + nonce }
+
+    /// The watch's answer to a frame whose seal was right.
+    private func ack(_ seq: UInt16, _ code: UInt8) -> Frame {
+        let f = Frame.ack(seq, code), seal = Data(HMAC<SHA256>.authenticationCode(for: Data([2]) + nonce + f.bytes, using: SymmetricKey(data: key.bytes))).prefix(8)
+        return Frame(stream: f.stream, type: f.type, seq: seq, payload: f.payload + seal)
+    }
 
     private func radio() {
         while let d = h.nextFrame() {
@@ -837,7 +847,7 @@ final class ControlHostTests: XCTestCase {
     private func run(_ ms: Int64) {
         for _ in 0..<(ms / 10) {
             now += 10
-            for o in owing where o.at <= now { XCTAssertTrue(h.answer(seq: o.seq, code: code)) }
+            for o in owing where o.at <= now { XCTAssertTrue(h.answer(ack(o.seq, code))) }
             owing.removeAll { $0.at <= now }
             if now % 50 == 0 { h.tick() }
         }
@@ -864,12 +874,16 @@ final class ControlHostTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: ControlHost.savedLily)
         XCTAssertFalse(ControlHost(keys: keys).lilyOn)
         h.lilyOn = true
-        h.ping(Data([0x77, 0x34])); XCTAssertEqual(state["why"] as? String, "old")      // a watch before update 25
+        h.ping(Data([0x77, 0x34])); XCTAssertEqual(state["why"] as? String, "watch", "a new watch sends a short one too, until the link takes more")
+        now += 200; h.ping(Data([0x77, 0x34])); XCTAssertEqual(state["why"] as? String, "watch")
+        now += 15_000; h.ping(Data([0x77, 0x34])); XCTAssertEqual(state["why"] as? String, "old")      // a watch before update 25
         let before = seq
         told = []; begin("b"); run(5000)
         XCTAssertEqual(got(1), ["off"]); XCTAssertEqual(seq, before, "an old watch was sent a frame 14")
-        h.ping(hello(WatchKey(bytes: Data(count: 32)))); XCTAssertEqual(state["why"] as? String, "app")   // another app's key, or none
-        XCTAssertEqual(h.why, .key); XCTAssertTrue((state["note"] as? String ?? "").contains("Allow"))
+        h.ping(hello(WatchKey(bytes: Data(count: 32)))); XCTAssertEqual(state["why"] as? String, "app")   // another app's key
+        XCTAssertEqual(h.why, .other); XCTAssertTrue((state["note"] as? String ?? "").contains("not this app"))
+        h.ping(hello(nil)); XCTAssertEqual(state["why"] as? String, "app"); XCTAssertEqual(h.why, .key)                        // none
+        XCTAssertTrue((state["note"] as? String ?? "").contains("Allow")); XCTAssertFalse((state["note"] as? String ?? "").contains("not this app"))
         h.ping(hello(key)); XCTAssertEqual(state["why"] as? String, "")
         up = false; h.linkDropped(); XCTAssertEqual(state["why"] as? String, "watch")
         h.lens(false); told = []; h.tick(); XCTAssertTrue(told.isEmpty)
@@ -1001,7 +1015,8 @@ final class ControlHostTests: XCTestCase {
     func testAllowingShowsTheNumberKeepsTheKeyAndTakesItBack() throws {
         keys.delete(); make(); h.lilyOn = true; h.ping(hello(nil)); h.lens(true)
         XCTAssertEqual(h.why, .key); XCTAssertEqual(state["why"] as? String, "app")
-        h.allow()
+        XCTAssertFalse(h.asking); h.allow(); XCTAssertTrue(h.asking)
+        h.allow(); XCTAssertEqual(posted.count, 1, "a second Allow in the same exchange")
         let watch = P256.KeyAgreement.PrivateKey(), ask = try XCTUnwrap(posted.last)
         h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([2]) + watch.publicKey.rawRepresentation))
         XCTAssertEqual(h.number?.count, 6); XCTAssertEqual(posted.count, 2)
@@ -1012,9 +1027,105 @@ final class ControlHostTests: XCTestCase {
         let sum = Data(SHA256.hash(data: pub + watch.publicKey.rawRepresentation + salt))
         let k = WatchKey(bytes: Data(HMAC<SHA256>.authenticationCode(for: Data("web4 key 25".utf8) + sum, using: SymmetricKey(data: z))))
         h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([4, 0]) + k.proof))
-        XCTAssertNil(h.number); XCTAssertTrue(h.hasKey); XCTAssertNil(h.why)
+        XCTAssertNil(h.number); XCTAssertTrue(h.hasKey); XCTAssertNil(h.why); XCTAssertFalse(h.asking)
         XCTAssertEqual(WatchKey.load(keys), k)
-        h.forget(); XCTAssertNil(WatchKey.load(keys)); XCTAssertEqual(h.why, .key)
+        h.ping(hello(k)); h.forget(); XCTAssertNil(WatchKey.load(keys)); XCTAssertEqual(h.why, .key, "the watch still holds it, and it was his own")
         h.allow(); h.linkDropped(); XCTAssertNil(h.number); XCTAssertTrue(h.keyNote?.contains("Try again") == true)
+    }
+
+    func testOnlyTheWatchesSealedWordCountsForAFrameOfOurs() {
+        begin(); mute = true
+        page(#""k":"nav","d":"up""#); let nav = seq
+        XCTAssertTrue(h.answer(.ack(nav, 0))); XCTAssertEqual(got(2), [], "a 0 to another app's frame under our number")
+        XCTAssertTrue(h.answer(.ack(nav, 1))); XCTAssertTrue(h.on, "a 1 to another app's junk ended his session")
+        XCTAssertTrue(h.answer(Frame(stream: 0xFF, type: .ack, seq: nav, payload: Data([1]) + Data(count: 8)))); XCTAssertTrue(h.on)
+        XCTAssertFalse(h.answer(.ack(nav &+ 1000, 1)), "a SYNC's answer is still Relay's")
+        XCTAssertTrue(h.answer(ack(nav, 0))); XCTAssertEqual(got(2), ["done"])
+        XCTAssertFalse(h.answer(ack(nav, 0)), "and it counts once")
+        page(#""k":"nav","d":"up""#); XCTAssertTrue(h.answer(ack(seq, 1))); XCTAssertFalse(h.on, "the watch's own 1 ends it")
+        // nor does an unsealed word start one, or say the watch refuses
+        now += 5000; h.tick(); let beat = seq
+        XCTAssertTrue(h.answer(.ack(beat, 1))); XCTAssertNil(h.why)
+        s = 0; page(#""k":"begin""#, sid: "b"); XCTAssertTrue(h.answer(.ack(seq, 0))); XCTAssertFalse(h.on)
+        XCTAssertTrue(h.answer(ack(seq, 0))); XCTAssertTrue(h.on)
+    }
+
+    func testTakingBackThePermissionLetsGoOfAHeldFingerFirst() {
+        begin()
+        page(#""k":"grab","ph":"down","g":1,"x":0,"y":0"#); run(30)
+        XCTAssertEqual(state["held"] as? Bool, true); played = []
+        h.forget()
+        XCTAssertEqual(played.map { [$0[0], $0[3]] }, [[3, 0]], "the let-go needs the key")
+        XCTAssertFalse(h.on); XCTAssertNil(WatchKey.load(keys)); XCTAssertEqual(h.why, .key)
+    }
+
+    func testANoteSaidAgainIsCountedAndUndoIsOfThisSession() {
+        begin()
+        page(#""k":"say","text":"open notes""#); let first = state
+        XCTAssertEqual(got(2), ["refused"]); XCTAssertEqual(first["note"] as? String, "Typing is off for now")
+        run(300); XCTAssertEqual(state["f"] as? Int, first["f"] as? Int, "nothing new was said")
+        page(#""k":"say","text":"open notes""#)
+        XCTAssertEqual(state["note"] as? String, "Typing is off for now")
+        XCTAssertGreaterThan(state["f"] as? Int ?? 0, first["f"] as? Int ?? .max)
+        page(#""k":"nav","d":"up""#); run(30)
+        begin("b"); page(#""k":"sys","a":"undo""#, sid: "b"); run(30)
+        XCTAssertEqual(got(2).last, "refused"); XCTAssertEqual(state["note"] as? String, "Nothing to undo")
+    }
+
+    func testALineTooLongForTheRoadLosesItsNoteAndNotItself() {
+        begin()
+        page(#""k":"say","text":"name this short""#); XCTAssertEqual(state["note"] as? String, "Saved short for this app")
+        page("\"k\":\"say\",\"text\":\"name this \(String(repeating: "x", count: 900))\"")
+        XCTAssertEqual(got(3), ["done"]); XCTAssertEqual(state["note"] as? String, ""); XCTAssertEqual(state["on"] as? Bool, true)
+        run(2500)
+        XCTAssertTrue(lines.allSatisfy { $0.line.utf8.count <= Web4Relay.RoadLink.most }, "\(lines.map(\.line.utf8.count).max()!) bytes: RoadLink drops it without a word")
+    }
+
+    /// The page and the app against each other: every line the page's own code sent in a made-up sitting, at its own time, through
+    /// this host. The page believed it was answered `want`; the app must say the same, and play a press only where the page asked.
+    /// With REPLAY_DIR set, everything the app said back is kept, for the page's test to hear.
+    func testTheRecordedPageIsAnsweredAsThePageBelieved() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("page-lines.jsonl")
+        let rows = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map { try JSONDecoder().decode(PageLine.self, from: Data($0.utf8)) }
+        XCTAssertGreaterThan(rows.count, 40)
+        let echo = try XCTUnwrap(handEcho(rows[0].line, now: 5)); XCTAssertTrue(echo.contains(#""p":5"#))   // the extension's half answers the first
+        h.lens(false); now = rows[0].at - 500; make(); h.ping(hello(key)); told = []; lines = []; played = []; owing = []; h.lens(true)
+        func to(_ t: Int64) {
+            while now < t {
+                now += 1
+                for o in owing where o.at <= now { XCTAssertTrue(h.answer(ack(o.seq, 0))) }
+                owing.removeAll { $0.at <= now }
+                if now % 50 == 0 { h.tick() }
+            }
+        }
+        var out: [[String: Any]] = [], asked = 0
+        func keep(_ after: Int) { for l in lines { out.append(["at": l.at, "after": after, "line": l.line]) }; lines = [] }
+        for (i, r) in rows.enumerated().dropFirst() {
+            to(r.at); keep(i - 1)
+            let m = try XCTUnwrap(LensMessage(r.line), "line \(i) is not read"); XCTAssertNotEqual(m.what, .unknown, "line \(i): \(r.line)")
+            h.hear(r.line)
+            if case .event(.press) = m.what { asked += 1 }
+            if case .event(.grab(.down, _, _, _)) = m.what { asked += 1 }
+            keep(i)
+        }
+        to(now + 1500); keep(rows.count - 1)
+        XCTAssertFalse(h.on)
+        for (i, r) in rows.enumerated() { if let want = r.want, let m = LensMessage(r.line) { XCTAssertEqual(got(Int(m.n)).first, want, "line \(i): \(r.line)") } }
+        // a press is Space, Return, or a button that was up going down
+        var down = false, presses = 0
+        for p in played {
+            if p[0] == 1, p[3] == 7, [0x28, 0x2C].contains(p[6]) { presses += 1 }
+            if p[0] == 3 { if p[3] != 0, !down { presses += 1 }; down = p[3] != 0 }
+            XCTAssertNotEqual(p[0], 2, "typed")
+        }
+        XCTAssertFalse(down); XCTAssertEqual(presses, asked + 3, "his pinches and grabs, and three taps in the match: one, then one and the bridge")
+        // how each reason sounds
+        let reasons: [(String, () -> Void)] = [("switch", { self.h.lilyOn = false }), ("key", { self.h.lilyOn = true; self.h.ping(self.hello(nil)) }), ("other", { self.h.ping(self.hello(WatchKey(bytes: Data(count: 32)))) }),
+                                               ("watch", { self.up = false; self.h.linkDropped() }), ("old", { self.up = true; self.h.ping(Data([0x77, 0x34])); self.now += 15_000; self.h.ping(Data([0x77, 0x34])) })]
+        for (why, make) in reasons { make(); h.tick(); out.append(["why": why, "line": try XCTUnwrap(lines.last?.line)]); lines = []; now += 1100 }
+        out.append(["why": "asleep", "line": Web4RelayTests.AppRoad.away(now)])
+        guard let dir = ProcessInfo.processInfo.environment["REPLAY_DIR"] else { return }
+        let text = try out.map { String(decoding: try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self) + "\n" }.joined()
+        try text.write(to: URL(fileURLWithPath: dir).appendingPathComponent("app-lines.jsonl"), atomically: true, encoding: .utf8)
     }
 }

@@ -37,7 +37,7 @@ final class LensDoor {
     func wake() { if link == nil { open() } }
 
     private func knock(_ l: RoadLink) {
-        guard knocking.count < 8 else { return l.close() }   // any app may knock; it has two seconds to prove itself
+        guard knocking.count < 8 else { return l.close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
         knocking.append(l)
         l.gone = { [weak self, weak l] in
             guard let self, let l else { return }
@@ -73,14 +73,14 @@ final class LensDoor {
 /// (Controls.swift) says what they do, and its commands go to the watch as sealed frame 14, only while the link is paired,
 /// only with the key he gave on the watch, and only with the switch on.
 final class ControlHost: ObservableObject {
-    static let savedLily = "controls.lily", savedSpots = "controls.spots", savedModes = "controls.modes"
-    static let beatMs: Int64 = 4000        // the watch keeps the link quick for 6 s after one, and its answer keeps iOS from putting this app to sleep
+    static let savedLily = "controls.lily", savedSpots = "controls.spots", savedModes = "controls.modes", savedTaken = "controls.taken"
+    static let beatMs: Int64 = 4000        // the watch keeps the link quick for 10 s after one, and its answer keeps iOS from putting this app to sleep
     static let quickMs: Int64 = 250        // a session is on once a beat was answered this fast
     static let startMs: Int64 = 2500       // and not at all if none was in this time (the page waits 3 s)
     static let goneMs: Int64 = 9000        // no answer from the watch this long: the road is broken
 
     /// Why there is no control now, in the page's words; nil when a pinch can start it.
-    enum Why: String { case off = "switch", app, watch, old, key }
+    enum Why: String { case off = "switch", app, watch, old, key, other }
 
     /// Off by default; nothing is taken while it is off.
     @Published var lilyOn = UserDefaults.standard.bool(forKey: ControlHost.savedLily) {
@@ -96,6 +96,7 @@ final class ControlHost: ObservableObject {
     @Published private(set) var why: Why? = .off
     @Published private(set) var number: String?    // the six digits to compare with the watch's
     @Published private(set) var keyNote: String?
+    @Published private(set) var asking = false     // an exchange with the watch is open: a second Allow would only be told "busy"
 
     var wake: () -> Void = {}   // something waits: Relay takes it with nextFrame() when the radio has room
     var linkUp: () -> Bool = { false }
@@ -109,7 +110,8 @@ final class ControlHost: ObservableObject {
     private var sink = HidSink()
     private var key: WatchKey?
     private var hello: WatchHello?
-    private var giving: (exchange: KeyExchange, since: Int64)?
+    private var shortPing: Int64?, old = false    // the first PING without a key's fields on this link; a second one says it is an older watch
+    private var giving: KeyExchange? { didSet { if asking != (giving != nil) { asking = giving != nil } } }
     private var lens = false                      // the glasses use `hand`
     private var sid: String?, past: [String] = []
     private var starting: (n: Int64, since: Int64)?
@@ -203,13 +205,18 @@ final class ControlHost: ObservableObject {
     /// The watch's PING: what it says about its key, and this connection's nonce (nil from an update before 25).
     func ping(_ payload: Data) {
         hello = WatchHello(payload)
+        let now = clock()
+        if hello != nil { (shortPing, old) = (nil, false) } else { shortPing = now; old = true }   // a new watch sends short ones too, until the link takes longer frames
         publish()
     }
 
-    /// The watch's ACK; false when it answers something else (a SYNC), which Relay handles as before.
-    func answer(seq: UInt16, code: UInt8) -> Bool {
+    /// The watch's ACK; false when it answers something else (a SYNC), which Relay handles as before. Under one of our numbers only
+    /// the watch's sealed word counts: another app can have it answer a frame of its own under that number, but never sealed.
+    func answer(_ ack: Frame) -> Bool {
+        guard sink.flying[ack.seq] != nil else { return false }
+        guard let key, let hello, key.vouches(for: ack, nonce: hello.nonce), let code = ack.payload.first else { return true }
         let now = clock()
-        guard let f = sink.answer(seq: seq, code: code) else { return false }
+        guard let f = sink.answer(seq: ack.seq, code: code) else { return false }
         answeredAt = now
         if f.out.cmd == .beat {
             refused = code == 1
@@ -237,6 +244,7 @@ final class ControlHost: ObservableObject {
     func linkDropped() {
         sink.linkDropped()
         hello = nil
+        (shortPing, old) = (nil, false)
         refused = false
         if giving != nil { over("The watch link dropped. Try again.") }
         end("The watch link dropped: phone control off")
@@ -258,24 +266,26 @@ final class ControlHost: ObservableObject {
     func allow() {
         guard linkUp(), hello != nil else { return }
         let e = KeyExchange(seq: nextSeq())
-        giving = (e, clock())
+        giving = e
         number = nil
         keyNote = "Asking your watch..."
         post(e.ask)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 75) { [weak self] in
-            if let self, self.giving?.exchange.seq == e.seq { self.over("The watch did not answer. Try again.") }
+        for (s, always) in [(10.0, false), (75, true)] {   // its half comes at once or not at all; his own answer has a minute
+            DispatchQueue.main.asyncAfter(deadline: .now() + s) { [weak self] in
+                if let self, self.giving?.seq == e.seq, always || self.number == nil { self.over("The watch did not answer. Try again.") }
+            }
         }
     }
 
     func keyFrame(_ f: Frame) {
         guard var g = giving else { return }
-        let step = g.exchange.take(f)
+        let step = g.take(f)
         giving = g
         switch step {
         case .ignored: break
         case .show(let frame, let n):
             number = n
-            keyNote = "Your watch asks: Let this phone control itself? Press Allow there only if it shows this same number."
+            keyNote = "Your watch asks you too. Press Allow there only if it shows this same number. Any other number: press No."
             post(frame)
         case .over(let s): over(s)
         case .kept(let k):
@@ -290,16 +300,26 @@ final class ControlHost: ObservableObject {
 
     private func over(_ s: String) { giving = nil; number = nil; keyNote = s }
 
-    /// Without the phone's half the watch's is worth nothing; the next Allow replaces it.
-    func forget() { keys.delete(); key = nil; keyNote = nil; end("Phone control ended"); publish() }
+    /// Without the phone's half the watch's is worth nothing; the next Allow replaces it. A held finger is let go while there is
+    /// still a key to seal it with. shortcut: only if the radio has room at this moment, else the watch lets go by itself in 1.5 s.
+    func forget() {
+        keys.delete()
+        key = nil
+        end("Phone control ended")
+        keyNote = nil
+        publish()
+    }
 
     // MARK: the clockwork
 
     private func current(_ now: Int64) -> Why? {
         if !lilyOn { return .off }
         if !linkUp() { return .watch }
-        guard let hello else { return .old }
-        if key == nil || key?.id != hello.keyid { return .key }
+        guard let hello else { return old ? .old : .watch }
+        if key == nil || key?.id != hello.keyid {
+            let none = hello.keyid == Data(count: 4) || hello.keyid == UserDefaults.standard.data(forKey: Self.savedTaken)   // or his own, taken back here
+            return none ? .key : .key
+        }
         return refused ? .watch : nil
     }
 
@@ -357,6 +377,7 @@ final class ControlHost: ObservableObject {
         case .watch: return "The watch is not ready for phone control. Is it linked, and is Phone control on there?"
         case .old: return "This watch needs its next update before it can control the phone"
         case .key: return "Open Web4 Relay and press Allow phone control"
+        case .other: return "Your watch has allowed something that is not this app. Open Web4 Relay and press Allow phone control: this app then takes its place"
         }
     }
 
@@ -375,12 +396,13 @@ final class ControlHost: ObservableObject {
             timer = nil
         }
         if lens {
-            // `key` is the app's to settle, so the page says what it says for `app`: open Web4 Relay
-            let line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key ? Why.app : w)?.rawValue ?? "",
+            // the key is the app's to settle, so the page says what it says for `app`: open Web4 Relay
+            var line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key || w == .other ? Why.app : w)?.rawValue ?? "",
                                        "m": engine.mode.rawValue, "next": engine.next.rawValue, "held": engine.held != 0,
                                        "note": engine.on ? engine.note : w.map(ControlHost.words) ?? note]
-            if let d = try? JSONSerialization.data(withJSONObject: line, options: .sortedKeys), let s = String(data: d, encoding: .utf8),
-               s != said || now - saidAt >= 1000 {
+            func text() -> String? { (try? JSONSerialization.data(withJSONObject: line, options: .sortedKeys)).flatMap { String(data: $0, encoding: .utf8) } }
+            if text() == nil { line["note"] = "" }   // a long name in the note may cost him the note, never the line (30: its number)
+            if let s = text(), s != said || now - saidAt >= 1000 {
                 said = s
                 saidAt = now
                 saidN = max(now, saidN + 1)

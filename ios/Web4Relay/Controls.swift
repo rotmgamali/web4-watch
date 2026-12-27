@@ -180,7 +180,8 @@ struct ControlEngine {
 
     private(set) var on = false
     private(set) var mode = ControlMode.navigate
-    private(set) var note = ""                // the strip's line. What he typed or searched for is only ever a count here
+    private(set) var note = "" { didSet { notes += 1 } }   // the strip's line. What he typed or searched for is only ever a count here
+    private(set) var notes = 0                // rises each time a note is set, even to the same words, so his lens says it again
     private(set) var refusal: Got?            // why the last event did nothing; nil when it acted
     private(set) var app: String?             // the app we last opened
     private(set) var held: UInt8 = 0          // buttons down on the phone
