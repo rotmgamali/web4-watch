@@ -23,8 +23,21 @@ jobs:
       - name: Build and host tests
         run: |
           set -o pipefail
-          # PlatformIO 6.1 for the library stage (its SCons matches the platform's); the platform starts its own newer one for the rest.
-          python3 -m venv $WEB4_BOX_DIR/venv && $WEB4_BOX_DIR/venv/bin/pip install -q 'platformio<6.2' esptool uv
+          # The platform (55.03.311) asks for SCons 4.8.1; the PlatformIO it starts for its second stage brings 4.11.1, so the platform
+          # deletes the running one as a wrong version ("No module named SCons.Tool.FortranCommon"). Both are given 4.11.1 here. SCons
+          # only orders the work: compiler, framework and libraries stay the pinned ones.
+          P=https://github.com/pioarduino/platform-espressif32/releases/download/55.03.311/platform-espressif32.zip
+          S=https://github.com/pioarduino/scons/releases/download/4.11.1/scons-local-4.11.1.tar.gz
+          export PLATFORMIO_CORE_DIR=$WEB4_BOX_DIR/pio
+          python3 -m venv $WEB4_BOX_DIR/venv
+          $WEB4_BOX_DIR/venv/bin/pip install -q https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.2.2.zip esptool uv
+          $WEB4_BOX_DIR/venv/bin/pio pkg install -g --skip-dependencies -p $P > /dev/null
+          python3 - "$S" <<'EOF'
+          import glob, json, sys, os
+          f, = glob.glob(os.environ['PLATFORMIO_CORE_DIR'] + '/platforms/*/platform.json')
+          d = json.load(open(f)); t = d['packages']['tool-scons']; assert t['package-version'] == '4.40801.0', t
+          t['version'] = sys.argv[1]; t['package-version'] = '4.41101.0'; json.dump(d, open(f, 'w'), indent=2); print('SCons set in', f)
+          EOF
           WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
       - name: If it failed, where the tools are
         if: failure()
