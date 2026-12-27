@@ -261,34 +261,40 @@ being read by a different mind, so it may change). What the app does with each:
 - **Rule 13:** with update 19 nothing changes except rule 5's `CLOSE` 3, which update 19 can only meet after the app was
   restarted mid-talk (it then ends the talk as "the phone closed it" at once instead of after its 3 s stall).
 
-## Update 21 in the app (iPhone relay piece 8, 2026-12-27): `HID` = 14, phone control
+## Update 21 in the app (iPhone relay pieces 8 and 10, 2026-12-27): `HID` = 14, phone control
 
-Built to `PIPE.md` "Update 21" on `watch/fw-update-21-hid` at `eb07e8c9` (fix round 1). Code: `ios/Web4Relay/Controls.swift`
-(the engine, the sink, Lily's road), `ControlHost.swift` (the switch and the wiring).
+Built to `PIPE.md` "Update 21" on `watch/fw-update-21-hid` at `eb07e8c9` (fix round 1), and to "Update 25" below. The road:
+the glasses' page, a second data channel `hand` (unordered, 200 ms), the broadcast extension, loopback (`ios/Shared/AppRoad.swift`:
+a new port and secret each time, every message authenticated), the app (`ControlHost.swift`: the switch, the session, the seal;
+`Controls.swift`: the engine and the sink), the watch. Nothing on it is kept for later or sent twice.
 
 - **seq** is the phone's one link counter, shared with `SYNC`, `LINE` and `TALK`, so every `ACK` names exactly one frame:
   the sink claims the `ACK`s of the HID frames it has in flight, and the rest go to the SYNC handling as before.
 - **age** is written at the write itself: now minus the gesture's time on the phone's clock. HID frames wait in a queue of
-  their own, taken before everything else the relay has for the watch, so a download never makes one late unseen. Lily's
-  `t` is turned into the phone's clock by the smallest gap seen, one per `sid` and `road`, never reset inside a session;
-  the first event only sets that gap (and starts phone mode). It stops at 0xFFFF.
-- **The app's own limits, tighter than the watch's:** nothing over 1,000 ms is sent; movement over 250 ms is dropped; a
-  press (Space, Return, any point with a button down) not written within 300 ms of reaching the queue is
-  cancelled, and a press is never sent twice. At most 8 HID frames wait for an answer; one with no answer in a second no
+  their own, taken before everything else the relay has for the watch, so a download never makes one late unseen. The page
+  keeps the phone's clock itself (it asks `echo` four times a second and the extension answers at once) and stamps each
+  event with it. An event over a second old, or over 50 ms ahead, plays nothing. It stops at 0xFFFF.
+- **A session** begins only with a fresh `begin`, and only once the watch has answered a beat within 250 ms; it has two lines
+  of numbers (steps of the pointer, and everything he does), and an id that has been used never opens again. A pinch carries
+  where he aimed and what his strip promised: the pointer goes there first, then the app does exactly that or nothing. Every
+  act is answered: `done` is the watch's own 0 to every frame of it, never the app's word.
+- **The app's own limits, tighter than the watch's:** nothing over 1,000 ms is sent; movement over 250 ms is dropped, and
+  goes with his next (the page sends running totals); a press (Space, Return, any point with a button down) not written
+  within 300 ms of reaching the queue is cancelled. A finger goes down only when every move before it was taken: one that
+  was refused or dropped takes the tap with it. At most 8 HID frames wait for an answer; one with no answer in a second no
   longer counts, and its number is remembered for ten. A release is never dropped for its age or held back by the 8.
-- **Return is never sent by words.** "Open", "go to" and "search for" type their words and wait 5 s for his next fresh
-  pinch, which sends Return; any other input clears the wait. "Tap (label)" only moves the highlight. The flows on
-  Command-L and Full Keyboard Access's Find are off (`Tuning.addressKey`, `findKey`) until those keys are confirmed.
-- **Answers:** 0 taken; **1 = phone control not available** (until the app has a key of its own, item 7): shown, never
-  sent again, and phone mode ends; 2 dropped as late, shown; 3 shown; 4 (full): a finger-up movement is sent again under
-  a new seq, twice at most; nothing else is.
-- **A held button** (the grab) is reported again every 500 ms with no movement, so the watch's 1.5 s let-go never fires
-  under a slow hold, even with one report lost. After 1,400 ms without a report, or a refused one, the watch has let go:
-  the app sends no button down again until a release and a new pinch. It is let go at once on the band's release, on a session or link drop, on "phone off", and after
-  3 s with no drag event.
+- **Nothing is typed** until his phone has shown that a typed space presses nothing (`Tuning.typing`, off). **Return is never
+  sent by words:** once typing is on, "open", "go to" and "search for" type their words and wait 3 s, from the watch's 0 to
+  the last of them, for a pinch begun at least 250 ms later, which sends Return; anything else at all ends the wait. The
+  flows on Command-L and Full Keyboard Access's Find are off too (`addressKey`, `findKey`).
+- **Answers:** 0 taken; 1 ends the session (the switch or the key is off on the watch, or the seal was wrong); 2, 3 and 4 are
+  told to him. No frame is ever sent again.
+- **A held button** (the grab) is only ever a fresh finger-down, never a move. It is reported again every 500 ms, so the
+  watch's 1.5 s let-go never fires under a slow hold, even with one report lost. After 1,200 ms without a report, or when its
+  own press was refused, the app sends no button down again until a release and a new pinch. It is let go at once on his
+  let-go, on the end of the session or a link, on "phone off", and after 1 s without a word of it from the page.
 - The app never sends kind 4 (glide): no part of the control map needs it (Clash Royale is tap card, tap arena).
-- Off until Lily's road is ruled: the app's "Phone control from Lily" switch is off by default, and nothing calls its
-  entry yet.
+- The app's "Phone control from Lily" switch is off by default.
 
 ## Update 25: a key of the app's own, and frame 14 on the pipe (both sides build this)
 
