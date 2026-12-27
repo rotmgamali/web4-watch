@@ -12,8 +12,9 @@
 
 enum PipeKeyKind : uint8_t { KEY_ASK = 1, KEY_OFFER = 2, KEY_SHOW = 3, KEY_ANSWER = 4 };
 enum PipeKeyResult : uint8_t { KEY_ALLOWED = 0, KEY_NO = 1, KEY_NOBODY = 2, KEY_WRONG = 3, KEY_BUSY = 4, KEY_OFF = 5 };
-static const size_t KEY_LEN = 32, KEY_PUB = 64, KEY_SALT = 16, KEY_NONCE = 16, KEY_SEAL = 8, KEY_PING_LEN = 23, KEY_OUT_MAX = 1 + KEY_PUB;
-static const uint32_t KEY_SHOW_MS = 10000, KEY_PRESS_MS = 60000, KEY_AGAIN_MS = 10000;
+static const size_t KEY_LEN = 32, KEY_PUB = 64, KEY_SALT = 16, KEY_NONCE = 16, KEY_SEAL = 8, KEY_PING_LEN = 23, KEY_OUT_MAX = 1 + KEY_PUB,
+                    KEY_ACK_LEN = 1 + KEY_SEAL;
+static const uint32_t KEY_SHOW_MS = 10000, KEY_PRESS_MS = 60000, KEY_AGAIN_MS = 10000, KEY_OPEN_MS = 120000;
 
 typedef int (*KeyRng)(void *, unsigned char *, size_t);
 
@@ -58,15 +59,34 @@ inline void web4KeyPing(uint8_t out[KEY_PING_LEN], const uint8_t *key, const uin
     memcpy(out + 7, nonce, KEY_NONCE);
 }
 
+// A seal's 32 bytes, of which 8 travel. way: 1 phone to watch, 2 watch to phone. frame: header and payload, without the seal.
+inline bool web4KeySeal(uint8_t out[32], const uint8_t *key, const uint8_t *nonce, uint8_t way, const uint8_t *frame, size_t n)
+{
+    uint8_t head[1 + KEY_NONCE] = {way};
+    memcpy(head + 1, nonce, KEY_NONCE);
+    return web4Hmac(key, out, head, sizeof(head), frame, n);
+}
+
+// The answer to a frame 14 whose seal was right, as an ACK's payload: the result, then the seal of the ACK itself. Never for
+// a frame that was not sealed: it would vouch for another app's junk under one of our numbers.
+inline bool web4KeyAck(uint8_t out[KEY_ACK_LEN], const uint8_t *key, const uint8_t *nonce, uint16_t seq, uint8_t result)
+{
+    uint8_t f[PIPE_HDR + 1], h[32];
+    size_t n = web4PipeBuild(f, sizeof(f), PIPE_PING_STREAM, PIPE_ACK, seq, &result, 1);
+    if (!web4KeySeal(h, key, nonce, 2, f, n)) return false;
+    out[0] = result;
+    memcpy(out + 1, h, KEY_SEAL);
+    return true;
+}
+
 // A frame 14 from the pipe: true when its last 8 bytes are the seal of the rest, made with this key on this connection;
 // f is then update 21's frame, the seal gone. False: f is as it was, and nothing else of the watch may move.
 inline bool web4KeyUnseal(const uint8_t *key, const uint8_t *nonce, PipeFrame &f)
 {
     if (!key || f.len < 3 + KEY_SEAL) return false;
     size_t n = f.len - KEY_SEAL;
-    uint8_t head[1 + KEY_NONCE] = {1}, h[32];  // 1: phone to watch
-    memcpy(head + 1, nonce, KEY_NONCE);
-    if (!web4Hmac(key, h, head, sizeof(head), f.data - PIPE_HDR, PIPE_HDR + n) || !web4Same(h, f.data + n, KEY_SEAL)) return false;
+    uint8_t h[32];
+    if (!web4KeySeal(h, key, nonce, 1, f.data - PIPE_HDR, PIPE_HDR + n) || !web4Same(h, f.data + n, KEY_SEAL)) return false;
     f.len = n;
     return true;
 }
@@ -75,13 +95,19 @@ inline bool web4KeyUnseal(const uint8_t *key, const uint8_t *nonce, PipeFrame &f
 // the exchange's number and return its length (0: nothing to send). Nothing here outlives its exchange.
 struct KeyExchange {
     enum Step : uint8_t { IDLE, OFFERED, ASKED } step = IDLE;
-    bool saidNo = false;
+    bool saidNo = false, opened = false;  // opened: he pressed "Allow a phone" on the watch, at openAt
     uint16_t seq = 0;
-    uint32_t at = 0, noAt = 0, number = 0;  // number: the six digits, valid while asked()
+    uint32_t at = 0, noAt = 0, openAt = 0, number = 0;  // number: the six digits, valid while asked()
     uint8_t commit[32], priv[32], pub[KEY_PUB], key[KEY_LEN];  // key: valid while asked()
 
     bool open() const { return step != IDLE; }
     bool asked() const { return step == ASKED; }
+    void allowAsks(uint32_t now)
+    {
+        opened = true;
+        openAt = now;
+    }
+    bool mayAsk(uint32_t now) const { return opened && now - openAt < KEY_OPEN_MS; }
     void reset()
     {
         step = IDLE;
@@ -96,13 +122,15 @@ struct KeyExchange {
         return 2;
     }
 
-    // on: "Phone control" is on. The curve's work is two multiplications at most in one call.
+    // on: "Phone control" is on. An ASK is taken only within 2 minutes of allowAsks(). The curve's work is two multiplications at most in one call.
     size_t take(const PipeFrame &f, uint32_t now, bool on, KeyRng rng, void *ctx, uint8_t *out)
     {
         if (!f.len) return 0;
         if (f.data[0] == KEY_ASK && f.len == 1 + sizeof(commit)) {
             if (!on) return result(out, KEY_OFF);
-            if (open() || (saidNo && now - noAt < KEY_AGAIN_MS)) return result(out, KEY_BUSY);
+            if (open()) return result(out, KEY_BUSY);
+            if (!mayAsk(now)) return result(out, KEY_NO);  // he did not ask for this: nothing shown, no 10 s
+            if (saidNo && now - noAt < KEY_AGAIN_MS) return result(out, KEY_BUSY);
             saidNo = false;
             if (!curve(nullptr, nullptr, rng, ctx)) return 0;  // no memory: the app's own wait ends it
             memcpy(commit, f.data + 1, sizeof(commit));
@@ -141,6 +169,7 @@ struct KeyExchange {
             memcpy(out + n, h, 8);
             n += 8;
         }
+        if (r == KEY_ALLOWED) opened = false;
         if (r == KEY_NO) {
             saidNo = true;
             noAt = now;
@@ -153,6 +182,7 @@ struct KeyExchange {
     bool tooLate(uint32_t now)
     {
         if (step == OFFERED && now - at >= KEY_SHOW_MS) reset();
+        opened = mayAsk(now);  // kept false, or the clock's wrap would open it again
         return asked() && now - at >= KEY_PRESS_MS;
     }
 

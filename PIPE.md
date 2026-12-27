@@ -414,13 +414,17 @@ zero at its end. A public key is `X(32) Y(32)` on P-256, 64 bytes, without the 0
    - He presses "Allow phone control" in the app. Both sides make a fresh key pair for each exchange, never kept or used
      again; `salt` is 16 random bytes. The watch makes its pair only after `ASK`, so neither side can choose its half after
      seeing the other's: another app gets one try in a million, and he sees each one.
+   - **The watch takes an `ASK` only within 2 minutes after he opened it on the watch himself:** the row "Allow a phone" on
+     its Watch screen. At any other time the answer is 1, at once, with nothing shown, and it does not start the 10 s of a No.
+     The two minutes are for the `ASK`: an exchange begun inside them runs to its own end. They also end at his Allow.
+     A No does not end them, so he can refuse another app's question and still allow his own.
    - On `SHOW` the watch checks the commitment, and that `phonePub` is a point on the curve. The phone checks `watchPub`.
    - Both: `z` = the ECDH shared secret, X only, 32 bytes; `h` = `SHA256(phonePub | watchPub | salt)`;
      **the six digits** = the first 4 bytes of `HMAC(z, "web4 number 25" | h)` as a number, modulo 1,000,000, always shown as
      six digits, a space after the third; **the key** = `HMAC(z, "web4 key 25" | h)`, all 32 bytes.
    - The app shows its six digits when it sends `SHOW`. The watch shows "Let this phone control itself?" with its own six
      digits, Allow and No. He presses Allow only if they are the same.
-   - `ANSWER` results: 0 he pressed Allow (the watch has already stored the key); 1 he pressed No; 2 nobody answered in 60 s;
+   - `ANSWER` results: 0 he pressed Allow (the watch has already stored the key); 1 he pressed No, or he had not opened "Allow a phone" on the watch; 2 nobody answered in 60 s;
      3 the commitment or the point is wrong; 4 busy (another exchange is open, or he pressed No in the last 10 s); 5 "Phone
      control" is off on the watch. The phone keeps the key only if `proof` is right.
    - One exchange at a time. A second `ASK` while one is open is answered 4 under its own `seq` and changes nothing. An
@@ -430,16 +434,24 @@ zero at its end. A public key is `X(32) Y(32)` on P-256, 64 bytes, without the 0
      forgotten; the app keeps it in the keychain, readable after the first unlock, this device only, in the app's own group
      (the broadcast extension cannot read it). After Allow the next `PING` carries the new `keyid`; the phone does not wait for it.
 3. **`HID` = 14 on the pipe is sealed:** update 21's whole frame (header and payload), then `seal(8)` =
-   `HMAC(key, 01 | nonce | frame)[0..8]`: 01 says phone to watch (02 is kept for the other way), `nonce` is this
+   `HMAC(key, 01 | nonce | frame)[0..8]`: 01 says phone to watch (02 is the other way, below), `nonce` is this
    connection's, `frame` is the header and the payload before the seal.
    - The watch checks the seal first, comparing all 8 bytes always, and strips it; then everything is as in update 21
      (parse, age, order, room, `ACK`). No key, fewer than 11 bytes of payload, a wrong seal or an old nonce: **`ACK` 1**,
      nothing plays, **and nothing else moves**: not the order wall, not the busy link, not a release.
+   - **The `ACK` of a `HID` is sealed too:** `result(1)` then `seal(8)` = `HMAC(key, 02 | nonce | frame)[0..8]`: 02 says
+     watch to phone, `nonce` is the same one, `frame` is the `ACK`'s own header (with the `seq` of the `HID` it answers) and
+     its `result`. 13 bytes in all, so it fits a link that is still at 23.
+   - **Only a `HID` whose seal was right gets a sealed `ACK`,** whatever its result: 0, 2, 3, 4, and the 1 of
+     "off", "not subscribed" or a beat that cannot play now. The `ACK` 1 for no key, a wrong seal or an old nonce stays 1 byte, unsealed.
+     Were it sealed, another app could write a junk frame under one of our numbers and have the watch vouch for the refusal.
+   - The app believes only a sealed `ACK` for its own `HID` frames, checks all 8 bytes, and ignores any other `ACK` under
+     such a number as if it had not come. That its key is no longer the watch's it learns from the `PING`'s `keyid`.
    - `type` keeps its 200 bytes; with the seal the payload is at most 211 of the 240.
 4. **The beat, kind 0 of frame 14:** `00 age(2)` and nothing more, then the seal. It plays nothing and takes no place in the
    queue. The age and order walls hold for it. It is answered 0 when the watch could play a key and a pointer move now
    (the link is held and the phone subscribed to the keyboard and pointer reports), else 1. A beat answered 0 asks for the busy link
-   (15 to 30 ms, 6 s) as any taken command does. The app sends one every 4 s while the lens is looking at this phone and
+   (15 to 30 ms, held 10 s after the last taken frame) as any taken command does. The app sends one every 4 s while the lens is looking at this phone and
    its control switch is on: the `ACK` is also what keeps iOS from putting the app to sleep.
    On the serial line kind 0 is taken too, unsealed.
 5. **The serial line stays as it is**, unsealed: `hid <hex>`.
@@ -452,11 +464,15 @@ number). Where the contract leaves room, the watch does this:
 1. **Before the MTU is raised from 23** a 23-byte `PING` does not fit, so the 2-byte one goes, as an older watch's. The raise
    sends the full one at once. Neither `OFFER` (69 bytes) nor a sealed key fits before then either: ask after the first full `PING`.
 2. **A `PING` also goes at once when the phone subscribes to `UP`,** and after each press on the question.
-3. **`ANSWER` 3 also means "he pressed Allow, but the watch could not store the key"**; the key before it, if any, still holds.
-4. **Under 5% battery a beat is answered 1,** as a pointer move is: neither could play now.
-5. **The question is answered No** (1) by No, the side button, or anything else that opens another page. Allow does nothing in the
-   first second. A notification waits behind the question. The screen stays lit for it.
-6. **The busy link is held 10 s** after the last beat or command, then goes back to the idle one.
-7. **Serial:** `KEY kind= len= out= result= ms=` for each `KEY` frame, `KEY answer= held=`, `KEY forget held= gone=` with `f`, and
+3. **The order in which an `ASK` is answered:** 5 when "Phone control" is off, 4 while an exchange is open, 1 outside the two minutes,
+   4 within 10 s of a No. "Allow a phone" is not on the Watch screen while "Phone control" is off. A dropped link does not end the two
+   minutes, a restart does. An Allow that could not be stored does not end them either.
+4. **`ANSWER` 3 also means "he pressed Allow, but the watch could not store the key"**; the key before it, if any, still holds.
+5. **Under 5% battery a beat is answered 1,** as a pointer move is: neither could play now.
+6. **The question is answered No** (1) by No, the side button, or anything else that opens another page. Allow does nothing in the
+   first second. A notification waits behind the question, and so does what became of a card answer. The screen stays lit for it.
+   A press on Allow after the link dropped stores nothing.
+7. **The key goes with the last pairing,** by whatever road it went: looked at when the watch starts and each time a pairing or a link has ended.
+8. **Serial:** `KEY open_ms=` at "Allow a phone", `KEY kind= len= out= result= ms=` for each `KEY` frame, `KEY answer= held=`, `KEY forget held= gone=` with `f` or when no pairing is left, and
    `SELFTEST key held= asking= unsealed=` with `t`. `HID src=pipe` adds `sealed=`; a point taken from the pipe prints no line. No
    line holds a key, a digit or a nonce.

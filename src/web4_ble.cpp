@@ -355,6 +355,19 @@ static void keyEnd()  // the link or the phone is going: no answer can go, and n
     keyOutLen = 0;
 }
 
+// PIPE.md "Update 25": the key goes with the last pairing. Asked at the start and whenever a pairing or a link has ended,
+// as NimBLE itself throws a bond away when that phone pairs anew.
+static void keyKeep()
+{
+    if (keyHeld && !NimBLEDevice::getNumBonds()) keyForget();
+}
+
+void bleKeyOpen()
+{
+    keyEx.allowAsks(millis());
+    Serial.printf("KEY open_ms=%u\n", (unsigned)KEY_OPEN_MS);
+}
+
 void bleForget()
 {
     if (!bleUp) return;
@@ -405,7 +418,7 @@ static void keyAnswer(uint8_t r)
 // His press on the question; false: it was Allow and the key could not be kept.
 bool bleKeyPress(bool allow)
 {
-    if (!keyEx.asked()) return !allow;
+    if (!keyEx.asked() || !bleLinkHeld()) return !allow;  // a dropped link ended the exchange: nothing is stored
     bool kept = allow && keySave(keyEx.key);
     keyAnswer(kept ? KEY_ALLOWED : allow ? KEY_WRONG : KEY_NO);
     pingNow = true;  // the next PING names the key held now
@@ -590,7 +603,8 @@ static void onFrame(const uint8_t *b, size_t n, uint32_t held)
         bool sealed = web4KeyUnseal(keyHeld ? keyNow : nullptr, linkNonce, f);
         uint8_t a = sealed ? hidTake(f, 0, held) : HID_ACK_REFUSED;
         if (!sealed) hidUnsealed++;
-        sendFrame(PIPE_PING_STREAM, PIPE_ACK, f.seq, &a, 1);
+        uint8_t ack[KEY_ACK_LEN] = {a};  // sealed too, only for a right seal: the app believes no other
+        if (!sealed || web4KeyAck(ack, keyNow, linkNonce, f.seq, a)) sendFrame(PIPE_PING_STREAM, PIPE_ACK, f.seq, ack, sealed ? sizeof(ack) : 1);
         if (a || f.data[0] != HID_POINT)  // his hand is up to 30 points a second: those taken are only counted (sent=)
             Serial.printf("HID src=pipe seq=%u kind=%u len=%u ack=%u sealed=%s\n", f.seq, f.len ? f.data[0] : 0, (unsigned)f.len, a, sealed ? "yes" : "no");
         break;
@@ -779,6 +793,7 @@ void bleBegin()
         p.end();
     }
     keyLoad();
+    if (bleUp) keyKeep();  // forgotten under an older image that does not know the key
     if (!hidOff) {
         hid = new NimBLEHIDDevice(server);  // Device Information, HID and Battery, on the same server and the same bonded link
         hid->setManufacturer("Web4");
@@ -834,6 +849,7 @@ void bleLoop()
         hidReset();
         hidGate[0] = HidGate();
         keyEnd();
+        keyKeep();
         busy = false;
         linkGen++;
         ancsOn = false;
@@ -903,6 +919,7 @@ void bleLoop()
             if (authFails < 5) authFails++;
             advHoldUntil = millis() + (authFails < 5 ? 1000u << authFails : 30000u);
         }
+        keyKeep();
     }
     if (ancsWanted && bleLinkHeld() && !ancsTaskRunning) {
         // Discovery takes 12-30 s on an iPhone (v1c read, should 4): it runs in its own task, the loop goes on.

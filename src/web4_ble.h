@@ -10,6 +10,7 @@ void bleConfirm(bool yes);      // the side button said yes (or the 30 s ran out
 bool bleLinkHeld();             // connected, encrypted, authenticated (digits confirmed) and bonded
 bool bleAlive();                // advertising or connected: part of "healthy" for the update rollback
 void bleForget();               // delete every bond and the app's key, and drop the link; the lines say what was left
+void bleKeyOpen();              // update 25: he pressed "Allow a phone": an app may ask for its key for 2 minutes
 bool bleKeyPress(bool allow);    // update 25: his answer to "Let this phone control itself?"; false: Allow, but the key could not be kept
 bool bleQuiet();                // for an update's download: Bluetooth off and its memory freed until restart; false if NimBLE was kept
 bool bleWorking();              // a glide, typing, a held key or a burst is going out: full speed

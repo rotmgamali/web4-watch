@@ -282,6 +282,7 @@ int main()
     link(1, nonce);
     bonds.clear();
     drop();  // the same, but the link just ends
+    run(3000);  // seen when the watch advertises again
     CHECK(!keyHeld && !inFlash());
     give({1, 2});
     link(3, nonce);
