@@ -298,6 +298,7 @@ struct ControlEngine {
             endWait("Not entered: you moved the pointer")
             pointerLast = true
             grab = id
+            pinchOver = max(pinchOver, min(e.at, now))   // these closed fingers are the grab's, never a press too
             held = 1
             (grabHeard, heldReport) = (now, now)
             note = "Holding"

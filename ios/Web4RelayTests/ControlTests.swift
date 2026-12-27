@@ -154,7 +154,7 @@ final class ControlEngineTests: XCTestCase {
     func testMust3AndShould1AHoldNotReportedFor1200msIsLetGoAndNeverPressedAgain() {
         XCTAssertEqual(e.tuning.holdGoneMs, 1200)
         let ends: [() -> [HidCommand]] = [{ self.grab(.move, 5, 0, 2300) }, { self.grab(.up, 0, 0, 2300) }, { self.e.tick(now: 2301).map(\.cmd) },
-                                          { self.pinch(2300) }]
+                                          { self.pinch(2300, from: 1000) }]   // the grab's own pinch
         for last in ends {
             setUp()
             grab(.down, 0, 0, 1080)   // reported at 1,100, then the app was asleep
@@ -262,7 +262,7 @@ final class ControlEngineTests: XCTestCase {
                 case 3: ev.mode = .web
                 default: break
                 }
-                if bad != 1 { if ev.input.moving { steps = n } else { acts = n } }
+                if bad != 1 { if ev.input.moving { steps = n } else if case .grab = ev.input {} else { acts = n } }   // a let-go of another grab does not count
                 let was = e.held, out = e.take(ev, now: now).map(\.cmd)
                 if bad < 4 { XCTAssertFalse(out.contains { $0.presses && was == 0 }, "\(ev)") }
                 if roll(3) == 0 { e.finished(ev.n, roll(4) == 0 ? .busy : .done, now: now) }
@@ -630,8 +630,10 @@ final class HidSinkTests: XCTestCase {
         let play = [corner, pt(0, 195, 760), pt(1), pt(0), corner, pt(0, 98, 422), pt(1), pt(0)]
         var s = HidSink()
         s.push(play.map { out($0, 1000, 5) }, now: 1300)   // his words came 300 ms late: every move is too old
-        XCTAssertFalse(s.pump(now: 1300, linkUp: true, nextSeq: next).contains { $0.payload[3] != 0 })
-        XCTAssertFalse(s.pump(now: 1400, linkUp: true, nextSeq: next).contains { $0.payload[3] != 0 })
+        let ups = s.pump(now: 1300, linkUp: true, nextSeq: next)
+        XCTAssertFalse(ups.contains { $0.payload[3] != 0 })
+        XCTAssertTrue(s.pump(now: 1400, linkUp: true, nextSeq: next).isEmpty)
+        ups.forEach { XCTAssertNotNil(s.answer(seq: $0.seq, code: 0)) }
         XCTAssertEqual(done(s), ["5 late"])
 
         setUp()
