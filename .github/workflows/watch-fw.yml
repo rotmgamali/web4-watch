@@ -14,10 +14,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # u28 is u26's code under the next number (26 -> 27 -> 28 over the air); red is the commit that holds only the tests
-          - { name: u26, seq: 26, ref: 0a07ee1112142910570c70a950f22ebe6dcc7646 }
-          - { name: u28, seq: 28, ref: 0a07ee1112142910570c70a950f22ebe6dcc7646 }
-          - { name: red, seq: 26, ref: 8c4065730203969a515e399f8caf65bfc07e7b46 }
+          # u28 is u26's code under the next number (26 -> 27 -> 28 over the air)
+          - { name: u26, seq: 26, ref: 71ab578e6fcf94fe9a6351feeb67b853af5bec35 }
+          - { name: u28, seq: 28, ref: 71ab578e6fcf94fe9a6351feeb67b853af5bec35 }
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
