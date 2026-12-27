@@ -1,4 +1,6 @@
-# The iPhone relay app, built UNSIGNED on GitHub's hosted Mac (AltServer signs it on Andrew's Mac).
+# On branch ios/band-probe-1 this file builds Band Probe, the throwaway proof app (probe/), UNSIGNED on
+# GitHub's hosted Mac; AltStore signs it on Andrew's side. main keeps the relay's version of this file:
+# a manual run uses the file of the branch it starts from (gh workflow run ios-relay.yml --ref ios/band-probe-1).
 # Manual only: hosted Mac minutes are Andrew's money, so no push starts a run. Needs no secret.
 name: ios-relay
 on:
@@ -7,11 +9,11 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26   # Meta's toolkit 1.2.0 needs Xcode 26.4 or later; macos-15 tops out at 26.3
     timeout-minutes: 20   # the spending bound: a run past 20 minutes is cancelled
     defaults:
       run:
-        working-directory: ios
+        working-directory: probe
     steps:
       - uses: actions/checkout@v4
       - name: Newest Xcode on the runner
@@ -25,25 +27,27 @@ jobs:
           xcodegen generate
       - name: Unsigned device build, zipped to an .ipa
         run: |
-          xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -configuration Release \
+          xcodebuild -project BandProbe.xcodeproj -scheme BandProbe -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
           mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/Web4Relay.app Payload/
-          IPA="Web4Relay-${GITHUB_SHA::8}.ipa"
+          cp -R build/Build/Products/Release-iphoneos/BandProbe.app Payload/
+          ls Payload/BandProbe.app/Frameworks
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' -c 'Print :MWDAT' Payload/BandProbe.app/Info.plist
+          IPA="BandProbe-${GITHUB_SHA::8}.ipa"
           zip -qry "$IPA" Payload
           shasum -a 256 "$IPA" | tee ipa.sha256
       - uses: actions/upload-artifact@v4
         with:
-          name: web4-relay-ipa
+          name: band-probe-ipa
           path: |
-            ios/Web4Relay-*.ipa
-            ios/ipa.sha256
+            probe/BandProbe-*.ipa
+            probe/ipa.sha256
           retention-days: 30
-      - name: Unit tests on the Simulator (framing, credits, the audio path)
+      - name: Unit tests on the Simulator (the delay math)
         run: |
           UDID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           d = json.load(sys.stdin)["devices"]
           print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
-          xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
+          xcodebuild -project BandProbe.xcodeproj -scheme BandProbe -destination "id=$UDID" -derivedDataPath build test

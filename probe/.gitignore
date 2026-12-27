@@ -1,0 +1,6 @@
+BandProbe.xcodeproj/
+BandProbe/Info.plist
+build/
+Payload/
+*.ipa
+ipa.sha256
