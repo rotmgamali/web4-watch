@@ -86,7 +86,8 @@ final class ScreenPlanTests: XCTestCase {
         var top = 0
         for _ in 0..<200 { top = second(30, 0, bytes: 400) }
         XCTAssertEqual(top, 600); XCTAssertEqual(r.shrink, 1, "full size again")
-        XCTAssertEqual(second(20, 10, bytes: 1250, answered: false), 300, "nothing answered: half")
+        for _ in 0..<5 { XCTAssertEqual(second(20, 10, bytes: 1250, answered: false), 600, "nothing answered: the road was shut, not thin") }
+        XCTAssertEqual(r.shrink, 1)
     }
 
     func testTheFirstLargePictureMeasuresTheRoadAndIsNotTakenForItsTrip() {
@@ -105,35 +106,97 @@ final class ScreenPlanTests: XCTestCase {
         XCTAssertEqual([0.0, 8, 16, 33, 41, 66].map { r.hold(at: $0) }, [true, false, false, true, false, true])
     }
 
-    /// The pace against made-up roads, with a made-up presser whose pictures are as large as Apple's were on the hosted Mac.
-    func testSmoothOnMadeUpRoads() {
-        for (name, points) in [("whole", 186_000.0), ("middle", 341_040.0), ("wide", 694_800.0)] {
-            for (kbps, trip) in [(130.0, 30.0), (130, 120), (200, 30), (200, 120), (300, 30), (300, 120), (800, 30), (800, 120)] {
-                var meter = RoadMeter(), beat = ScreenBeat(), free = 0.0, dice: UInt32 = 7, size = 0.0, keys = 0
-                var answers: [(at: Double, time: Double)] = [], late: [Double] = []
-                let tick = 1000.0 / 60
-                for i in 0..<Int(30_000 / tick) {
-                    let now = Double(i) * tick
-                    while let a = answers.first, a.at <= now { meter.got(a.time, at: a.at); answers.removeFirst() }
-                    if i > 0, i % 60 == 0 { _ = meter.second() }
-                    guard beat.mayTry(at: now) else { continue }
-                    guard meter.clear(at: now) else { _ = meter.hold(at: now); continue }
-                    meter.asked(points: Int(points))
-                    let key = meter.shrink != size, pressed = points * meter.shrink * meter.shrink
-                    if key { size = meter.shrink; keys += 1 }
-                    dice = dice &* 1_664_525 &+ 1_013_904_223
-                    let miss = 0.6 + 0.8 * Double(dice >> 8) / Double(1 << 24)
-                    let bytes: Double = 60 + (key ? 27.4 * pressed.squareRoot() : max(Double(meter.kbps) * 125 / 30, 0.0028 * pressed) * miss)
-                    free = max(free, now) + bytes * 8 / kbps
-                    answers.append((free + trip, now)); beat.pressed(changed: true, at: now)
-                    meter.sent(now, bytes: Int(bytes), key: key, at: now)
-                    if now >= 3000 { late.append(free + trip / 2 - now) }
-                }
-                let fps = Double(late.count) / 27, sorted = late.sorted(), mid = sorted[sorted.count / 2], worst = sorted[sorted.count * 95 / 100]
-                print(String(format: "PACE: %@, road %.0f kbps, trip %.0f ms: %.1f pictures a second, %.0f ms late, 95th %.0f, asked %d kbps, pressed at %.2f, keys %d", name, kbps, trip, fps, mid, worst, meter.kbps, size, keys))
-                XCTAssertGreaterThan(fps, kbps < 200 ? 22 : 24, "\(name), road \(kbps), trip \(trip)")
-                XCTAssertLessThan(mid, trip / 2 + (kbps < 200 ? 260 : 110), "\(name), road \(kbps), trip \(trip)")
+    /// Every picture and every second of a made-up road, in made-up time: `kbps` at each moment (0 is shut), trips up to `wobble` ms longer.
+    /// The made-up presser's pictures are as large as Apple's were on the hosted Mac.
+    private struct Drive {
+        var late: [(at: Double, ms: Double)] = [], sizes: [Double] = [], keys: [Double] = [], kbps = 0   // a size for each second; bytes
+        init(_ points: Double, seconds: Int, trip: Double, wobble: Double = 0, road: (Double) -> Double) {
+            var meter = RoadMeter(), beat = ScreenBeat(), free = 0.0, dice: UInt32 = 7, size = 0.0, lastAnswer = 0.0
+            var answers: [(at: Double, time: Double)] = []
+            func roll() -> Double { dice = dice &* 1_664_525 &+ 1_013_904_223; return Double(dice >> 8) / Double(1 << 24) }
+            for i in 0..<seconds * 60 {
+                let now = Double(i) * 1000 / 60
+                while let a = answers.first, a.at <= now { meter.got(a.time, at: a.at); answers.removeFirst() }
+                if i > 0, i % 60 == 0 { _ = meter.second(); sizes.append(meter.shrink) }
+                guard beat.mayTry(at: now) else { continue }
+                guard meter.clear(at: now) else { _ = meter.hold(at: now); continue }
+                meter.asked(points: Int(points))
+                let key = meter.shrink != size, pressed = points * meter.shrink * meter.shrink
+                size = meter.shrink
+                let miss = 0.6 + 0.8 * roll()
+                let bytes: Double = 60 + (key ? 27.4 * pressed.squareRoot() : max(Double(meter.kbps) * 125 / 30, 0.0028 * pressed) * miss)
+                if key { keys.append(bytes) }
+                free = max(free, now)
+                var left = bytes * 8
+                while left > 0 { let can = road(free) * 5; if can >= left { free += left / can * 5; left = 0 } else { left -= can; free += 5 } }
+                lastAnswer = max(lastAnswer, free + trip + (wobble > 0 ? wobble * roll() : 0))   // the channel keeps order
+                answers.append((lastAnswer, now)); beat.pressed(changed: true, at: now)
+                meter.sent(now, bytes: Int(bytes), key: key, at: now)
+                late.append((now, lastAnswer - trip / 2 - now))
             }
+            kbps = meter.kbps
+        }
+        /// Pictures a second, how late in the middle and the 95th, from one second to another.
+        func pace(_ from: Double, _ to: Double) -> (fps: Double, mid: Double, worst: Double) {
+            let l = late.filter { $0.at >= from * 1000 && $0.at < to * 1000 }.map(\.ms).sorted()
+            return l.isEmpty ? (0, .infinity, .infinity) : (Double(l.count) / (to - from), l[l.count / 2], l[l.count * 95 / 100])
+        }
+        /// The part of the seconds after `from` spent under this size.
+        func under(_ size: Double, from: Int) -> Double { Double(sizes[from...].filter { $0 < size }.count) / Double(sizes.count - from) }
+    }
+    private let whole = 186_000.0, middle = 341_040.0, wide = 694_800.0
+
+    func testSmoothOnMadeUpRoads() {
+        for (name, points) in [("whole", whole), ("middle", middle), ("wide", wide)] {
+            for (kbps, trip) in [(130.0, 30.0), (130, 120), (200, 30), (200, 120), (300, 30), (300, 120), (800, 30), (800, 120)] {
+                let d = Drive(points, seconds: 30, trip: trip) { _ in kbps }, p = d.pace(3, 30)
+                print(String(format: "PACE: %@, road %.0f kbps, trip %.0f ms: %.1f pictures a second, %.0f ms late, 95th %.0f, asked %d kbps, pressed at %.2f, keys %d", name, kbps, trip, p.fps, p.mid, p.worst, d.kbps, d.sizes.last!, d.keys.count))
+                XCTAssertGreaterThan(p.fps, 28, "\(name), road \(kbps), trip \(trip)")
+                XCTAssertLessThan(p.mid, trip / 2 + (kbps < 200 ? 100 : 75), "\(name), road \(kbps), trip \(trip)")
+            }
+        }
+    }
+
+    /// Roads that change, long enough to grow back: the size comes back to what the road carries, and quickly.
+    func testThePictureGetsItsSizeBack() {
+        func say(_ what: String, _ d: Drive, _ from: Int) -> (fps: Double, mid: Double, worst: Double) {
+            let p = d.pace(Double(from), Double(d.sizes.count + 1))
+            print(String(format: "BACK: %@: %.1f pictures a second, %.0f ms late, 95th %.0f, asked %d kbps, ends at %.2f, under full %.0f%%, keys %d, largest %.0f bytes", what, p.fps, p.mid, p.worst, d.kbps, d.sizes.last!, d.under(1, from: from) * 100, d.keys.count, d.keys.max() ?? 0))
+            XCTAssertLessThan(d.keys.max() ?? 0, 24_000, what)
+            return p
+        }
+        for (name, points) in [("whole", whole), ("middle", middle), ("wide", wide)] {
+            for (fast, slow) in [(1500.0, 300.0), (800, 350)] {
+                let d = Drive(points, seconds: 300, trip: 60) { $0 < 60_000 ? fast : slow }, steady = Drive(points, seconds: 300, trip: 60) { _ in slow }
+                let what = "\(name), \(Int(fast)) then \(Int(slow))", p = say(what, d, 70)
+                XCTAssertEqual(d.sizes.last, steady.sizes.last, what)
+                XCTAssertLessThan(d.under(steady.sizes.last!, from: 70), 0.1, what)
+                XCTAssertGreaterThan(p.fps, 29, what); XCTAssertLessThan(p.worst, 200, what); XCTAssertLessThan(d.keys.count, 9, what)
+            }
+            let gaps = [60.4, 90.4, 120.4, 150.4]
+            let shut = Drive(points, seconds: 180, trip: 60) { t in gaps.contains { t >= $0 * 1000 && t < $0 * 1000 + 2000 } ? 0 : 1500 }
+            _ = say("\(name), four gaps of 2 s", shut, 10)
+            for g in gaps {
+                XCTAssertEqual(shut.sizes[Int(g) + 6], 1, "\(name): full size within 5 s of the gap at \(g)")
+                let p = shut.pace(g + 2, g + 25)
+                XCTAssertGreaterThan(p.fps, 29, "\(name), gap at \(g)"); XCTAssertLessThan(p.worst, 80, "\(name), gap at \(g)")
+            }
+            XCTAssertLessThan(shut.under(1, from: 10), 0.12, name); XCTAssertLessThan(shut.keys.count, 6, name)
+            for (kbps, size) in [(1500.0, 1.0), (300, points == whole ? 1 : points == middle ? 0.75 : 0.5)] {
+                let d = Drive(points, seconds: 180, trip: 30, wobble: 90) { _ in kbps }, what = "\(name), \(Int(kbps)), trips of 30 to 120 ms", p = say(what, d, 10)
+                XCTAssertLessThan(d.under(size, from: 10), 0.1, what)
+                XCTAssertGreaterThan(p.fps, 29, what); XCTAssertLessThan(p.worst, 200, what)
+            }
+            let swing = Drive(points, seconds: 200, trip: 60) { Int($0 / 10_000) % 2 == 0 ? 500 : 150 }, p = say("\(name), 150 to 500 and back", swing, 5)
+            XCTAssertGreaterThan(p.fps, 28, name); XCTAssertLessThan(p.worst, 200, name); XCTAssertLessThan(swing.keys.count, 12, name)
+        }
+        for kbps in [700.0, 900] {
+            let d = Drive(wide, seconds: 300, trip: 60) { _ in kbps }, p = say("wide, \(Int(kbps))", d, 10)
+            XCTAssertLessThan(d.under(1, from: 10), 0.1, "wide at \(kbps)")
+            XCTAssertGreaterThan(p.fps, 29); XCTAssertLessThan(p.worst, 200); XCTAssertLessThan(d.keys.count, 6)
+        }
+        for (name, points, seconds) in [("middle", middle, 3), ("wide", wide, 5)] {   // a start, and each time the glasses wake
+            XCTAssertEqual(Drive(points, seconds: 30, trip: 60) { _ in 1500 }.under(1, from: seconds - 1), 0, "\(name): full size after \(seconds) s")
         }
     }
 
@@ -231,6 +294,7 @@ final class ScreenRoadTests: XCTestCase {
         share.start()
         wait(for: [answered], timeout: 5)
         XCTAssertTrue(until(5) { lens.open }, "no road")
+        lens.say("size whole"); usleep(200_000)   // full size from the start, so no larger size is tried while key pictures are counted
         let screens = (0..<4).map { screen($0) }
         func move(_ seconds: Double, each: (Int) -> Void = { _ in }) {
             let t0 = CACurrentMediaTime()
@@ -239,7 +303,7 @@ final class ScreenRoadTests: XCTestCase {
                 let left = t0 + Double(i + 1) / 60 - CACurrentMediaTime(); if left > 0 { usleep(UInt32(left * 1e6)) }
             }
         }
-        move(3)   // under the five good seconds after which a larger size is tried
+        move(3)
         let got = lens.got
         print("SCREEN: \(got.count) pictures in 3 s, \(got.map(\.bytes).reduce(0, +) / 375) kbps, first \(got.first?.bytes ?? 0) bytes")
         XCTAssertGreaterThan(got.count, 30)
@@ -251,7 +315,7 @@ final class ScreenRoadTests: XCTestCase {
 
         lens.say("key"); move(0.5)
         XCTAssertEqual(lens.got.filter(\.key).count, 2)
-        lens.say("size whole"); move(0.5)
+        lens.say("size middle"); move(0.5)
         XCTAssertEqual(lens.got.filter(\.key).count, 3, "a new size starts with a key picture")
 
         for i in 0..<12 { lens.say(i % 2 == 0 ? "size wide" : "size whole"); move(0.05) }   // sizes changed with pictures inside the presser
@@ -296,6 +360,7 @@ final class ScreenRoadTests: XCTestCase {
             if kbps > 1000 { runner = fps } else {   // against what this machine can do at all, with no road in the way
                 XCTAssertGreaterThan(fps, min(24, runner) * (kbps < 200 ? 0.8 : 0.9), "road \(kbps), trip \(trip)")
                 XCTAssertLessThan(mid, trip / 2 + 150, "road \(kbps), trip \(trip)")
+                XCTAssertLessThan(all.map(\.bytes).max() ?? 0, 20_000, "road \(kbps), trip \(trip)")
             }
         }
     }
@@ -356,6 +421,7 @@ final class ScreenRoadTests: XCTestCase {
             let sizes = kept.map(\.bytes.count), keys = kept.filter(\.key).map(\.bytes.count)
             print("REPLAY: \(name): \(kept.count) pictures, \(sizes.reduce(0, +)) bytes, keys \(keys), largest other \(kept.filter { !$0.key }.map(\.bytes.count).max() ?? 0), passed over \(passed)")
             XCTAssertEqual(kept.count, 100); XCTAssertEqual(kept.first?.key, true); XCTAssertEqual(keys.count, name == "small" ? 2 : 1)
+            XCTAssertLessThan(keys.max() ?? 0, 30_000, name)
             guard let dir = ProcessInfo.processInfo.environment["REPLAY_DIR"] else { continue }
             var file = Data()
             for o in kept {
