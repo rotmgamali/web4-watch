@@ -20,6 +20,8 @@ final class ControlHost: ObservableObject {
     @Published private(set) var watchNote = ""   // the watch's last answer worth saying
 
     var write: ([Frame]) -> Void = { _ in }
+    var wake: () -> Void = {}             // red-first stub: not called yet
+    func nextFrame() -> Data? { nil }     // red-first stub
     var linkUp: () -> Bool = { false }
     var nextSeq: () -> UInt16 = { 0 }
 

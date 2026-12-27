@@ -38,6 +38,8 @@ struct ControlEvent: Equatable {
     var from: String               // the road and its session ("dat:1", "lily:k3f9"); numbers rise within one
     var n: Int64                   // the event's number on that road
     var mode: ControlMode? = nil   // the mode the sender believed it was in; a mismatch is dropped
+    var timed = true               // red-first stub: not read yet
+    var taps = true                // red-first stub: not read yet
 }
 
 /// One command of frame 14 (PIPE.md "Update 21" item 2). Glide is left out: no part of the map needs it.
@@ -54,6 +56,8 @@ enum HidCommand: Equatable {
         case .point(let b, _, _, _): return b != 0
         }
     }
+
+    static let release = HidCommand.point(buttons: 0, dx: 0, dy: 0, wheel: 0)
 
     var moves: Bool {
         if case .point(_, let dx, let dy, let w) = self { return dx != 0 || dy != 0 || w != 0 }
@@ -103,6 +107,7 @@ enum Keys {
     static func c(_ usage: UInt16) -> HidCommand { .key(page: 0x0C, mods: 0, usage: usage) }
     static let next = k(0x2B), previous = k(0x2B, shift), up = k(0x52), down = k(0x51)
     static let press = k(0x2C)                      // Space: Full Keyboard Access's Activate
+    static let enter = k(0x28)
     static let backspace = k(0x2A)
     static let home = c(0x40), search = c(0x221), keyboard = c(0x1AE)
     static let back = k(0x29)                       // Escape †
@@ -132,6 +137,7 @@ struct Tuning {
     var moveEveryMs: Int64 = 33       // at most 30 moves a second
     var holdRepeatMs: Int64 = 700     // a held button is reported again within each second (the watch lets go at 1.5 s)
     var holdLostMs: Int64 = 3000      // no drag event this long while held: let go
+    var findKey = false, addressKey = false   // red-first stub: not read yet
     var armMs: Int64 = 360_000        // "battle" arms Play's presses for one match
     var idleOffMs: Int64 = 180_000    // hands down 3 minutes: phone control off
     var minConfidence = 0.5
@@ -663,7 +669,7 @@ struct HidSink {
 
     mutating func push(_ outs: [HidOut], now: Int64) { waiting += outs.map { Pending(out: $0, since: now, tries: 0) } }
 
-    mutating func pump(now: Int64, linkUp: Bool, nextSeq: () -> UInt16) -> [Frame] {
+    mutating func pump(now: Int64, linkUp: Bool, nextSeq: () -> UInt16, max: Int = .max) -> [Frame] {
         flying = flying.filter { now - $0.value.since < tuning.pressMaxAgeMs }   // an answer never came: forget it
         guard linkUp else {
             if !waiting.isEmpty { note = "Not sent: the watch is not connected" }

@@ -312,6 +312,11 @@ final class Relay: NSObject, ObservableObject {
         flush()
     }
 
+    /// Red-first stub: the outbox only.
+    static func drain(_ outbox: inout [Data], hid: () -> Data?, canWrite: () -> Bool, write: (Data) -> Void) {
+        while canWrite(), !outbox.isEmpty { write(outbox.removeFirst()) }
+    }
+
     private func flush() {
         guard let watch, let downChar else { return }
         while !outbox.isEmpty, watch.canSendWriteWithoutResponse {
