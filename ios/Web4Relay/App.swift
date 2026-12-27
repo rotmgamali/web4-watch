@@ -62,6 +62,7 @@ struct ContentView: View {
                 }
                 LiveTalkSection(relay: relay)
                 PhoneControlSection(controls: relay.controls)
+                PhoneScreenSection()
                 Section("Why talks ended") {
                     if relay.talkEnds.list.isEmpty { Text("No talk has ended yet") }
                     ForEach(Array(relay.talkEnds.list.enumerated()), id: \.offset) { _, end in

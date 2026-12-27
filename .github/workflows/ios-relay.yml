@@ -8,7 +8,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20   # the spending bound: a run past 20 minutes is cancelled
+    timeout-minutes: 25   # the spending bound: a run past 25 minutes is cancelled
     defaults:
       run:
         working-directory: ios
@@ -19,6 +19,14 @@ jobs:
           X=$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate' | sort -V | tail -1)
           sudo xcode-select -s "$X"
           xcodebuild -version
+      - uses: actions/cache@v4
+        with:
+          path: ios/Vendor
+          key: rtc-${{ hashFiles('ios/build_rtc.sh') }}
+      - name: The data channel library, from source (once; then from the cache)
+        run: |
+          [ -f Vendor/iphoneos/libweb4rtc.a ] || ./build_rtc.sh
+          ls -l Vendor/*
       - name: Generate the project
         run: |
           command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
@@ -30,6 +38,12 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
           mkdir Payload
           cp -R build/Build/Products/Release-iphoneos/Web4Relay.app Payload/
+          # AltStore keeps only the entitlements it finds in each binary, so they are put there, signed by nobody
+          codesign -f -s - --entitlements screen.entitlements Payload/Web4Relay.app/PlugIns/Web4Screen.appex
+          codesign -f -s - --entitlements app.entitlements Payload/Web4Relay.app
+          for b in Payload/Web4Relay.app Payload/Web4Relay.app/PlugIns/Web4Screen.appex; do codesign -d --entitlements - --xml "$b" | grep -o 'TEAM[^<]*'; done
+          plutil -p Payload/Web4Relay.app/PlugIns/Web4Screen.appex/Info.plist
+          ls -l Payload/Web4Relay.app/PlugIns/Web4Screen.appex/Web4Screen
           IPA="Web4Relay-${GITHUB_SHA::8}.ipa"
           zip -qry "$IPA" Payload
           shasum -a 256 "$IPA" | tee ipa.sha256
@@ -40,7 +54,7 @@ jobs:
             ios/Web4Relay-*.ipa
             ios/ipa.sha256
           retention-days: 30
-      - name: Unit tests on the Simulator (framing, credits, the audio path)
+      - name: Unit tests on the Simulator (framing, credits, the audio path, the screen's road)
         run: |
           UDID=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys

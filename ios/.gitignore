@@ -3,3 +3,5 @@ Web4Relay/Info.plist
 build/
 Payload/
 *.ipa
+Vendor/
+Web4Screen/Info.plist

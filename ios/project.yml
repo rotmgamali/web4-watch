@@ -7,11 +7,19 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+settingGroups:
+  rtc:   # what build_rtc.sh put in Vendor/
+    SWIFT_INCLUDE_PATHS: $(SRCROOT)/Vendor/include
+    LIBRARY_SEARCH_PATHS: $(SRCROOT)/Vendor/$(PLATFORM_NAME)
+    OTHER_LDFLAGS: -lweb4rtc -lc++
+    ARCHS: arm64
 targets:
   Web4Relay:
     type: application
     platform: iOS
-    sources: [Web4Relay]
+    sources: [Web4Relay, Shared/LilyPhone.swift]
+    dependencies:
+      - target: Web4Screen
     settings:
       base:
         # the free (Personal Team) build; the clean com.web4guru.relay is kept for the paid account
@@ -24,15 +32,36 @@ targets:
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UIBackgroundModes: [bluetooth-central]
+        NSLocalNetworkUsageDescription: Web4 Relay sends your screen straight to your glasses, without the internet when they are near.
         NSBluetoothAlwaysUsageDescription: Web4 Relay connects to your Web4 watch and passes its sealed messages to Web4.
         NSSpeechRecognitionUsageDescription: Web4 Relay turns the watch's sound into words on this phone, without the network, and sends only the words to your team.
+  Web4Screen:   # the broadcast extension: his screen to his glasses
+    type: app-extension
+    platform: iOS
+    sources: [Web4Screen, Shared]
+    settings:
+      groups: [rtc]
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.web4guru.relay.dev.screen
+        TARGETED_DEVICE_FAMILY: "1"
+    info:
+      path: Web4Screen/Info.plist
+      properties:
+        CFBundleDisplayName: Web4 Screen
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
   Web4RelayTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [Web4RelayTests]
+    sources: [Web4RelayTests, Shared]   # the extension's own code, compiled here: no test can start a broadcast
     dependencies:
       - target: Web4Relay
     settings:
+      groups: [rtc]
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.web4guru.relay.dev.tests
         GENERATE_INFOPLIST_FILE: YES

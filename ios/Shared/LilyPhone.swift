@@ -1,0 +1,85 @@
+import Foundation
+import Security
+
+/// Lily's address and this phone's own key, in the keychain group the app and its broadcast extension share.
+struct LilyStore {
+    struct Pass: Codable, Equatable { var address: String; var key: String }
+    var group: String? = LilyStore.sharedGroup
+
+    /// AltStore puts his team in front of every group, so the team is read off an item of our own, never written down.
+    static let sharedGroup: String? = {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "web4.team", kSecAttrAccount as String: "team"]
+        var add = q
+        add[kSecValueData as String] = Data([1])
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let made = SecItemAdd(add as CFDictionary, nil)
+        guard made == errSecSuccess || made == errSecDuplicateItem else { return nil }
+        var ask = q, out: CFTypeRef?
+        ask[kSecReturnAttributes as String] = true
+        guard SecItemCopyMatching(ask as CFDictionary, &out) == errSecSuccess,
+              let has = (out as? [String: Any])?[kSecAttrAccessGroup as String] as? String, let dot = has.firstIndex(of: ".") else { return nil }
+        return has[..<dot] + ".com.web4guru.relay.phone"
+    }()
+
+    private var query: [String: Any] {
+        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "web4.lily.phone", kSecAttrAccount as String: "pass"]
+        if let group { q[kSecAttrAccessGroup as String] = group }
+        return q
+    }
+
+    @discardableResult func save(_ pass: Pass) -> Bool {
+        delete()
+        var q = query
+        q[kSecValueData as String] = try? JSONEncoder().encode(pass)
+        q[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    func load() -> Pass? {
+        var q = query, out: CFTypeRef?
+        q[kSecReturnData as String] = true
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return try? JSONDecoder().decode(Pass.self, from: d)
+    }
+
+    func delete() { SecItemDelete(query as CFDictionary) }
+
+    /// What he typed as Lily's web address, or nil. Only https: the key travels with every call.
+    static func address(_ typed: String) -> String? { nil }
+}
+
+/// The introduction, and nothing else: Lily's server passes the glasses' offer to the phone and the answer back.
+class LilyLine: NSObject, URLSessionTaskDelegate {
+    struct Offer: Equatable { var id: String; var sdp: String }
+    enum Heard: Equatable { case offer(Offer), nothing, forgotten, unreached }
+    private let address: String, key: String?
+    private lazy var session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 40   // Lily answers a wait within 20 s
+        c.httpCookieAcceptPolicy = .never
+        c.httpShouldSetCookies = false
+        return URLSession(configuration: c, delegate: self, delegateQueue: nil)
+    }()
+
+    init(address: String, key: String?) { self.address = address; self.key = key }
+
+    func post(_ path: String, _ body: [String: String], done: @escaping (Int?, [String: Any]) -> Void) {
+        guard let url = URL(string: address + path) else { return done(nil, [:]) }
+        var r = URLRequest(url: url)
+        r.httpMethod = "POST"
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let key { r.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        r.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        session.dataTask(with: r) { data, response, _ in
+            done((response as? HTTPURLResponse)?.statusCode, data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:])
+        }.resume()
+    }
+
+    static func heard(_ status: Int?, _ json: [String: Any]) -> Heard { .nothing }
+
+    func close() { session.invalidateAndCancel() }
+
+    // the key never follows a redirect
+    func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection r: HTTPURLResponse, newRequest: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
+}
