@@ -12,6 +12,7 @@ export PLATFORMIO_CORE_DIR="$W/pio"
 pipi() { if [ -x "$W/venv/bin/pip" ]; then "$W/venv/bin/pip" install -q "$@"; else python3 -m pip --python "$W/venv/bin/python" install -q "$@"; fi; }
 [ -x "$W/venv/bin/python" ] || python3 -m venv "$W/venv" 2>/dev/null || python3 -m venv --clear --without-pip "$W/venv"
 [ -x "$W/venv/bin/pio" ] || pipi platformio esptool
+[ -x "$W/venv/bin/uv" ] || pipi uv  # pioarduino makes its own venv with the uv beside python, which needs no ensurepip (the box has none)
 "$W/venv/bin/pio" --version
 "$W/venv/bin/python" -m esptool version | tail -1
 
