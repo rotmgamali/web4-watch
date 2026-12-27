@@ -75,7 +75,7 @@ final class LensDoor {
 final class ControlHost: ObservableObject {
     static let savedLily = "controls.lily", savedSpots = "controls.spots", savedModes = "controls.modes"
     static let beatMs: Int64 = 4000        // the watch keeps the link quick for 6 s after one, and its answer keeps iOS from putting this app to sleep
-    static let quickMs: Int64 = 10_000        // a session is on once a beat was answered this fast
+    static let quickMs: Int64 = 250        // a session is on once a beat was answered this fast
     static let startMs: Int64 = 2500       // and not at all if none was in this time (the page waits 3 s)
     static let goneMs: Int64 = 9000        // no answer from the watch this long: the road is broken
 
@@ -158,7 +158,7 @@ final class ControlHost: ObservableObject {
         switch m.what {
         case .begin:
             if m.sid == sid { return }   // the same one twice
-            guard current(now) == nil, true else { return got(m.n, .off) }
+            guard current(now) == nil, abs(now - m.at) <= 1000, !past.contains(m.sid) else { return got(m.n, .off) }
             end("Phone control started again")
             sink.newSession()
             sid = m.sid
@@ -245,7 +245,7 @@ final class ControlHost: ObservableObject {
     func end(_ why: String) {
         let now = clock()
         if let s = starting { starting = nil; settled(s.n, .off) }
-        if engine.on { _ = engine.stop(why, now: now) }
+        if engine.on { send(engine.stop(why, now: now), now) }
         if sid != nil { sid = nil; answers = [:]; note(why) }
         publish()
     }
@@ -298,7 +298,7 @@ final class ControlHost: ObservableObject {
     private func current(_ now: Int64) -> Why? {
         if !lilyOn { return .off }
         if !linkUp() { return .watch }
-        guard let hello else { return .app }
+        guard let hello else { return .old }
         if key == nil || key?.id != hello.keyid { return .key }
         return refused ? .watch : nil
     }

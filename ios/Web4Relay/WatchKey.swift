@@ -26,7 +26,7 @@ struct WatchKey: Equatable {
 
     func seal(_ f: Frame, nonce: Data) -> Frame {
         var f = f
-        f.payload += mac(Data([1]) + f.bytes).prefix(8)
+        f.payload += mac(Data([1]) + nonce + f.bytes).prefix(8)
         return f
     }
 
@@ -59,7 +59,7 @@ struct KeyExchange {
         let p = [UInt8](f.payload)
         guard f.seq == seq, let kind = p.first else { return .ignored }
         switch kind {
-        case 2:
+        case 2 where key == nil:
             guard p.count == 65, let far = try? P256.KeyAgreement.PublicKey(rawRepresentation: p[1...]),
                   let z = try? mine.sharedSecretFromKeyAgreement(with: far).withUnsafeBytes({ Data($0) }) else { return .over("The watch's answer was broken. Try again.") }
             let h = Data(SHA256.hash(data: pub + Data(p[1...]) + salt)), by = SymmetricKey(data: z)
@@ -70,7 +70,7 @@ struct KeyExchange {
         case 4 where p.count >= 2 && p[1] != 0:
             return .over(KeyExchange.watchSays[p[1]] ?? "The watch said no.")
         case 4:
-            guard let key else { return .over("The watch's answer was broken. Try again.") }
+            guard let key, Data(p.dropFirst(2)) == key.proof else { return .over("The watch's answer was broken. Try again.") }
             return .kept(key)
         default:
             return .ignored
