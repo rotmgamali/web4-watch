@@ -61,8 +61,21 @@ jobs:
           import json, sys
           d = json.load(sys.stdin)["devices"]
           print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
           mkdir replay
+          python3 -W ignore ../test/host_clock.py > replay/host-clock.txt &
           TEST_RUNNER_REPLAY_DIR="$PWD/replay" xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
+      - name: "THE STANDSTILL, for this round only: the road's tests on a machine kept busy, with Apple's log lines and without"
+        if: success() || failure()
+        run: |
+          for i in 1 2 3 4 5 6 7 8; do yes > /dev/null & done
+          for arm in default disable default disable; do
+            echo "ARM $arm $(date -u +%T)"
+            TEST_RUNNER_OS_ACTIVITY_MODE=$arm xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build \
+              -only-testing:Web4RelayTests/AppRoadTests -skip-testing:Web4RelayTests/AppRoadTests/testASlowRoadIsGivenLongerEachTimeAndNeverBecomesNever \
+              -test-iterations 4 test-without-building 2>&1 | grep -E "STANDSTILL|STRANGERS|error:|passed|failed" || true
+          done
+          killall yes
       - name: The presser's own pictures of made-up screens, and the app's lines to the page, to be replayed to a real decoder and page
         if: success() || failure()
         uses: actions/upload-artifact@v4

@@ -1017,20 +1017,58 @@ final class ControlHostTests: XCTestCase {
         XCTAssertEqual(h.why, .key); XCTAssertEqual(state["why"] as? String, "app")
         XCTAssertFalse(h.asking); h.allow(); XCTAssertTrue(h.asking)
         h.allow(); XCTAssertEqual(posted.count, 1, "a second Allow in the same exchange")
-        let watch = P256.KeyAgreement.PrivateKey(), ask = try XCTUnwrap(posted.last)
-        h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([2]) + watch.publicKey.rawRepresentation))
+        let (seq, k) = try offered()
         XCTAssertEqual(h.number?.count, 6); XCTAssertEqual(posted.count, 2)
-        // the watch's half of the sum
-        let show = [UInt8](posted[1].payload), pub = Data(show[1..<65]), salt = Data(show[65...])
-        XCTAssertEqual(Data(SHA256.hash(data: Data("web4 commit 25".utf8) + pub + salt)), Data(ask.payload.dropFirst()))
-        let z = try watch.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: pub)).withUnsafeBytes { Data($0) }
-        let sum = Data(SHA256.hash(data: pub + watch.publicKey.rawRepresentation + salt))
-        let k = WatchKey(bytes: Data(HMAC<SHA256>.authenticationCode(for: Data("web4 key 25".utf8) + sum, using: SymmetricKey(data: z))))
-        h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([4, 0]) + k.proof))
+        h.keyFrame(allowed(seq, k))
         XCTAssertNil(h.number); XCTAssertTrue(h.hasKey); XCTAssertNil(h.why); XCTAssertFalse(h.asking)
         XCTAssertEqual(WatchKey.load(keys), k)
         h.ping(hello(k)); h.forget(); XCTAssertNil(WatchKey.load(keys)); XCTAssertEqual(h.why, .key, "the watch still holds it, and it was his own")
         h.allow(); h.linkDropped(); XCTAssertNil(h.number); XCTAssertTrue(h.keyNote?.contains("Try again") == true)
+    }
+
+    private func said(_ seq: UInt16, _ result: UInt8) -> Frame { Frame(stream: 0xFF, type: .key, seq: seq, payload: Data([4, result])) }
+    private func allowed(_ seq: UInt16, _ k: WatchKey) -> Frame { Frame(stream: 0xFF, type: .key, seq: seq, payload: Data([4, 0]) + k.proof) }
+
+    /// The watch's half of the exchange `allow()` has just begun: its number, and the key both now hold.
+    private func offered() throws -> (UInt16, WatchKey) {
+        let watch = P256.KeyAgreement.PrivateKey(), ask = try XCTUnwrap(posted.last)
+        h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([2]) + watch.publicKey.rawRepresentation))
+        let show = [UInt8](try XCTUnwrap(posted.last).payload), pub = Data(show[1..<65]), salt = Data(show[65...])
+        XCTAssertEqual(Data(SHA256.hash(data: Data("web4 commit 25".utf8) + pub + salt)), Data(ask.payload.dropFirst()))
+        let z = try watch.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: pub)).withUnsafeBytes { Data($0) }
+        let sum = Data(SHA256.hash(data: pub + watch.publicKey.rawRepresentation + salt))
+        return (ask.seq, WatchKey(bytes: Data(HMAC<SHA256>.authenticationCode(for: Data("web4 key 25".utf8) + sum, using: SymmetricKey(data: z)))))
+    }
+
+    /// Another app can ask under his exchange's number, and its answer comes to him. Once the watch's half is here only his own press counts.
+    func testAnAnswerToAnotherAppsQuestionDoesNotEndHisOwn() throws {
+        keys.delete(); make(); h.lilyOn = true; h.ping(hello(nil)); h.lens(true)
+        h.allow(); h.keyFrame(said(posted.last!.seq, 4)); XCTAssertFalse(h.asking, "before the watch's half it is the answer to his own")
+        h.allow(); h.keyFrame(said(posted.last!.seq, 1)); XCTAssertFalse(h.asking); XCTAssertNil(h.number)
+        h.allow()
+        var (seq, k) = try offered()
+        let number = try XCTUnwrap(h.number), note = h.keyNote
+        h.keyFrame(said(seq, 4))
+        XCTAssertEqual(h.number, number); XCTAssertEqual(h.keyNote, note); XCTAssertTrue(h.asking)
+        h.keyFrame(said(seq, 1))   // his own No, or not: he is told, may ask again, and his Allow still counts
+        XCTAssertEqual(h.number, number); XCTAssertTrue(h.keyNote?.contains("The watch said no") == true); XCTAssertFalse(h.asking)
+        h.keyFrame(said(seq, 4)); XCTAssertFalse(h.asking)
+        h.keyFrame(allowed(seq, k))
+        XCTAssertNil(h.number); XCTAssertEqual(WatchKey.load(keys), k); XCTAssertTrue(h.hasKey)
+        h.forget(); h.allow()
+        (seq, k) = try offered()
+        h.keyFrame(said(seq, 1)); h.allow()
+        XCTAssertTrue(h.asking); XCTAssertNotEqual(posted.last?.seq, seq); XCTAssertNil(h.number)
+        h.keyFrame(allowed(seq, k)); XCTAssertNil(WatchKey.load(keys), "the old question's answer, after he asked anew")
+        let new = try offered().0
+        h.keyFrame(said(new, 2)); XCTAssertNil(h.number); XCTAssertFalse(h.asking, "every other answer still ends it")
+    }
+
+    func testAWatchThatDoesNotAnswerIsSaidWithWhatToDo() {
+        keys.delete(); make(); h.lilyOn = true; h.ping(hello(nil)); h.allow()
+        let end = Date().addingTimeInterval(60)
+        while h.asking, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        XCTAssertEqual(h.keyNote, "The watch did not answer. Try again. If your watch shows no question, wait a minute first.")
     }
 
     func testOnlyTheWatchesSealedWordCountsForAFrameOfOurs() {
@@ -1081,7 +1119,30 @@ final class ControlHostTests: XCTestCase {
         let said = lines.map(\.line), answer = said.firstIndex { $0.contains(#""k":"got""#) }, note = said.firstIndex { $0.contains("Pressed") }
         XCTAssertLessThan(try XCTUnwrap(answer), try XCTUnwrap(note))
         code = 4; press(now - 5); run(30); XCTAssertEqual(got(3), ["busy"])
-        code = 0; page(#""k":"say","text":"play""#); XCTAssertEqual(state["note"] as? String, "PLAY", "what needs no watch is said at once")
+        XCTAssertEqual(state["note"] as? String, "Your watch was busy. Not done")
+        // what the watch did not take is never said to be done, in that line or any after it
+        var x = 0.0, g = 0
+        let acts: [(String, () -> Void)] = [("Pressed", { self.press(self.now - 5, x: x) }), ("Next", { self.page(#""k":"nav","d":"right""#) }), ("Home", { self.page(#""k":"sys","a":"home""#) }),
+                                            ("Tapped", { self.press(self.now - 5, x: x, as: "tap") }), ("Holding", { self.page("\"k\":\"grab\",\"ph\":\"down\",\"g\":\(g),\"x\":\(x),\"y\":0") })]
+        for (c, r, says) in [(UInt8(4), "busy", "Your watch was busy. Not done"), (2, "late", "Your watch did not say yes in time. Look before you pinch"), (3, "refused", "Your watch could not do that")] {
+            g += 1
+            for (word, act) in acts {
+                code = 0
+                if word == "Tapped" { x += 4; page("\"k\":\"ptr\",\"x\":\(x),\"y\":0"); run(30) }
+                lines = []; code = c; act(); run(1200)
+                XCTAssertEqual(got(s), [r], word); XCTAssertEqual(state["note"] as? String, says, word); XCTAssertEqual(h.note, says, word)
+                XCTAssertFalse(lines.contains { $0.line.contains(#""state""#) && $0.line.contains(word) }, "\(word), \(r)")
+            }
+            page("\"k\":\"ptr\",\"x\":\(x),\"y\":0"); page(#""k":"nav","d":"up""#); run(1200)   // the highlight again: the next pinch is a press
+        }
+        code = 0
+        // two on their way: the newer one's word is not wiped by the older one's refusal
+        mute = true
+        page(#""k":"nav","d":"up""#); let older = seq
+        page(#""k":"nav","d":"down""#); let newer = seq
+        XCTAssertTrue(h.answer(ack(newer, 0))); XCTAssertTrue(h.answer(ack(older, 4)))
+        XCTAssertEqual(got(s - 1), ["busy"]); XCTAssertEqual(got(s).last, "done"); XCTAssertEqual(state["note"] as? String, "Down")
+        mute = false; page(#""k":"say","text":"play""#); XCTAssertEqual(state["note"] as? String, "PLAY", "what needs no watch is said at once")
     }
 
     func testALineTooLongForTheRoadLosesItsNoteAndNotItself() {

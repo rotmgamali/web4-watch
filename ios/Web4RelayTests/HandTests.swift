@@ -104,8 +104,10 @@ final class WatchKeyTests: XCTestCase {
 final class AppRoadTests: XCTestCase {
     private var door = LensDoor(), pass: Web4RelayTests.RoadPass?, heard: [String] = [], changes: [Bool] = []
     private var road: Web4RelayTests.AppRoad?, said: [String] = [], ticking = true
+    private var clocks: Clocks?
 
     override func setUp() {
+        clocks = Clocks()
         door = LensDoor()
         door.keep = { [unowned self] p in self.pass = .init(port: p.port, secret: p.secret) }
         door.heard = { [unowned self] s in self.heard.append(s) }
@@ -114,13 +116,16 @@ final class AppRoadTests: XCTestCase {
         XCTAssertTrue(until(60) { self.pass != nil }, "nothing listens")   // the hosted Mac stops for half a minute now and then
     }
 
-    override func tearDown() { road?.close(); door.close(); until(0.05) { false } }
+    override func tearDown() {
+        road?.close(); door.close(); until(0.05) { false }
+        print("STANDSTILL \(name): \(clocks!.stop())")
+    }
 
     @discardableResult private func until(_ s: Double, _ ok: () -> Bool) -> Bool {
         let end = Date().addingTimeInterval(s)
         while !ok() {
             if Date() > end { return false }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            clocks!.main { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
             if ticking { road?.tick(phoneMonoMs()) }
         }
         return true
@@ -205,6 +210,31 @@ final class AppRoadTests: XCTestCase {
         XCTAssertTrue(heard.isEmpty)
     }
 
+    /// Everything the app says takes three seconds to arrive: more than the first knock is given, and still he gets in.
+    func testASlowRoadIsGivenLongerEachTimeAndNeverBecomesNever() throws {
+        let slow = try NWListener(using: .tcp), port = NWEndpoint.Port(rawValue: pass!.port)!
+        var all: [NWConnection] = [], knocks: [Int64] = []
+        defer { slow.cancel(); all.forEach { $0.cancel() } }
+        func carry(_ a: NWConnection, _ b: NWConnection, after: Double) {
+            a.receive(minimumIncompleteLength: 1, maximumLength: 2000) { d, _, over, e in
+                guard let d, !over, e == nil else { return b.cancel() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + after) { b.send(content: d, completion: .idempotent) }
+                carry(a, b, after: after)
+            }
+        }
+        slow.newConnectionHandler = { c in
+            let on = NWConnection(host: .ipv4(.loopback), port: port, using: .tcp)
+            knocks.append(phoneMonoMs()); all += [c, on]
+            c.start(queue: .main); on.start(queue: .main)
+            carry(c, on, after: 0); carry(on, c, after: 3)
+        }
+        slow.start(queue: .main)
+        XCTAssertTrue(until(20) { (slow.port?.rawValue ?? 0) != 0 })
+        _ = screen(.init(port: slow.port!.rawValue, secret: pass!.secret))
+        XCTAssertTrue(until(40) { self.changes == [true] }, "slow became never: \(knocks.count) knocks")
+        XCTAssertGreaterThan(knocks.count, 1, "the first is given up, so a dead road is still found out soon")
+    }
+
     /// One that knows the secret (it stands in for a listener on the wire): a message kept and sent again, or its own answer sent back, ends the road.
     func testAMessageIsGoodOnceAndOnlyInItsDirection() {
         let half = Data(repeating: 5, count: 16), pass = pass!
@@ -254,5 +284,85 @@ final class AppRoadTests: XCTestCase {
         XCTAssertTrue(road.save(pass!)); XCTAssertTrue(lily.save(.init(address: "https://a.b", key: "k") as Web4RelayTests.LilyStore.Pass))
         XCTAssertEqual(road.read(Web4RelayTests.RoadPass.self), pass); XCTAssertEqual(lily.load()?.key, "k")
         XCTAssertNil(lily.read(Web4RelayTests.RoadPass.self))
+    }
+}
+
+/// Who stood still, when one of the tests above did: each clock's longest gap in ms. None of the first four runs a line of ours.
+/// `thread` a plain thread that only sleeps (the machine, or this whole program), `sockets` a byte over bare loopback sockets and
+/// back (the system's network), `Network` the same through Apple's Network on a queue of its own, `print` how long this program's
+/// error output took nothing more (Apple's network writes its log lines there, and waits), `main` the main thread's turns, where the door lives.
+private final class Clocks {
+    private let lock = NSLock(), began = phoneMonoMs()
+    private var over = false, worst: [String: (ms: Int64, at: Int64)] = [:]
+    private var far: NWConnection?, near: NWConnection?, listener: NWListener?
+
+    private func saw(_ who: String, from t: Int64) {
+        let ms = phoneMonoMs() - t
+        lock.withLock { if ms > worst[who]?.ms ?? -1 { worst[who] = (ms, t - began) } }
+    }
+    private var going: Bool { lock.withLock { !over } }
+
+    func main(_ turn: () -> Void) { let t = phoneMonoMs(); turn(); saw("main", from: t) }
+
+    func stop() -> String {
+        lock.withLock { over = true }
+        near?.cancel(); far?.cancel(); listener?.cancel()
+        return lock.withLock { ["thread", "sockets", "Network", "print", "main"].map { "\($0) \(worst[$0].map { "\($0.ms) ms at \($0.at)" } ?? "never ran")" }.joined(separator: ", ") }
+    }
+
+    init() {
+        Thread.detachNewThread { [self] in while going { let t = phoneMonoMs(); usleep(10_000); saw("thread", from: t) } }
+        Thread.detachNewThread { [self] in
+            while going {
+                let t = phoneMonoMs()
+                var p = pollfd(fd: 2, events: Int16(POLLOUT), revents: 0)
+                while going, poll(&p, 1, 10) == 0 {}
+                saw("print", from: t); usleep(10_000)
+            }
+        }
+        Thread.detachNewThread { [self] in bare() }
+        let q = DispatchQueue(label: "clocks"), l = try? NWListener(using: .tcp)
+        listener = l
+        l?.newConnectionHandler = { [weak self] c in self?.lock.withLock { self?.far = c }; c.start(queue: q); Clocks.echo(c) }
+        l?.stateUpdateHandler = { [weak self, weak l] s in
+            guard let self, case .ready = s, let port = l?.port else { return }
+            let c = NWConnection(host: .ipv4(.loopback), port: port, using: .tcp)
+            self.lock.withLock { self.near = c }
+            c.start(queue: q)
+            self.round(c, q)
+        }
+        l?.start(queue: q)
+    }
+
+    private static func echo(_ c: NWConnection) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 1) { d, _, _, _ in if let d { c.send(content: d, completion: .idempotent); echo(c) } }
+    }
+
+    private func round(_ c: NWConnection, _ q: DispatchQueue) {
+        let t = phoneMonoMs()
+        c.send(content: Data([1]), completion: .idempotent)
+        c.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] d, _, _, _ in
+            guard let self, d != nil else { return }
+            self.saw("Network", from: t)
+            q.asyncAfter(deadline: .now() + 0.01) { [weak self] in if let self, self.going { self.round(c, q) } }
+        }
+    }
+
+    private func bare() {
+        var a = sockaddr_in(), n = socklen_t(MemoryLayout<sockaddr_in>.size), b: UInt8 = 1
+        a.sin_family = sa_family_t(AF_INET); a.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let door = socket(AF_INET, SOCK_STREAM, 0), one = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(door); close(one) }
+        let up = withUnsafeMutablePointer(to: &a) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(door, $0, n) == 0 && listen(door, 1) == 0 && getsockname(door, $0, &n) == 0 && connect(one, $0, n) == 0 }
+        }
+        guard up else { return }
+        let two = accept(door, nil, nil)
+        defer { close(two) }
+        while going {
+            let t = phoneMonoMs()
+            guard send(one, &b, 1, 0) == 1, recv(two, &b, 1, 0) == 1, send(two, &b, 1, 0) == 1, recv(one, &b, 1, 0) == 1 else { return }
+            saw("sockets", from: t); usleep(10_000)
+        }
     }
 }
