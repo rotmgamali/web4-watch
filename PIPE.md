@@ -289,3 +289,63 @@ Built to `PIPE.md` "Update 21" on `watch/fw-update-21-hid` at `eb07e8c9` (fix ro
 - The app never sends kind 4 (glide): no part of the control map needs it (Clash Royale is tap card, tap arena).
 - Off until Lily's road is ruled: the app's "Phone control from Lily" switch is off by default, and nothing calls its
   entry yet.
+
+## Update 25: a key of the app's own, and frame 14 on the pipe (both sides build this)
+
+iOS lets every app on the phone with Bluetooth permission write on the bonded link. So the watch takes `HID` (14) on the
+pipe only when it is sealed with a key that he gave to one app, once, by looking at both screens. Test vectors for every
+value here: `test/u25_vectors.txt` (one `name hex` a line, `#` a comment; made by `test/u25_vectors.py`, which checks its
+own curve arithmetic against RFC 5903 section 8.1). The app's tests and the watch's host tests read the same file.
+
+All numbers big-endian. `HMAC(k, m)` is HMAC-SHA256; `[0..n]` its first n bytes; `|` joins bytes; text is ASCII with no
+zero at its end. A public key is `X(32) Y(32)` on P-256, 64 bytes, without the 04 in front.
+
+1. **The watch says it can, in its `PING`.** From update 25 the `PING`'s payload is 23 bytes: `77 34` ("w4", as today)
+   `version(1)=1 keyid(4) nonce(16)`.
+   - `nonce`: 16 random bytes, new at every connection, the same until the link drops.
+   - `keyid`: `HMAC(key, "web4 id 25")[0..4]`, or `00000000` when the watch holds no key.
+   - The phone still answers with a `PONG` of the same payload (today's app does so already), and the watch still pings at
+     once on a new subscription. A `PING` of 2 bytes is an older watch: the app shows it as `old`, sends it no `KEY` and
+     no `HID`, and nothing else about the pipe, sync or talk differs.
+2. **`KEY` = 15, both ways** (stream `0xFF`, no credit, no `ACK`). `seq` is the exchange's number: the phone picks it (its
+   link counter) in `ASK`, and every frame of that exchange carries it. Payload `kind(1)` then:
+
+   | kind | way | fields |
+   |---|---|---|
+   | 1 `ASK` | phone to watch | `commit(32)` = `SHA256("web4 commit 25" \| phonePub \| salt)` |
+   | 2 `OFFER` | watch to phone | `watchPub(64)` |
+   | 3 `SHOW` | phone to watch | `phonePub(64) salt(16)` |
+   | 4 `ANSWER` | watch to phone | `result(1)`, then on result 0 only `proof(8)` = `HMAC(key, "web4 kept 25")[0..8]` |
+
+   - He presses "Allow phone control" in the app. Both sides make a fresh key pair for each exchange, never kept or used
+     again; `salt` is 16 random bytes. The watch makes its pair only after `ASK`, so neither side can choose its half after
+     seeing the other's: another app gets one try in a million, and he sees each one.
+   - On `SHOW` the watch checks the commitment, and that `phonePub` is a point on the curve. The phone checks `watchPub`.
+   - Both: `z` = the ECDH shared secret, X only, 32 bytes; `h` = `SHA256(phonePub | watchPub | salt)`;
+     **the six digits** = the first 4 bytes of `HMAC(z, "web4 number 25" | h)` as a number, modulo 1,000,000, always shown as
+     six digits, a space after the third; **the key** = `HMAC(z, "web4 key 25" | h)`, all 32 bytes.
+   - The app shows its six digits when it sends `SHOW`. The watch shows "Let this phone control itself?" with its own six
+     digits, Allow and No. He presses Allow only if they are the same.
+   - `ANSWER` results: 0 he pressed Allow (the watch has already stored the key); 1 he pressed No; 2 nobody answered in 60 s;
+     3 the commitment or the point is wrong; 4 busy (another exchange is open, or he pressed No in the last 10 s); 5 "Phone
+     control" is off on the watch. The phone keeps the key only if `proof` is right.
+   - One exchange at a time. A second `ASK` while one is open is answered 4 under its own `seq` and changes nothing. An
+     exchange ends at its `ANSWER`, 10 s after `OFFER` with no `SHOW`, or when the link drops. A `SHOW` for no open
+     exchange is dropped. The question is shown only on an unlocked watch; its 60 s run from `SHOW`.
+   - **One key at a time:** Allow replaces the key before it. The watch keeps it in NVS and deletes it when the phone is
+     forgotten; the app keeps it in the keychain, readable after the first unlock, this device only, in the app's own group
+     (the broadcast extension cannot read it). After Allow the next `PING` carries the new `keyid`; the phone does not wait for it.
+3. **`HID` = 14 on the pipe is sealed:** update 21's whole frame (header and payload), then `seal(8)` =
+   `HMAC(key, 01 | nonce | frame)[0..8]`: 01 says phone to watch (02 is kept for the other way), `nonce` is this
+   connection's, `frame` is the header and the payload before the seal.
+   - The watch checks the seal first, comparing all 8 bytes always, and strips it; then everything is as in update 21
+     (parse, age, order, room, `ACK`). No key, fewer than 11 bytes of payload, a wrong seal or an old nonce: **`ACK` 1**,
+     nothing plays, **and nothing else moves**: not the order wall, not the busy link, not a release.
+   - `type` keeps its 200 bytes; with the seal the payload is at most 211 of the 240.
+4. **The beat, kind 0 of frame 14:** `00 age(2)` and nothing more, then the seal. It plays nothing and takes no place in the
+   queue. The age and order walls hold for it. It is answered 0 when the watch could play a key and a pointer move now
+   (the link is held and the phone subscribed to the keyboard and pointer reports), else 1. A beat answered 0 asks for the busy link
+   (15 to 30 ms, 6 s) as any taken command does. The app sends one every 4 s while the lens is looking at this phone and
+   its control switch is on: the `ACK` is also what keeps iOS from putting the app to sleep.
+   On the serial line kind 0 is taken too, unsealed.
+5. **The serial line stays as it is**, unsealed: `hid <hex>`.
