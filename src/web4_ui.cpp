@@ -345,9 +345,12 @@ static void setCur(Web4Screen s)  // one serial line per page change (asked for 
 
 static void show(Web4Screen s, bool anim)
 {
-    if (askOn && cur == WEB4_SCR_ASK && s != WEB4_SCR_ASK) {  // whatever takes him off the question is a no
-        askOn = false;
-        web4HwKeyPress(false);
+    if (cur == WEB4_SCR_ASK && s != WEB4_SCR_ASK) {
+        seenVersion = web4Store.version - 1;  // a line that waited behind the question shows on the next loop
+        if (askOn) {  // whatever takes him off the question is a no
+            askOn = false;
+            web4HwKeyPress(false);
+        }
     }
     hideOverlays();
     if (s < WEB4_SCR_CARD) {
@@ -828,16 +831,16 @@ static void buildOverlays(lv_obj_t *scr)
     lv_obj_set_size(ok, 208, 44);
     lv_obj_set_pos(ok, 16, 184);
 
-    // update 25: an app asks to control the phone. Clear of the talk bar (22 px); its digits as big as the clock.
+    // update 25: an app asks to control the phone. Clear of the talk bar at two lines (40 px); its digits as big as the clock.
     o = buildOverlay(scr, WEB4_SCR_ASK, WEB4_ART_LOCKED);
     l = wrapLabel(o, &lv_font_montserrat_18, C_TEXT, "Let this phone\ncontrol itself?", 220);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(l, 10, 28);
+    lv_obj_set_pos(l, 10, 42);
     askDigits = label(o, &lv_font_montserrat_48, C_GOLDL, "");
-    lv_obj_align(askDigits, LV_ALIGN_TOP_MID, 0, 76);
+    lv_obj_align(askDigits, LV_ALIGN_TOP_MID, 0, 85);
     l = wrapLabel(o, &lv_font_montserrat_14, C_TEXT, "Allow only if your phone\nshows this same number.", 220);
     lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_pos(l, 10, 134);
+    lv_obj_set_pos(l, 10, 140);
     lv_obj_t *row = buttonRow(o);
     lv_obj_set_width(row, 208);
     lv_obj_set_pos(row, 16, 184);

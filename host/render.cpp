@@ -435,6 +435,7 @@ int main(int argc, char **argv)
         tap(170, 206);
         must(keyPress == 1, "Allow");
         advance(200);
+        must(web4UiCurrent() == WEB4_SCR_NOTICE, "the notification that waited did not come after");
         snap("u25-ask-allowed-then-the-notification");
         ask(304921);
         advance(1100);
