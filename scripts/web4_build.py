@@ -7,11 +7,6 @@ import os
 import subprocess
 from os.path import join
 
-# With custom_sdkconfig the platform replaces the SCons folder while SCons runs; the linker's helper is first wanted at the
-# very end and is then gone ("No module named SCons.Tool.FortranCommon"). Loaded here, it is already in memory.
-import SCons.Tool.FortranCommon
-print("SCons from", os.path.dirname(SCons.__file__))
-
 proj = env.subst("$PROJECT_DIR")
 # WEB4_GIT_SHA is set by scripts/box_build.sh, which builds from a git archive with no .git.
 sha = os.environ.get("WEB4_GIT_SHA", "")
