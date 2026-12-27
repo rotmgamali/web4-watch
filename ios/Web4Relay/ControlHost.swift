@@ -38,7 +38,7 @@ final class LensDoor {
     func wake() { if link == nil { open() } }
 
     private func knock(_ l: RoadLink) {
-        guard knocking.count < 8 else { return l.close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
+        if knocking.count >= 8 { knocking[0].close() }   // any app may knock, and has two seconds to prove itself: the oldest makes room, so his own is never the one turned away
         knocking.append(l)
         l.gone = { [weak self, weak l] in
             guard let self, let l else { return }
@@ -399,7 +399,7 @@ final class ControlHost: ObservableObject {
             timer = nil
         }
         // "Pressed" before the watch took it would be the app's word, and the page puts its own over whatever comes before `got`
-        do { spoken = (engine.note, engine.notes) }
+        if !answers.contains(where: { $0.value == nil }) { spoken = (engine.note, engine.notes) }
         if lens {
             // the key is the app's to settle, so the page says what it says for `app`: open Web4 Relay
             var line: [String: Any] = ["k": "state", "on": engine.on, "why": engine.on ? "" : (w == .key || w == .other ? Why.app : w)?.rawValue ?? "", "f": spoken.f,
