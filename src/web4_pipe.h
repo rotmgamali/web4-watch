@@ -10,7 +10,8 @@ enum PipeType : uint8_t { PIPE_OPEN = 1, PIPE_DATA = 2, PIPE_CLOSE = 3, PIPE_CRE
                           PIPE_ACT = 7, PIPE_ACK = 8, PIPE_LINE = 9,   // 7-9: v1c additions, PIPE.md "Additions (v1c)"
                           PIPE_SYNC = 10,                              // v1d, PIPE.md "Additions (v1d)"
                           PIPE_TALK = 11, PIPE_VIEW = 12,              // live talk, PIPE.md "Target 4"
-                          PIPE_TALKLOG = 13 };                         // update 20, watch to phone only (never parsed here)
+                          PIPE_TALKLOG = 13,                           // update 20, watch to phone only (never parsed here)
+                          PIPE_HID = 14 };                             // update 21, phone (or the serial line) to watch
 static const size_t PIPE_HDR = 4;
 static const uint8_t PIPE_STREAMS = 2;        // streams 0 and 1
 static const uint8_t PIPE_PING_STREAM = 0xFF; // PING and PONG travel here and only here
@@ -33,8 +34,8 @@ inline bool web4PipeParse(const uint8_t *b, size_t n, PipeFrame &f)
     f.seq = (uint16_t)((b[2] << 8) | b[3]);
     f.data = b + PIPE_HDR;
     f.len = n - PIPE_HDR;
-    if (f.type < PIPE_OPEN || f.type > PIPE_VIEW) return false;
-    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC, TALK, VIEW travel on the link stream only
+    if (f.type < PIPE_OPEN || (f.type > PIPE_VIEW && f.type != PIPE_HID)) return false;
+    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC, TALK, VIEW, HID travel on the link stream only
     return link ? f.stream == PIPE_PING_STREAM : f.stream < PIPE_STREAMS;
 }
 
@@ -188,3 +189,190 @@ struct PipeSyncAsm {
         return PIPE_SYNC_FAILED;
     }
 };
+
+// ---------- update 21 (PIPE.md "Update 21"): HID = 14, the watch as the phone's keyboard, keys and pointer ----------
+// Phone (or the serial line's "hid <hex>") to watch, on the link stream, no credit. seq is the event's number.
+// Payload kind(1) age(2) then by kind, all big-endian, dx dy wheel signed:
+//   1 key    page(1) mods(1) usage(2)       page 7 keyboard (usage 0 to 0x65), 0x0C consumer (1 to 0x3FF, no mods)
+//   2 type   ASCII, 1 to 200 bytes           printable, '\n' Enter, '\t' Tab; one press and release per character
+//   3 point  buttons(1) dx(2) dy(2) wheel(1) one mouse report
+//   4 glide  buttons(1) dx(2) dy(2) ms(2)    press, the move spread over ms (at most 5000), release
+// age is how long ago the gesture was, in ms, when the last hop wrote the frame: the watch has no clock shared with
+// the sender (it sets its own only from NTP on the charger), so the sender's clock measures the gesture's time.
+// The watch answers ACK (same seq) on the pipe, or a "HID" line on serial: PipeHidAck.
+enum PipeHidKind : uint8_t { HID_KEY = 1, HID_TYPE = 2, HID_POINT = 3, HID_GLIDE = 4 };
+enum PipeHidAck : uint8_t { HID_ACK_TAKEN = 0, HID_ACK_REFUSED = 1, HID_ACK_LATE = 2, HID_ACK_BAD = 3, HID_ACK_FULL = 4 };
+enum HidReportId : uint8_t { HID_RID_KBD = 1, HID_RID_CONS = 2, HID_RID_MOUSE = 3 };
+static const size_t HID_TYPE_MAX = 200;
+static const uint16_t HID_GLIDE_MAX_MS = 5000, HID_STEP_MS = 15;  // a glide moves every 15 ms, the fastest interval asked
+static const uint32_t HID_MAX_AGE_MS = 1000;                        // older than this: dropped, never played late
+static const uint8_t HID_MOD_SHIFT = 0x02;
+
+struct HidCmd {
+    uint8_t kind = 0, page = 0, mods = 0, buttons = 0, len = 0;
+    uint16_t age = 0, usage = 0, ms = 0;
+    int16_t dx = 0, dy = 0;
+    int8_t wheel = 0;
+    char text[HID_TYPE_MAX];
+};
+
+// US layout: one ASCII character to its key and modifiers; false for one the layout cannot type.
+inline bool web4HidAscii(char c, uint8_t &mods, uint8_t &usage)
+{
+    static const char plain[] = "-=[]\\;'`,./", shifted[] = "_+{}|:\"~<>?", numShift[] = "!@#$%^&*()";
+    static const uint8_t punct[] = {0x2D, 0x2E, 0x2F, 0x30, 0x31, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38};
+    mods = 0;
+    if (c >= 'a' && c <= 'z') usage = 0x04 + (c - 'a');
+    else if (c >= 'A' && c <= 'Z') usage = 0x04 + (c - 'A'), mods = HID_MOD_SHIFT;
+    else if (c >= '1' && c <= '9') usage = 0x1E + (c - '1');
+    else if (c == '0') usage = 0x27;
+    else if (c == '\n') usage = 0x28;
+    else if (c == '\t') usage = 0x2B;
+    else if (c == ' ') usage = 0x2C;
+    else if (c && strchr(plain, c)) usage = punct[strchr(plain, c) - plain];
+    else if (c && strchr(shifted, c)) usage = punct[strchr(shifted, c) - shifted], mods = HID_MOD_SHIFT;
+    else if (c && strchr(numShift, c)) usage = 0x1E + (strchr(numShift, c) - numShift), mods = HID_MOD_SHIFT;
+    else return false;
+    return true;
+}
+
+// False for a frame that is not a whole, valid HID command (nothing of it is played).
+inline bool web4PipeHid(const PipeFrame &f, HidCmd &c)
+{
+    if (f.type != PIPE_HID || f.len < 3) return false;
+    const uint8_t *d = f.data + 3;
+    size_t n = f.len - 3;
+    c = HidCmd();
+    c.kind = f.data[0];
+    c.age = (uint16_t)((f.data[1] << 8) | f.data[2]);
+    switch (c.kind) {
+    case HID_KEY:
+        if (n != 4) return false;
+        c.page = d[0];
+        c.mods = d[1];
+        c.usage = (uint16_t)((d[2] << 8) | d[3]);
+        if (c.page == 0x07) return c.usage <= 0x65 && (c.usage || c.mods);
+        return c.page == 0x0C && !c.mods && c.usage && c.usage <= 0x3FF;
+    case HID_TYPE: {
+        if (!n || n > HID_TYPE_MAX) return false;
+        uint8_t m, u;
+        for (size_t i = 0; i < n; i++)
+            if (!web4HidAscii((char)d[i], m, u)) return false;
+        memcpy(c.text, d, n);
+        c.len = (uint8_t)n;
+        return true;
+    }
+    case HID_POINT:
+    case HID_GLIDE:
+        if (n != (c.kind == HID_POINT ? 6u : 7u) || d[0] > 7) return false;
+        c.buttons = d[0];
+        c.dx = (int16_t)((d[1] << 8) | d[2]);
+        c.dy = (int16_t)((d[3] << 8) | d[4]);
+        if (c.dx == -32768 || c.dy == -32768) return false;  // the report's range is -32767 to 32767
+        if (c.kind == HID_POINT) c.wheel = (int8_t)d[5];
+        else c.ms = (uint16_t)((d[5] << 8) | d[6]);
+        return c.ms <= HID_GLIDE_MAX_MS && c.wheel != -128;
+    }
+    return false;
+}
+
+// Which input report a command plays on (so the watch can ask whether the phone listens to it).
+inline uint8_t web4HidReportId(const HidCmd &c)
+{
+    if (c.kind == HID_KEY && c.page == 0x0C) return HID_RID_CONS;
+    return c.kind == HID_POINT || c.kind == HID_GLIDE ? HID_RID_MOUSE : HID_RID_KBD;
+}
+
+// The age wall and the order wall: an event older than HID_MAX_AGE_MS (its age plus the time the watch held it) is
+// dropped, and so is one whose seq is not newer than the last taken within that time (a repeat or a late overtaker).
+// After a second with nothing taken any seq starts anew, so a restarted sender is never locked out.
+struct HidGate {
+    uint16_t last = 0;
+    uint32_t lastAt = 0;
+    bool any = false;
+    uint8_t check(uint16_t seq, uint16_t age, uint32_t heldMs, uint32_t now)
+    {
+        if (heldMs > HID_MAX_AGE_MS || age + heldMs > HID_MAX_AGE_MS) return HID_ACK_LATE;  // the first test keeps the sum from wrapping
+        if (any && now - lastAt <= HID_MAX_AGE_MS && (int16_t)(seq - last) <= 0) return HID_ACK_LATE;
+        last = seq;
+        lastAt = now;
+        any = true;
+        return HID_ACK_TAKEN;
+    }
+};
+
+// One input report: id and its bytes as the report map lays them out (keyboard 8, consumer 2, mouse 6; little-endian).
+struct HidReport {
+    uint8_t id = 0, len = 0;
+    uint8_t b[8] = {};
+};
+
+// Plays one command as reports, one at a time: report(r) is report i, gapMs() the wait before it, next() moves on.
+struct HidPlay {
+    HidCmd c;
+    uint16_t i = 0, n = 0, steps = 0;
+    void start(const HidCmd &cmd)
+    {
+        c = cmd;
+        i = 0;
+        steps = c.kind == HID_GLIDE ? (c.ms / HID_STEP_MS ? c.ms / HID_STEP_MS : 1) : 0;
+        n = c.kind == HID_KEY ? 2 : c.kind == HID_TYPE ? 2 * c.len : c.kind == HID_POINT ? 1 : c.kind == HID_GLIDE ? steps + 2 : 0;
+    }
+    bool busy() const { return i < n; }
+    void next() { i++; }
+    uint32_t gapMs() const { return c.kind == HID_GLIDE && i > 0 ? HID_STEP_MS : 0; }
+    static void mouse(HidReport &r, uint8_t buttons, int32_t dx, int32_t dy, int8_t wheel)
+    {
+        r.id = HID_RID_MOUSE;
+        r.len = 6;
+        uint8_t b[6] = {buttons, (uint8_t)(dx & 0xFF), (uint8_t)((dx >> 8) & 0xFF), (uint8_t)(dy & 0xFF), (uint8_t)((dy >> 8) & 0xFF), (uint8_t)wheel};
+        memcpy(r.b, b, 6);
+    }
+    bool report(HidReport &r) const
+    {
+        if (!busy()) return false;
+        r = HidReport();
+        bool press = (i & 1) == 0;
+        switch (c.kind) {
+        case HID_KEY:
+            if (c.page == 0x0C) {
+                r.id = HID_RID_CONS;
+                r.len = 2;
+                if (press) r.b[0] = c.usage & 0xFF, r.b[1] = c.usage >> 8;
+            } else {
+                r.id = HID_RID_KBD;
+                r.len = 8;
+                if (press) r.b[0] = c.mods, r.b[2] = (uint8_t)c.usage;
+            }
+            return true;
+        case HID_TYPE:
+            r.id = HID_RID_KBD;
+            r.len = 8;
+            if (press) web4HidAscii(c.text[i / 2], r.b[0], r.b[2]);
+            return true;
+        case HID_POINT:
+            mouse(r, c.buttons, c.dx, c.dy, c.wheel);
+            return true;
+        case HID_GLIDE:
+            if (i == 0) mouse(r, c.buttons, 0, 0, 0);            // the press, where the pointer is
+            else if (i == n - 1) mouse(r, 0, 0, 0, 0);           // the release, where the move ended
+            else mouse(r, c.buttons, (int32_t)c.dx * i / steps - (int32_t)c.dx * (i - 1) / steps,
+                       (int32_t)c.dy * i / steps - (int32_t)c.dy * (i - 1) / steps, 0);
+            return true;
+        }
+        return false;
+    }
+};
+
+// "hid <hex>" on the serial line: hex pairs (either case, no spaces) into out; the byte count, or 0 if not clean hex or too long.
+inline size_t web4HexBytes(const char *hex, uint8_t *out, size_t cap)
+{
+    size_t n = 0;
+    auto nib = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    for (; hex && hex[0]; hex += 2) {
+        int h = nib(hex[0]), l = hex[1] ? nib(hex[1]) : -1;
+        if (h < 0 || l < 0 || n >= cap) return 0;
+        out[n++] = (uint8_t)(h << 4 | l);
+    }
+    return n;
+}
