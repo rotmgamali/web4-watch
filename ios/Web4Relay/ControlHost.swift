@@ -215,7 +215,7 @@ final class ControlHost: ObservableObject {
             refused = code == 1
             if code == 0, let s = starting, now - f.since <= Self.quickMs {
                 starting = nil
-                engine.start(now: now)
+                engine.start(now: now, after: s.n)
                 settled(s.n, .done)
             }
         } else if code == 1 {

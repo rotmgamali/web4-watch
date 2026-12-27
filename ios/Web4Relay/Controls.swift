@@ -213,11 +213,12 @@ struct ControlEngine {
     private var appKey: String { app ?? "" }
     var next: NextPinch { words != nil ? .enter : mode == .play || pointerLast ? .tap : .select }
 
-    /// A new session: its own numbers and totals. The mode, the app and the spots are his phone's, so they stay.
-    mutating func start(now: Int64) {
+    /// A new session: its own totals, and numbers from its `begin` on. The mode, the app and the spots are his phone's, so they stay.
+    mutating func start(now: Int64, after: Int64 = 0) {
         self.now = now
         on = true
-        (lastN, lastMove, grabOver) = (0, 0, 0)
+        (lastN, lastMove, grabOver) = (after, after, 0)
+        pointerLast = false
         lastInput = now
         pinchOver = now
         (x, y, rolled, px, py, wheel) = (0, 0, 0, 0, 0, 0)

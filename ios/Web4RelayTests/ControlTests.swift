@@ -942,6 +942,22 @@ final class ControlHostTests: XCTestCase {
         XCTAssertTrue(h.on)
     }
 
+    func testNumbersRiseAcrossSessionsAnEndAlwaysActsAndANewNextIsToldAtOnce() {
+        begin()
+        page(#""k":"ptr","x":4,"y":0"#); XCTAssertEqual(state["next"] as? String, "tap")
+        page(#""k":"nav","d":"up""#); XCTAssertEqual(state["next"] as? String, "select")   // no clock ran in between
+        page(#""k":"ptr","x":9,"y":0"#); XCTAssertEqual(state["next"] as? String, "tap")
+        page(#""k":"begin""#, sid: "b", n: 40); run(100)
+        XCTAssertTrue(h.on); XCTAssertEqual(got(40), ["done"]); XCTAssertEqual(state["next"] as? String, "select")
+        page(#""k":"nav","d":"up""#, sid: "b", n: 39); XCTAssertEqual(got(39), ["late"])
+        page(#""k":"nav","d":"up""#, sid: "b", n: 41); run(50); XCTAssertEqual(got(41), ["done"])
+        page(#""k":"end""#, sid: "b", n: 2, t: now - 60_000); XCTAssertFalse(h.on); XCTAssertEqual(got(2).last, "done")
+        // the app starts again under the same channel: its lines still rise
+        let n = told.compactMap { $0["n"] as? Int }.max()!
+        now += 100; h.lens(false); make(); h.ping(hello(key)); h.lens(true)
+        XCTAssertGreaterThan(state["n"] as! Int, n)
+    }
+
     func testARoadThatBreaksWithAGrabHeldLetsGoAndEndsTheSession() {
         let breaks: [(ControlHostTests) -> Void] = [{ $0.h.lens(false) }, { $0.page(#""k":"end""#) }, { $0.h.lilyOn = false }, { $0.begin("z") }]
         for (i, end) in breaks.enumerated() {
