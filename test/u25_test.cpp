@@ -14,6 +14,7 @@
 #ifndef BASE
 #include "web4_batt.h"
 #include "web4_key.h"
+#include "web4_logic.h"
 #endif
 
 typedef std::string S;
