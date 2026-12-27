@@ -3,10 +3,13 @@ import Foundation
 import VideoToolbox
 
 /// Cuts, scales and presses one picture at a time (H.264 Baseline, no reordering, no waiting). Used on one queue only;
-/// `pressed` comes on VideoToolbox's thread. A picture lives in memory until the next one and is never written anywhere.
+/// `pressed` comes on that same queue. A picture lives in memory until the next one and is never written anywhere.
 final class ScreenPress {
     struct Out { var bytes: Data; var time: Double; var key: Bool; var turn: Int }
-    var pressed: ((Out?) -> Void)?   // nil: the presser gave nothing for this one
+    var pressed: ((_ out: Out?, _ needsKey: Bool) -> Void)?   // nil: the presser gave nothing for this one
+    private let queue: DispatchQueue
+    private(set) var inside = 0   // handed to the presser and not back yet; none are once the presser is dropped
+    private(set) var run = 0      // which presser: a picture that comes back from one already dropped is nobody's
     var kbps = 450 { didSet { if kbps != oldValue { rate() } } }
     private var mover: VTPixelTransferSession?
     private var encoder: VTCompressionSession?
@@ -14,10 +17,12 @@ final class ScreenPress {
     private var width = 0, height = 0
     private(set) var last: CVPixelBuffer?   // what the lens was last sent, to tell a resting screen
 
+    init(queue: DispatchQueue) { self.queue = queue }
+
     /// The lens-sized picture, or nil if the phone cannot make one.
-    func scale(_ screen: CVPixelBuffer, size: ScreenSize, turn: Int) -> CVPixelBuffer? {
+    func scale(_ screen: CVPixelBuffer, size: ScreenSize, turn: Int, shrink: Double = 1) -> CVPixelBuffer? {
         let w = CVPixelBufferGetWidth(screen), h = CVPixelBufferGetHeight(screen)
-        let crop = ScreenPlan.crop(width: w, height: h, turn: turn), to = ScreenPlan.target(crop, size: size, turn: turn)
+        let crop = ScreenPlan.crop(width: w, height: h, turn: turn), to = ScreenPlan.target(crop, size: size, turn: turn, shrink: shrink)
         if to.width != width || to.height != height { remake(to.width, to.height) }
         if mover == nil {
             VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &mover)
@@ -53,12 +58,19 @@ final class ScreenPress {
         last = picture
         let options = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let r = VTCompressionSessionEncodeFrame(encoder, imageBuffer: picture, presentationTimeStamp: CMTime(value: Int64(time * 1000), timescale: 1_000_000),
-                                                duration: .invalid, frameProperties: options, infoFlagsOut: nil) { [weak self] status, _, sample in
-            guard let self else { return }
-            self.pressed?(status == noErr ? sample.flatMap { ScreenPress.unpack($0, time: time, turn: turn) } : nil)
+                                                duration: .invalid, frameProperties: options, infoFlagsOut: nil) { [weak self, queue, run] status, _, sample in
+            let out = status == noErr ? sample.flatMap { ScreenPress.unpack($0, time: time, turn: turn) } : nil
+            queue.async { self?.back(out, broken: status != noErr, needsKey: out == nil && (key || sample != nil), run: run) }
         }
-        if r != noErr { drop() }   // iOS took the presser away: the next picture gets a new one
+        if r == noErr { inside += 1 } else { drop() }   // iOS took the presser away: the next picture gets a new one
         return r == noErr
+    }
+
+    /// One picture back from the presser: pressed, passed over to keep the rate (nil, and nothing leans on it), or lost with the presser.
+    func back(_ out: Out?, broken: Bool, needsKey: Bool, run: Int) {
+        guard run == self.run else { return }
+        inside -= 1
+        pressed?(out, false)
     }
 
     private static func unpack(_ s: CMSampleBuffer, time: Double, turn: Int) -> Out? {
@@ -103,7 +115,7 @@ final class ScreenPress {
     private func rate() {
         guard let encoder else { return }
         VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: kbps * 1000))
-        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: [kbps * 1000 / 8, 1] as CFArray)   // bytes, in one second
+        VTSessionSetProperty(encoder, key: kVTCompressionPropertyKey_DataRateLimits, value: [kbps * 1000 / 8, 1] as CFArray)   // bytes, in a quarter second: one large picture may not hold up the road for longer
     }
 
     func drop() {

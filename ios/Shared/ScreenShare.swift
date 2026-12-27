@@ -6,26 +6,30 @@ import QuartzCore
 /// Nothing is queued: a picture that cannot go now is passed over, and the newest one goes when the road is free.
 final class ScreenShare {
     var ended: ((String) -> Void)?   // the broadcast must stop, and why, in words for him
+    var patience = 60_000.0          // ms without Lily, while no glasses watch, before it stops
+    var ceiling = 40.0               // MB; iOS ends the extension at about 50 without a word
     private let queue = DispatchQueue(label: "web4.screen", qos: .userInteractive)
     private let line: LilyLine
-    private let press = ScreenPress()
+    private lazy var press = ScreenPress(queue: queue)
     private var peer: LensPeer?, timer: DispatchSourceTimer?, over = false
     private var screen: (picture: CVPixelBuffer, turn: Int, time: Double)?   // ReplayKit's newest, held until its next
     private var fresh = false                                               // the newest has not been looked at yet
-    private var size = ScreenSize.middle, wantKey = true, pressing = 0
+    private var size = ScreenSize.middle, wantKey = true, eased = false, reached = 0.0   // when Lily last answered
     private var road = RoadMeter(), beat = ScreenBeat(), lastSecond = 0.0, lastTime = 0.0
     private var made = 0, skipped = 0, bytes = 0
 
     init(line: LilyLine) {
         self.line = line
-        press.pressed = { [weak self] out in self?.queue.async { self?.send(out) } }
+        press.pressed = { [weak self] out, needsKey in self?.send(out, needsKey) }
     }
 
     static func now() -> Double { CACurrentMediaTime() * 1000 }   // the clock ReplayKit stamps pictures with
 
-    func start() { queue.async { self.listen() } }
+    func start() { queue.async { self.reached = ScreenShare.now(); self.listen() } }
 
     func stop() { queue.async { self.over = true; self.leave(); self.press.drop(); self.screen = nil; self.line.close() } }
+
+    private func finish(_ why: String) { over = true; leave(); press.drop(); screen = nil; ended?(why) }
 
     // the introduction: always one question open at Lily's door, also while the glasses are watching, so they can come back
     private func listen() {
@@ -33,13 +37,13 @@ final class ScreenShare {
         line.post("/phone/wait", [:]) { [weak self] status, json in
             self?.queue.async {
                 guard let self, !self.over else { return }
-                switch LilyLine.heard(status, json) {
+                let heard = LilyLine.heard(status, json)
+                if heard != .unreached { self.reached = ScreenShare.now() }
+                switch heard {
                 case .offer(let o): self.meet(o); self.listen()
                 case .nothing: self.listen()
                 case .unreached: self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.listen() }
-                case .forgotten:
-                    self.over = true; self.leave()
-                    self.ended?("Lily no longer knows this phone. Connect it again in Web4 Relay.")
+                case .forgotten: self.finish("Lily no longer knows this phone. Open Web4 Relay, press Disconnect from Lily and connect again.")
                 }
             }
         }
@@ -63,6 +67,7 @@ final class ScreenShare {
 
     private func begin() {
         guard timer == nil else { return }
+        press.drop()
         road = RoadMeter(); beat = ScreenBeat(); wantKey = true; fresh = true; lastSecond = ScreenShare.now()
         made = 0; skipped = 0; bytes = 0
         let t = DispatchSource.makeTimerSource(queue: queue)   // for what was passed over, and for a screen at rest, which ReplayKit is silent about
@@ -99,33 +104,32 @@ final class ScreenShare {
             lastSecond = now
             press.kbps = road.second()
             let m = Footprint.now()
-            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(press.kbps),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
+            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(press.kbps),\"pressedPct\":\(Int(road.shrink * 100)),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
         }
         go(now)
     }
 
     private func go(_ now: Double) {
         guard peer?.open == true, let screen, wantKey || beat.due(changed: fresh, at: now), beat.mayTry(at: now) else { return }
-        guard pressing < 2, road.clear(at: now) else { road.hold(); skipped += 1; return }
-        guard let small = press.scale(screen.picture, size: size, turn: screen.turn) else { fresh = false; return }
+        guard press.inside < 2, road.clear(at: now) else { if road.hold(at: now) { skipped += 1 }; return }
+        guard let small = press.scale(screen.picture, size: size, turn: screen.turn, shrink: road.shrink) else { fresh = false; return }
         let changed = !press.same(small)
         fresh = false
         guard changed || wantKey || beat.due(changed: false, at: now) else { return }
         beat.pressed(changed: changed, at: now)
         // a picture sent again to sharpen it carries the present time: its age on the lens is the road's, not the screen's
         lastTime = max(lastTime + 1, changed ? screen.time : now)   // never backwards: each picture's time is its name
-        let ok = press.press(small, time: lastTime, key: wantKey, turn: screen.turn)
-        wantKey = !ok
-        if ok { pressing += 1; made += 1 }
+        wantKey = !press.press(small, time: lastTime, key: wantKey, turn: screen.turn)
     }
 
-    private func send(_ out: ScreenPress.Out?) {
-        pressing = max(0, pressing - 1)
+    private func send(_ out: ScreenPress.Out?, _ needsKey: Bool) {
+        if needsKey { wantKey = true }
         guard let out else { return }
         let d = ScreenPlan.head(time: out.time, key: out.key, turn: out.turn) + out.bytes
         guard peer?.send(d) == true else { wantKey = true; return }   // later pictures lean on this one
+        made += 1
         bytes += d.count
-        road.sent(out.time, at: ScreenShare.now())
+        road.sent(out.time, bytes: d.count, at: ScreenShare.now())
     }
 }
 

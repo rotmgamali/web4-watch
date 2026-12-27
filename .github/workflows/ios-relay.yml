@@ -43,6 +43,7 @@ jobs:
           codesign -f -s - --entitlements app.entitlements Payload/Web4Relay.app
           for b in Payload/Web4Relay.app Payload/Web4Relay.app/PlugIns/Web4Screen.appex; do codesign -d --entitlements - --xml "$b" | grep -o 'TEAM[^<]*'; done
           plutil -p Payload/Web4Relay.app/PlugIns/Web4Screen.appex/Info.plist
+          plutil -p Payload/Web4Relay.app/Info.plist | grep Version
           ls -l Payload/Web4Relay.app/PlugIns/Web4Screen.appex/Web4Screen
           IPA="Web4Relay-${GITHUB_SHA::8}.ipa"
           zip -qry "$IPA" Payload
@@ -60,4 +61,12 @@ jobs:
           import json, sys
           d = json.load(sys.stdin)["devices"]
           print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
-          xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
+          mkdir replay
+          TEST_RUNNER_REPLAY_DIR="$PWD/replay" xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
+      - name: The presser's own pictures of made-up screens, to be replayed to a real decoder
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: replay
+          path: ios/replay/*.bin
+          retention-days: 30

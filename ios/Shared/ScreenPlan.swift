@@ -24,7 +24,8 @@ enum ScreenPlan {
     }
 
     /// The size to press, even both ways, never larger than the screen's own picture. Sideways the long side fills the lens.
-    static func target(_ crop: CGRect, size: ScreenSize, turn: Int) -> (width: Int, height: Int) {
+    /// `shrink` presses it smaller for a thin road: the lens still draws it at the size he asked for.
+    static func target(_ crop: CGRect, size: ScreenSize, turn: Int, shrink: Double = 1) -> (width: Int, height: Int) {
         let w = crop.width, h = crop.height
         guard w > 0, h > 0 else { return (2, 2) }
         let scale: Double
@@ -83,21 +84,29 @@ enum LensWord: Equatable {
 /// its own megabyte of buffer (20 s at 400 kbps), so its count cannot keep pictures from queueing: the lens says "a <time>"
 /// for each picture it gets, and one is made only while the oldest unanswered one is no more than 100 ms over the best trip.
 struct RoadMeter {
-    static let slack = 100.0, least = 300, most = 600
-    private(set) var out: [(time: Double, sent: Double)] = []
+    static let slack = 100.0, least = 300, most = 600, shrinks = [1, 0.75, 0.5]
+    private(set) var out: [(time: Double, sent: Double, bytes: Int)] = []
     private(set) var best = 150.0   // ms, a first guess that the first answer replaces
     private(set) var kbps = 450
+    private(set) var step = 0
+    var shrink: Double { RoadMeter.shrinks[step] }
     private var known = false
-    private var made = 0, held = 0
+    private var made = 0, held = 0, lastHold = -Double.infinity, answered = 0
+    private var wall = Double(RoadMeter.most), shrunkAt = 0.0, bad = 0, good = 0
 
     func clear(at now: Double) -> Bool {
         guard let first = out.first else { return true }
         return now - first.sent < best + RoadMeter.slack
     }
 
-    mutating func sent(_ time: Double, at now: Double) { out.append((time, now)); made += 1 }
-    /// A picture was due and the road was not free.
-    mutating func hold() { held += 1 }
+    mutating func sent(_ time: Double, bytes: Int, at now: Double) { out.append((time, now, bytes)); made += 1 }
+
+    /// A picture was due and the road was not free. One due picture is asked for several times; it counts once (true).
+    mutating func hold(at now: Double) -> Bool {
+        lastHold = now
+        held += 1
+        return true
+    }
 
     /// The channel keeps order, so an answer settles every picture before it too.
     mutating func got(_ time: Double, at now: Double) {
@@ -105,14 +114,16 @@ struct RoadMeter {
         let trip = now - out[i].sent
         best = known ? min(trip, best + 0.1) : trip   // creeps up, so a road that became longer is learned
         known = true
+        answered += out[...i].reduce(0) { $0 + $1.bytes }
         out.removeSubrange(...i)
     }
 
-    /// Once a second: fewer bits when pictures were held back, a few more when none was. Frame rate before sharpness.
+    /// Once a second. Pictures held: ask for a little less than what the lens really got. None held: a little more, and only
+    /// by a hair near the rate that last failed. Two seconds under 24 pictures: smaller ones, until the road carries a quarter more than failed.
     mutating func second() -> Int {
         if held * 5 > made + held { kbps = max(RoadMeter.least, kbps * 3 / 4) }
         else if held == 0, made > 10 { kbps = min(RoadMeter.most, kbps + 25) }
-        made = 0; held = 0
+        made = 0; held = 0; answered = 0
         return kbps
     }
 }

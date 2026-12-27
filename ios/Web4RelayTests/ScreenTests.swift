@@ -1,5 +1,6 @@
 import CRtc
 import CoreVideo
+import UIKit
 import XCTest
 
 // The extension's own files are compiled into this target. No frame here is a real screen, and none is saved.
@@ -24,6 +25,8 @@ final class ScreenPlanTests: XCTestCase {
         XCTAssertEqual([side.width, side.height], [276, 600])
         let small = ScreenPlan.target(CGRect(x: 0, y: 0, width: 300, height: 500), size: .wide, turn: 0)
         XCTAssertEqual([small.width, small.height], [300, 500])
+        let thin = ScreenPlan.target(c, size: .middle, turn: 0, shrink: 0.5)   // a thin road: half as large, and the lens draws it at 420
+        XCTAssertEqual([thin.width, thin.height], [210, 406])
     }
 
     func testTheHeadIsLilysWithTheTurnBesideTheKeyMark() {
@@ -53,8 +56,8 @@ final class ScreenPlanTests: XCTestCase {
     func testAPictureIsHeldNotQueued() {
         var r = RoadMeter()
         XCTAssertTrue(r.clear(at: 0))
-        r.sent(1, at: 0); r.got(1, at: 40)          // the best trip: 40 ms
-        for t in 0..<4 { r.sent(Double(10 + t), at: Double(100 + t * 33)) }
+        r.sent(1, bytes: 9, at: 0); r.got(1, at: 40)   // the best trip: 40 ms
+        for t in 0..<4 { r.sent(Double(10 + t), bytes: 9, at: Double(100 + t * 33)) }
         XCTAssertTrue(r.clear(at: 230))             // 130 ms out: under 40 + 100
         XCTAssertFalse(r.clear(at: 245))            // nothing more until the lens answers
         r.got(12, at: 250)                          // an answer settles the ones before it
@@ -63,13 +66,59 @@ final class ScreenPlanTests: XCTestCase {
         r.got(555, at: 261); XCTAssertEqual(r.out.count, 1)   // an unknown one changes nothing
     }
 
-    func testBitsFallWhenPicturesAreHeldAndComeBack() {
+    func testBitsFollowWhatTheLensReallyGot() {
+        var r = RoadMeter(), now = 0.0
+        /// One second: `made` pictures of `bytes`, answered or not, and `held` that had to wait.
+        func second(_ made: Int, _ held: Int, bytes: Int, answered: Bool = true) -> Int {
+            for _ in 0..<made { now += 1; r.sent(now, bytes: bytes, at: now); if answered { r.got(now, at: now + 1) } }
+            for _ in 0..<held { now += 40; _ = r.hold(at: now) }
+            return r.second()
+        }
+        XCTAssertEqual(second(20, 10, bytes: 1250), 160, "0.8 of the 200 kbps that came through")
+        XCTAssertEqual(r.shrink, 1)
+        XCTAssertEqual(second(15, 15, bytes: 1250), 120)
+        XCTAssertEqual(r.shrink, 0.75, "two seconds under 24 pictures: smaller ones")
+        XCTAssertEqual(second(10, 20, bytes: 100), 100, "never under the floor")
+        XCTAssertEqual(second(2, 1, bytes: 100), 100, "a screen that hardly moved says nothing")
+        XCTAssertEqual(second(30, 0, bytes: 400), 110)
+        XCTAssertEqual(second(30, 0, bytes: 400), 114, "only by a hair near the rate that failed")
+        var top = 0
+        for _ in 0..<200 { top = second(30, 0, bytes: 400) }
+        XCTAssertEqual(top, 600); XCTAssertEqual(r.shrink, 1, "full size again")
+        XCTAssertEqual(second(20, 10, bytes: 1250, answered: false), 300, "nothing answered: half")
+    }
+
+    func testAHeldPictureCountsOnce() {
         var r = RoadMeter()
-        for _ in 0..<10 { for i in 0..<10 { r.sent(Double(i), at: 0) }; for _ in 0..<10 { r.hold() }; _ = r.second() }
-        XCTAssertEqual(r.kbps, 300)
-        for _ in 0..<30 { for i in 0..<20 { r.sent(Double(i), at: 0) }; _ = r.second() }
-        XCTAssertEqual(r.kbps, 600)
-        XCTAssertEqual(r.second(), 600)   // a quiet second proves nothing
+        XCTAssertEqual([0.0, 8, 16, 33, 41, 66].map { r.hold(at: $0) }, [true, false, false, true, false, true])
+    }
+
+    /// The pace against made-up roads, with a made-up presser that spends its bits by the clock and misses by up to 40% each way.
+    func testSmoothOnMadeUpRoads() {
+        for (kbps, trip) in [130, 200, 300, 800].flatMap({ k in [30.0, 120.0].map { (Double(k), $0) } }) {
+            var meter = RoadMeter(), beat = ScreenBeat(), free = 0.0, dice: UInt32 = 7, key = true, rate = Double(meter.kbps), size = 1.0
+            var answers: [(at: Double, time: Double)] = [], late: [Double] = [], turns = 0
+            let tick = 1000.0 / 60
+            for i in 0..<Int(30_000 / tick) {
+                let now = Double(i) * tick
+                while let a = answers.first, a.at <= now { meter.got(a.time, at: a.at); answers.removeFirst() }
+                if i > 0, i % 60 == 0 { rate = Double(meter.second()); if meter.shrink != size { size = meter.shrink; key = true; turns += 1 } }
+                guard beat.mayTry(at: now) else { continue }
+                guard meter.clear(at: now) else { _ = meter.hold(at: now); continue }
+                dice = dice &* 1_664_525 &+ 1_013_904_223
+                let miss = 0.6 + 0.8 * Double(dice >> 8) / Double(1 << 24), wait = min(now - max(beat.last, 0), 200)
+                let bytes = 60 + rate * 125 * (key ? 0.25 : max(wait, 1000 / 30) / 1000 * miss)
+                key = false
+                free = max(free, now) + bytes * 8 / kbps
+                answers.append((free + trip, now)); beat.pressed(changed: true, at: now)
+                meter.sent(now, bytes: Int(bytes), at: now)
+                if now >= 3000 { late.append(free + trip / 2 - now) }
+            }
+            let fps = Double(late.count) / 27, sorted = late.sorted(), mid = sorted[sorted.count / 2], worst = sorted[sorted.count * 95 / 100]
+            print(String(format: "PACE: road %.0f kbps, trip %.0f ms: %.1f pictures a second, %.0f ms late, 95th %.0f, asked %.0f kbps, size changes %d", kbps, trip, fps, mid, worst, rate, turns))
+            XCTAssertGreaterThan(fps, 24, "road \(kbps), trip \(trip)")
+            XCTAssertLessThan(mid, trip / 2 + 110, "road \(kbps), trip \(trip)")
+        }
     }
 
     func testThirtyASecondThenSharpenThenOneEveryTwoSeconds() {
@@ -116,8 +165,36 @@ final class ScreenRoadTests: XCTestCase {
         return b!
     }
 
+    /// A made-up phone: a still strip (red over green), words that scroll, a blue block that jumps, and seven squares that spell `step`.
+    private func madeUp(_ step: Int, turn: Int = 0, width w: Int = 1290, height h: Int = 2796) -> CVPixelBuffer {
+        var b: CVPixelBuffer?
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &b)
+        CVPixelBufferLockBaseAddress(b!, []); defer { CVPixelBufferUnlockBaseAddress(b!, []) }
+        let g = CGContext(data: CVPixelBufferGetBaseAddress(b!), width: w, height: h, bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(b!),
+                          space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
+        g.translateBy(x: 0, y: CGFloat(h)); g.scaleBy(x: 1, y: -1)
+        let c = ScreenPlan.crop(width: w, height: h, turn: turn)
+        func box(_ x: Double, _ y: Double, _ bw: Double, _ bh: Double, _ color: UIColor) {   // in parts of what is sent
+            g.setFillColor(color.cgColor); g.fill(CGRect(x: c.minX + x * c.width, y: c.minY + y * c.height, width: bw * c.width, height: bh * c.height))
+        }
+        box(0, 0, 1, 1, UIColor(white: 0.07, alpha: 1))
+        UIGraphicsPushContext(g)
+        let words: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: c.width * 0.04, weight: .semibold), .foregroundColor: UIColor.white]
+        for i in 0..<16 {
+            let y = 0.1 + (Double(i) + 1 - Double(step % 12) / 12) * 0.06
+            box(0.33, y, 0.64, 0.045, UIColor(white: 0.16, alpha: 1))
+            ("Words that scroll as on a phone" as NSString).draw(at: CGPoint(x: c.minX + 0.35 * c.width, y: c.minY + (y + 0.01) * c.height), withAttributes: words)
+        }
+        UIGraphicsPopContext()
+        box(0.45 + 0.35 * abs(sin(Double(step % 12) * .pi / 12)), 0.55, 0.15, 0.06, .blue)
+        box(0.3, 0, 0.7, 0.1, .black)
+        for i in 0..<7 where step >> i & 1 == 1 { box(0.35 + 0.085 * Double(i), 0.03, 0.07, 0.04, .white) }
+        box(0, 0, 0.3, 0.5, .red); box(0, 0.5, 0.3, 0.5, .green)
+        return b!
+    }
+
     func testTheBarsAreReallyCutOff() throws {
-        let p = ScreenPress()
+        let p = ScreenPress(queue: .main)
         let small = try XCTUnwrap(p.scale(screen(0, edge: 255), size: .middle, turn: 0))
         XCTAssertEqual(CVPixelBufferGetWidth(small), 420)
         XCTAssertGreaterThan(CVPixelBufferGetHeight(small), 700)
@@ -130,6 +207,9 @@ final class ScreenRoadTests: XCTestCase {
     func testHisScreenReachesTheLens_RestsWhenStill_NeverQueues_AndTellsItsNumbers() throws {
         let lily = FakeLily(), lens = FakeLens(), share = ScreenShare(line: lily)
         defer { share.stop(); lens.close() }
+        share.ceiling = .infinity; share.patience = 500
+        var ended: String?; share.ended = { why in DispatchQueue.main.async { ended = why } }
+        lily.dead = true   // Lily goes away once the two have met: a picture he is watching goes on
         lily.offer = lens.offer(); XCTAssertNotNil(lily.offer)
         let answered = expectation(description: "answered"); lily.answered = { lens.take($0); answered.fulfill() }
         share.start()
@@ -158,6 +238,10 @@ final class ScreenRoadTests: XCTestCase {
         lens.say("size whole"); move(0.5)
         XCTAssertEqual(lens.got.filter(\.key).count, 3, "a new size starts with a key picture")
 
+        for i in 0..<12 { lens.say(i % 2 == 0 ? "size wide" : "size whole"); move(0.05) }   // sizes changed with pictures inside the presser
+        let before = lens.got.count; move(1)
+        XCTAssertGreaterThan(lens.got.count - before, 10, "the picture froze")
+
         usleep(1_000_000); let still = lens.got.count; usleep(3_000_000)   // the same screen: only the slow keep-alive
         let rested = lens.got.count - still
         XCTAssertTrue((1...2).contains(rested), "\(rested) pictures in 3 s of rest")
@@ -167,6 +251,103 @@ final class ScreenRoadTests: XCTestCase {
 
         print("SCREEN: the lens was told:", lens.words.filter { $0.hasPrefix("s {") }.joined(separator: " "))
         XCTAssertTrue(lens.words.contains { $0.hasPrefix("s {") && $0.contains("memPeakMb") })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1)); XCTAssertNil(ended)
+    }
+
+    /// The whole road at his own speeds: the real presser and channel, and a lens that takes and answers each picture as late as a road of that size would.
+    func testSmoothOnHisRoads() throws {
+        let screens = (0..<12).map { madeUp($0, width: 860, height: 1864) }
+        var runner = 0.0
+        for (kbps, trip) in [(20_000.0, 30.0), (130, 30), (130, 120), (200, 30), (200, 120), (300, 30), (300, 120), (800, 30), (800, 120)] {
+            let lily = FakeLily(), lens = FakeLens(), share = ScreenShare(line: lily)
+            defer { share.stop(); lens.close() }
+            share.ceiling = .infinity
+            lens.road = (kbps, trip)
+            lily.offer = lens.offer(); lily.answered = { lens.take($0) }
+            share.start()
+            for _ in 0..<50 where !lens.open { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            XCTAssertTrue(lens.open)
+            let t0 = CACurrentMediaTime()
+            for i in 0..<540 {   // nine seconds, the first three to settle
+                share.take(screens[i / 2 % 12], turn: 0, at: ScreenShare.now())
+                let left = t0 + Double(i + 1) / 60 - CACurrentMediaTime(); if left > 0 { usleep(UInt32(left * 1e6)) }
+            }
+            let end = CACurrentMediaTime(), all = lens.got, got = all.filter { $0.at >= (t0 + 3) * 1000 && $0.at < end * 1000 }
+            let fps = Double(got.count) / (end - t0 - 3), late = got.map { $0.at - $0.time }.sorted()
+            guard let mid = late.isEmpty ? nil : late[late.count / 2] else { XCTFail("no picture on a road of \(kbps)"); continue }
+            print(String(format: "ROAD: %.0f kbps, trip %.0f ms: %.1f pictures a second, %.0f ms late, 95th %.0f, %.0f kbps used, keys %d, largest %d bytes, last word %@", kbps, trip, fps, mid,
+                         late[late.count * 95 / 100], Double(got.map(\.bytes).reduce(0, +)) * 8 / 1000 / (end - t0 - 3), all.filter(\.key).count, all.map(\.bytes).max() ?? 0, lens.words.last { $0.hasPrefix("s {") } ?? ""))
+            if kbps > 1000 { runner = fps } else {   // against what this machine can do at all, with no road in the way
+                XCTAssertGreaterThan(fps, min(24, runner) * (kbps < 200 ? 0.8 : 0.9), "road \(kbps), trip \(trip)")
+                XCTAssertLessThan(mid, trip / 2 + 150, "road \(kbps), trip \(trip)")
+            }
+        }
+    }
+
+    func testNothingStaysInsideAPresserThatIsGone() throws {
+        let q = DispatchQueue(label: "press"), p = ScreenPress(queue: q), s = screen(0)
+        var back = 0, asked = 0
+        p.pressed = { _, needsKey in back += 1; if needsKey { asked += 1 } }
+        q.suspend()   // nothing it calls back is heard for now
+        for _ in 0..<2 { XCTAssertTrue(p.press(try XCTUnwrap(p.scale(s, size: .middle, turn: 0)), time: ScreenShare.now(), key: false, turn: 0)); usleep(20_000) }
+        XCTAssertEqual(p.inside, 2)
+        let small = try XCTUnwrap(p.scale(s, size: .whole, turn: 0))
+        XCTAssertEqual(p.inside, 0, "a new size starts clean")
+        XCTAssertTrue(p.press(small, time: ScreenShare.now(), key: true, turn: 0))
+        q.resume()
+        XCTAssertTrue(until(3) { q.sync { p.inside == 0 } })
+        usleep(200_000)
+        XCTAssertEqual(q.sync { [back, p.inside] }, [1, 0], "the old presser's pictures count for nothing")
+        q.sync {
+            XCTAssertTrue(p.press(small, time: ScreenShare.now(), key: false, turn: 0))
+            p.back(nil, broken: true, needsKey: false, run: p.run)   // the presser failed on it
+            XCTAssertEqual([p.inside, asked], [0, 1], "a presser that failed is dropped and a key picture asked for")
+            XCTAssertFalse(p.press(small, time: ScreenShare.now(), key: false, turn: 0))
+        }
+    }
+
+    func testItStopsWithWordsWhenLilyIsGoneOrMemoryRunsOut() {
+        let lost = FakeLily(), away = ScreenShare(line: lost), said = expectation(description: "Lily gone")
+        lost.dead = true; away.patience = 500
+        away.ended = { XCTAssertTrue($0.contains("could not be reached")); said.fulfill() }
+        away.start()
+        let lily = FakeLily(), lens = FakeLens(), share = ScreenShare(line: lily), full = expectation(description: "memory")
+        defer { away.stop(); share.stop(); lens.close() }
+        share.ceiling = 1
+        share.ended = { XCTAssertTrue($0.contains("memory")); full.fulfill() }
+        lily.offer = lens.offer(); lily.answered = { lens.take($0) }
+        share.start()
+        wait(for: [said, full], timeout: 15)
+    }
+
+    /// The real presser's own bytes, for a real decoder: made-up screens only, never his. With REPLAY_DIR set each run is kept as
+    /// <name>.bin, a 4-byte big-endian length and then exactly what goes down the channel, which holds the picture's time.
+    func testThePressersPicturesAreKeptForTheReplay() throws {
+        let q = DispatchQueue(label: "replay")
+        for (name, size, turn, kbps) in [("whole", ScreenSize.whole, 0, 200), ("middle", .middle, 0, 200), ("wide", .wide, 0, 200), ("side", .wide, 1, 200), ("small", .middle, 0, 120)] {
+            let p = ScreenPress(queue: q)
+            var kept: [ScreenPress.Out] = [], passed = 0
+            p.kbps = kbps
+            p.pressed = { out, _ in if let out { kept.append(out) } else { passed += 1 } }
+            for i in 0..<200 where q.sync(execute: { kept.count }) < 100 {
+                let n = q.sync { kept.count }, seen = madeUp(n, turn: turn)
+                try q.sync {
+                    let small = try XCTUnwrap(p.scale(seen, size: size, turn: turn, shrink: name != "small" ? 1 : n < 50 ? 0.75 : 0.5))   // and one change of size on the way
+                    XCTAssertTrue(p.press(small, time: 1000 + Double(i) * 1000 / 30, key: false, turn: turn))
+                }
+                XCTAssertTrue(until(2) { q.sync { p.inside == 0 } })
+            }
+            let sizes = kept.map(\.bytes.count), keys = kept.filter(\.key).map(\.bytes.count)
+            print("REPLAY: \(name): \(kept.count) pictures, \(sizes.reduce(0, +)) bytes, keys \(keys), largest other \(kept.filter { !$0.key }.map(\.bytes.count).max() ?? 0), passed over \(passed)")
+            XCTAssertEqual(kept.count, 100); XCTAssertEqual(kept.first?.key, true); XCTAssertEqual(keys.count, name == "small" ? 2 : 1)
+            guard let dir = ProcessInfo.processInfo.environment["REPLAY_DIR"] else { continue }
+            var file = Data()
+            for o in kept {
+                let d = ScreenPlan.head(time: o.time, key: o.key, turn: o.turn) + o.bytes
+                file += withUnsafeBytes(of: UInt32(d.count).bigEndian) { Data($0) } + d
+            }
+            try file.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".bin"))
+        }
     }
 
     /// iOS ends the extension at about 50 MB. Here Apple's presser is software inside this process; a phone has a chip and a
@@ -182,8 +363,9 @@ final class ScreenRoadTests: XCTestCase {
             print(String(format: "MEMORY: %@ +%.1f MB at its highest, +%.1f after", name, top - from, Footprint.now().mb - from))
             return top - from
         }
-        let lily = FakeLily(), lens = FakeLens(), share = ScreenShare(line: lily), press = ScreenPress()
+        let lily = FakeLily(), lens = FakeLens(), share = ScreenShare(line: lily), press = ScreenPress(queue: DispatchQueue(label: "press"))
         defer { share.stop(); lens.close() }
+        share.ceiling = .infinity
         let road = step("the data channel, both ends,") {
             lily.offer = lens.offer(); lily.answered = { lens.take($0) }
             share.start()
@@ -217,16 +399,20 @@ final class ScreenRoadTests: XCTestCase {
 private final class FakeLily: LilyLine {
     var offer: String?
     var answered: ((String) -> Void)?
+    var dead = false   // nobody answers but for the offer
     init() { super.init(address: "https://lily.invalid", key: "k") }
     override func post(_ path: String, _ body: [String: String], done: @escaping (Int?, [String: Any]) -> Void) {
         if path == "/phone/answer", let s = body["sdp"] { DispatchQueue.main.async { self.answered?(s) } }
-        if path == "/phone/wait", let o = offer { offer = nil; done(200, ["id": "1", "sdp": o]) }
+        if path == "/phone/wait", let o = offer { offer = nil; done(200, ["id": "1", "sdp": o]) } else if path == "/phone/wait", dead { done(nil, [:]) }
     }
 }
 
 /// The glasses' end: makes the offer and the channel, answers every picture, as Lily's page does.
 private final class FakeLens {
-    struct Got { var time: Double; var key: Bool; var bytes: Int; var units: [UInt8] }
+    struct Got { var time: Double; var key: Bool; var bytes: Int; var units: [UInt8]; var at: Double }
+    var road: (kbps: Double, trip: Double)?   // a made-up road: each picture waits for the one before it, then half the trip
+    private var free = 0.0
+    private let clock = DispatchQueue(label: "lens", qos: .userInteractive)
     private let lock = NSLock()
     private var pc: Int32 = -1, dc: Int32 = -1
     private var pictures: [Got] = [], said: [String] = [], isOpen = false, replies = true
@@ -252,8 +438,16 @@ private final class FakeLens {
             let time = Double(bitPattern: d.prefix(8).reduce(0) { $0 << 8 | UInt64($1) })
             var units: [UInt8] = []
             for i in 9..<min(d.count - 4, 200) where d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 0 && d[i + 3] == 1 { units.append(d[i + 4] & 31) }
-            me.locked { me.pictures.append(Got(time: time, key: d[8] & 1 == 1, bytes: d.count, units: units)) }
-            if me.answers { rtcSendMessage(dc, "a \(time)", -1) }
+            let now = ScreenShare.now()
+            guard let road = me.road else {
+                me.locked { me.pictures.append(Got(time: time, key: d[8] & 1 == 1, bytes: d.count, units: units, at: now)) }
+                if me.answers { rtcSendMessage(dc, "a \(time)", -1) }
+                return
+            }
+            me.free = max(me.free, now) + Double(d.count) * 8 / road.kbps
+            let at = me.free + road.trip / 2
+            me.locked { me.pictures.append(Got(time: time, key: d[8] & 1 == 1, bytes: d.count, units: units, at: at)) }
+            me.clock.asyncAfter(deadline: .now() + .microseconds(Int((at + road.trip / 2 - now) * 1000)), flags: []) { [weak me] in if let me, me.dc >= 0 { rtcSendMessage(me.dc, "a \(time)", -1) } }
         }
         for _ in 0..<100 {   // every address in it, as the page waits for
             var b = [CChar](repeating: 0, count: 16_384)
@@ -264,5 +458,5 @@ private final class FakeLens {
     }
     func take(_ answer: String) { rtcSetRemoteDescription(pc, answer, "answer") }
     func say(_ s: String) { rtcSendMessage(dc, s, -1) }
-    func close() { if dc >= 0 { rtcDeleteDataChannel(dc) }; if pc >= 0 { rtcDeletePeerConnection(pc) }; dc = -1; pc = -1 }
+    func close() { clock.sync {}; if dc >= 0 { rtcDeleteDataChannel(dc) }; if pc >= 0 { rtcDeletePeerConnection(pc) }; dc = -1; pc = -1 }
 }
