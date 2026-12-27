@@ -61,6 +61,7 @@ struct ContentView: View {
                     if let note = relay.pairingNote { Text(note).font(.footnote) }
                 }
                 LiveTalkSection(relay: relay)
+                PhoneControlSection(controls: relay.controls)
                 Section("Why talks ended") {
                     if relay.talkEnds.list.isEmpty { Text("No talk has ended yet") }
                     ForEach(Array(relay.talkEnds.list.enumerated()), id: \.offset) { _, end in
@@ -123,6 +124,24 @@ struct LiveTalkSection: View {
         .onAppear {
             // ask once, while the app is open: iOS cannot ask with the phone in a pocket
             if relay.talkAllowed, SFSpeechRecognizer.authorizationStatus() == .notDetermined { SFSpeechRecognizer.requestAuthorization { _ in } }
+        }
+    }
+}
+
+/// Phone control (piece 8): his band and voice, through Lily, drive this phone with the watch as its keyboard and pointer.
+struct PhoneControlSection: View {
+    @ObservedObject var controls: ControlHost
+
+    var body: some View {
+        Section {
+            Toggle("Phone control from Lily", isOn: $controls.lilyOn)
+            LabeledContent("Now", value: controls.on ? controls.mode.rawValue.uppercased() : "Off")
+            if !controls.note.isEmpty { Text(controls.note).font(.footnote) }
+            if !controls.watchNote.isEmpty { Text(controls.watchNote).font(.footnote) }
+        } header: {
+            Text("Phone control")
+        } footer: {
+            Text("A press goes only from your own fresh pinch. Nothing older than a second reaches the watch, and no spoken word sends, pays or approves.")
         }
     }
 }

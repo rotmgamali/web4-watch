@@ -260,3 +260,26 @@ being read by a different mind, so it may change). What the app does with each:
 - **Rules 11 and 12:** kind 1 choice `yes` is Got it (item 1); `ACK` 0 only when the door answered ok, as before.
 - **Rule 13:** with update 19 nothing changes except rule 5's `CLOSE` 3, which update 19 can only meet after the app was
   restarted mid-talk (it then ends the talk as "the phone closed it" at once instead of after its 3 s stall).
+
+## Update 21 in the app (iPhone relay piece 8, 2026-12-27): `HID` = 14, phone control
+
+Built to `PIPE.md` "Update 21" on `watch/fw-update-21-hid` at `eb07e8c9` (fix round 1). Code: `ios/Web4Relay/Controls.swift`
+(the engine, the sink, Lily's road), `ControlHost.swift` (the switch and the wiring).
+
+- **seq** is the phone's one link counter, shared with `SYNC`, `LINE` and `TALK`, so every `ACK` names exactly one frame:
+  the sink claims the `ACK`s of the HID frames it has in flight, and the rest go to the SYNC handling as before.
+- **age** is written at the moment the frame is made: now minus the gesture's time on the phone's clock (Lily's `t` is
+  turned into the phone's clock by the smallest gap seen). It stops at 0xFFFF.
+- **The app's own limits, tighter than the watch's:** nothing over 1,000 ms is sent; movement over 250 ms is dropped; a
+  press (Space, Return, a typed Return, any point or glide with a button down) not written within 300 ms of being made is
+  cancelled, and a press is never sent twice. At most 8 HID frames wait for an answer; an answer that never comes is
+  forgotten after a second.
+- **Answers:** 0 taken; **1 = phone control not available** (until the app has a key of its own, item 7): shown, never
+  sent again; 2 dropped as late, shown; 3 shown; 4 (full): a command that is not a press is sent again under a new seq,
+  twice at most; a press is not.
+- **A held button** (the grab) is reported again every 700 ms with no movement, so the watch's 1.5 s let-go never fires
+  under a slow hold; it is let go at once on the band's release, on a session or link drop, on "phone off", and after
+  3 s with no drag event.
+- The app never sends kind 4 (glide): no part of the control map needs it (Clash Royale is tap card, tap arena).
+- Off until Lily's road is ruled: the app's "Phone control from Lily" switch is off by default, and nothing calls its
+  entry yet.

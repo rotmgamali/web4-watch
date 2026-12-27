@@ -176,13 +176,21 @@ final class Relay: NSObject, ObservableObject {
     private var budgetUntil = Date.distantPast   // a call of the phone's own waits for room until then
     private var menu = PromptMenu()      // the prompt menu the watch was last sent, with its version
     private var takesZone = false        // the door's last sync answer said `takesZone: true`
-    private var linkSeq: UInt16 = 0   // SYNC and LINE frames
+    private var linkSeq: UInt16 = 0   // SYNC, LINE, TALK and HID frames: one counter, so each ACK names one frame
+    let controls = ControlHost()      // piece 8: phone control, frame 14 to the watch
 
     private override init() {
         super.init()
         credential = store.load()
         if credential != nil { account = .paired(UserDefaults.standard.string(forKey: Relay.savedName) ?? "Watch") }
         router.speechAllowed = { [weak self] in self?.speech.enabled ?? false }
+        controls.write = { [weak self] frames in self?.perform(frames.map { .send($0) }) }
+        controls.linkUp = { [weak self] in self?.link == .paired }
+        controls.nextSeq = { [weak self] in
+            guard let self else { return 0 }
+            self.linkSeq &+= 1
+            return self.linkSeq
+        }
         speech.onWords = { [weak self] s, text in
             guard let self else { return }
             self.perform(self.router.speechWords(s, text, maxPayload: self.maxPayload))
@@ -260,6 +268,7 @@ final class Relay: NSObject, ObservableObject {
         if link == .paired || link == .connected { link = .connecting }
         downChar = nil
         outbox = []
+        controls.linkDropped()
         linkDropping = true
         perform(router.linkDropped())
         linkDropping = false
@@ -286,8 +295,8 @@ final class Relay: NSObject, ObservableObject {
                 speech.close()
             case .action(let a):
                 handle(a)
-            case .watchAck(_, let code):
-                if code != 0 { lastAction = "The watch could not read the last sync" }
+            case .watchAck(let seq, let code):
+                if !controls.answer(seq: seq, code: code), code != 0 { lastAction = "The watch could not read the last sync" }
             case .openTalk(let s, let format, number: let number, resume: let resume):
                 openTalk(s, format, number: number, resume: resume)
             case .talkLog(let ends):

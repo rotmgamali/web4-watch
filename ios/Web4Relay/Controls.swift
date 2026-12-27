@@ -65,7 +65,6 @@ enum HidCommand: Equatable {
 
     /// `kind(1) age(2)` then the kind's fields, big-endian; nil for anything the watch would answer 3.
     func payload(age: Int64) -> Data? {
-        return nil   // red-first stub
         func be(_ v: UInt16) -> [UInt8] { [UInt8(v >> 8), UInt8(v & 0xFF)] }
         let a = be(UInt16(clamping: max(0, age)))   // stops at 0xFFFF, never wraps
         switch self {
@@ -202,7 +201,6 @@ struct ControlEngine {
 
     /// Ends phone mode, visibly, and lets go of anything held.
     mutating func stop(_ why: String, now: Int64) -> [HidOut] {
-        return []   // red-first stub
         self.now = now
         let res = letGo(now)
         on = false
@@ -213,7 +211,6 @@ struct ControlEngine {
     }
 
     mutating func take(_ e: ControlEvent, now: Int64) -> [HidOut] {
-        return []   // red-first stub
         self.now = now
         guard on else { return [] }
         var isUp = false
@@ -250,7 +247,6 @@ struct ControlEngine {
     }
 
     mutating func tick(now: Int64) -> [HidOut] {
-        return []   // red-first stub
         self.now = now
         guard on else { return [] }
         if now - lastInput >= tuning.idleOffMs { return stop("Phone control off: no input for 3 minutes", now: now) }
@@ -637,7 +633,6 @@ struct ControlEngine {
 
     /// ASCII the watch can type (US layout), in pieces of 200; anything else is left out.
     static func typing(_ s: String) -> [HidCommand] {
-        return []   // red-first stub
         let ascii = s.replacingOccurrences(of: "\u{2019}", with: "'").replacingOccurrences(of: "\u{2018}", with: "'")
             .replacingOccurrences(of: "\u{201C}", with: "\"").replacingOccurrences(of: "\u{201D}", with: "\"")
         let b = Array(ascii.utf8).filter(HidCommand.typable)
@@ -669,7 +664,6 @@ struct HidSink {
     mutating func push(_ outs: [HidOut], now: Int64) { waiting += outs.map { Pending(out: $0, since: now, tries: 0) } }
 
     mutating func pump(now: Int64, linkUp: Bool, nextSeq: () -> UInt16) -> [Frame] {
-        return []   // red-first stub
         flying = flying.filter { now - $0.value.since < tuning.pressMaxAgeMs }   // an answer never came: forget it
         guard linkUp else {
             if !waiting.isEmpty { note = "Not sent: the watch is not connected" }
@@ -694,7 +688,6 @@ struct HidSink {
 
     /// The watch's ACK; false when the seq is not one of ours (a SYNC's ACK).
     mutating func answer(seq: UInt16, code: UInt8, now: Int64) -> Bool {
-        return false   // red-first stub
         guard let f = flying.removeValue(forKey: seq) else { return false }
         switch code {
         case 0:
@@ -736,7 +729,6 @@ struct LilyRoad: ControlRoad {
     private var floor = DelayFloor()
 
     mutating func event(_ json: Data, now: Int64) -> ControlEvent? {
-        return nil   // red-first stub
         guard let o = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any], o["v"] as? Int == 1,
               let sid = o["sid"] as? String, let s = (o["s"] as? NSNumber)?.int64Value,
               let t = (o["t"] as? NSNumber)?.int64Value, let k = o["k"] as? String else { return nil }
