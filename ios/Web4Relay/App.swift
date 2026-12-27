@@ -129,7 +129,7 @@ struct LiveTalkSection: View {
     }
 }
 
-/// Phone control (piece 8): his band and voice, through Lily, drive this phone with the watch as its keyboard and pointer.
+/// Phone control: his hand and voice, from his glasses, drive this phone with the watch as its keyboard and pointer.
 struct PhoneControlSection: View {
     @ObservedObject var controls: ControlHost
 
@@ -137,12 +137,16 @@ struct PhoneControlSection: View {
         Section {
             Toggle("Phone control from Lily", isOn: $controls.lilyOn)
             LabeledContent("Now", value: controls.on ? controls.mode.rawValue.uppercased() : "Off")
+            if let why = controls.why, why != .off { Text(ControlHost.words(why)).font(.footnote) }
             if !controls.note.isEmpty { Text(controls.note).font(.footnote) }
-            if !controls.watchNote.isEmpty { Text(controls.watchNote).font(.footnote) }
+            if controls.why == .key { Button("Allow phone control") { controls.allow() } }
+            if let n = controls.number { Text("\(n.prefix(3)) \(n.suffix(3))").font(.largeTitle.monospacedDigit()) }
+            if let k = controls.keyNote { Text(k).font(.footnote) }
+            if controls.hasKey { Button("Take back the permission", role: .destructive) { controls.forget() } }
         } header: {
             Text("Phone control")
         } footer: {
-            Text("A press goes only from your own fresh pinch. Nothing older than a second reaches the watch, and no spoken word sends, pays or approves.")
+            Text("Off until you turn it on. You allow it once, on your watch, by comparing six digits. A press goes only from your own fresh pinch: nothing older than a second reaches the watch, and no spoken word sends, pays or approves.")
         }
     }
 }

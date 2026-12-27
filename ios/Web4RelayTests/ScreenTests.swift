@@ -190,6 +190,10 @@ final class ScreenPlanTests: XCTestCase {
             let swing = Drive(points, seconds: 200, trip: 60) { Int($0 / 10_000) % 2 == 0 ? 500 : 150 }, p = say("\(name), 150 to 500 and back", swing, 5)
             XCTAssertGreaterThan(p.fps, 28, name); XCTAssertLessThan(p.worst, 200, name); XCTAssertLessThan(swing.keys.count, 12, name)
         }
+        for (name, points) in [("whole", whole), ("middle", middle), ("wide", wide)] {   // a dip every 8 s fails each larger size on its own key picture: tried ever more seldom
+            let d = Drive(points, seconds: 300, trip: 60) { Int($0) % 8000 < 1000 ? 100 : 500 }, p = say("\(name), a dip every 8 s", d, 60)
+            XCTAssertLessThan(d.keys.count, 12, name); XCTAssertGreaterThan(p.fps, 28, name)
+        }
         for kbps in [700.0, 900] {
             let d = Drive(wide, seconds: 300, trip: 60) { _ in kbps }, p = say("wide, \(Int(kbps))", d, 10)
             XCTAssertLessThan(d.under(1, from: 10), 0.1, "wide at \(kbps)")
@@ -332,6 +336,28 @@ final class ScreenRoadTests: XCTestCase {
         print("SCREEN: the lens was told:", lens.words.filter { $0.hasPrefix("s {") }.joined(separator: " "))
         XCTAssertTrue(lens.words.contains { $0.hasPrefix("s {") && $0.contains("memPeakMb") })
         RunLoop.main.run(until: Date().addingTimeInterval(0.1)); XCTAssertNil(ended)
+    }
+
+    /// The second channel, `hand`: the clock's question comes back at once, everything else is the app's, and without the app the glasses are told so.
+    func testHisHandHasItsOwnChannelBesideThePictures() throws {
+        let lily = FakeLily(), lens = FakeLens(), share = ScreenShare(line: lily)
+        defer { share.stop(); lens.close() }
+        share.ceiling = .infinity; share.roadPass = { nil }
+        lens.wantsHand = true
+        lily.offer = lens.offer()
+        let answered = expectation(description: "answered"); lily.answered = { lens.take($0); answered.fulfill() }
+        share.start()
+        wait(for: [answered], timeout: 5)
+        XCTAssertTrue(until(5) { lens.open }, "no road")
+        for i in 0..<20 { lens.sayHand(#"{"v":1,"k":"echo","e":\#(i)}"#); lens.sayHand(#"{"v":1,"k":"ptr"}"#); usleep(100_000) }
+        let echoes = lens.hands.filter { $0.contains("echo") }, states = lens.hands.filter { $0.contains(#""why":"app""#) }
+        XCTAssertGreaterThan(echoes.count, 15); XCTAssertGreaterThanOrEqual(states.count, 1)
+        XCTAssertEqual(echoes.count + states.count, lens.hands.count)
+        XCTAssertTrue(until(2) { lens.words.contains { $0.hasPrefix("s {\"hand\":1,") } }, "the page opens the channel only when it is told of it")
+        XCTAssertFalse(lens.words.contains { $0.contains("echo") })
+        lens.say("1"); XCTAssertTrue(until(1) { lens.words.contains { $0.hasPrefix("1 ") } }, "the pictures' own channel still answers")
+        let quiet = lens.hands.count; usleep(5_000_000)   // the page says nothing more: after three seconds neither does the phone
+        let after = lens.hands.count; XCTAssertLessThan(after - quiet, 5); usleep(1_500_000); XCTAssertEqual(lens.hands.count, after)
     }
 
     /// The whole road at his own speeds: the real presser and channel, and a lens that takes and answers each picture as late as a road of that size would.
@@ -500,6 +526,10 @@ private final class FakeLens {
     private let lock = NSLock()
     private var pc: Int32 = -1, dc: Int32 = -1
     private var pictures: [Got] = [], said: [String] = [], isOpen = false, replies = true
+    var wantsHand = false
+    private var handDc: Int32 = -1, handSaid: [String] = []
+    var hands: [String] { locked { handSaid } }
+    func sayHand(_ s: String) { rtcSendMessage(handDc, s, -1) }
     private func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
     var got: [Got] { locked { pictures } }
     var words: [String] { locked { said } }
@@ -533,6 +563,16 @@ private final class FakeLens {
             me.locked { me.pictures.append(Got(time: time, key: d[8] & 1 == 1, bytes: d.count, units: units, at: at)) }
             me.clock.asyncAfter(deadline: .now() + .microseconds(Int((at + road.trip / 2 - now) * 1000)), flags: []) { [weak me] in if let me, me.dc >= 0 { rtcSendMessage(me.dc, "a \(time)", -1) } }
         }
+        if wantsHand {   // as the page makes it: nothing waits, nothing older than 200 ms comes
+            var i = rtcDataChannelInit()
+            i.reliability.unordered = true; i.reliability.unreliable = true; i.reliability.maxPacketLifeTime = 200
+            handDc = rtcCreateDataChannelEx(pc, "hand", &i)
+            rtcSetUserPointer(handDc, Unmanaged.passUnretained(self).toOpaque())
+            rtcSetMessageCallback(handDc) { _, bytes, size, p in
+                let me = Unmanaged<FakeLens>.fromOpaque(p!).takeUnretainedValue()
+                if let bytes, size < 0 { let s = String(cString: bytes); me.locked { me.handSaid.append(s) } }
+            }
+        }
         for _ in 0..<100 {   // every address in it, as the page waits for
             var b = [CChar](repeating: 0, count: 16_384)
             if rtcGetLocalDescription(pc, &b, 16_384) > 0, case let s = String(cString: b), s.contains("a=candidate") { usleep(200_000); rtcGetLocalDescription(pc, &b, 16_384); return String(cString: b) }
@@ -542,5 +582,5 @@ private final class FakeLens {
     }
     func take(_ answer: String) { rtcSetRemoteDescription(pc, answer, "answer") }
     func say(_ s: String) { rtcSendMessage(dc, s, -1) }
-    func close() { clock.sync {}; if dc >= 0 { rtcDeleteDataChannel(dc) }; if pc >= 0 { rtcDeletePeerConnection(pc) }; dc = -1; pc = -1 }
+    func close() { clock.sync {}; if handDc >= 0 { rtcDeleteDataChannel(handDc) }; if dc >= 0 { rtcDeleteDataChannel(dc) }; if pc >= 0 { rtcDeletePeerConnection(pc) }; dc = -1; pc = -1 }
 }

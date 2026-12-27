@@ -1,14 +1,16 @@
+import CryptoKit
 import XCTest
 @testable import Web4Relay
 
-// Piece 8: the controls engine (PHONE-CONTROLS-AND-ROAD.md §2.2 the map, §2.4 voice, §2.5 typing and undo, §2.6 the
-// guard), the frame 14 sink (PIPE.md "Update 21") and Lily's road (§2.7).
+// Phone control: the engine (what his hand and words do), the frame 14 sink (PIPE.md "Update 21"), the page's lines and the
+// host that joins them. "Must" and "should" number the findings of the second read of piece 8.
+
+private func pt(_ b: UInt8, _ x: Int16 = 0, _ y: Int16 = 0, _ w: Int8 = 0) -> HidCommand { .point(buttons: b, dx: x, dy: y, wheel: w) }
+private let corner = pt(0, -4000, -4000)
 
 final class ControlEngineTests: XCTestCase {
     private var e = ControlEngine()
     private var n: Int64 = 0
-    private let space = Keys.press
-    private let corner = HidCommand.point(buttons: 0, dx: -4000, dy: -4000, wheel: 0)
 
     override func setUp() {
         e = ControlEngine()
@@ -19,28 +21,27 @@ final class ControlEngineTests: XCTestCase {
     @discardableResult
     private func take(_ i: ControlInput, at: Int64, age: Int64 = 20, mode: ControlMode? = nil) -> [HidCommand] {
         n += 1
-        return e.take(ControlEvent(input: i, at: at, from: "lily:a", n: n, mode: mode), now: at + age).map(\.cmd)
+        return e.take(ControlEvent(input: i, at: at, n: n, mode: mode), now: at + age).map(\.cmd)
+    }
+
+    /// His pinch, 80 ms long, let go at `at`.
+    @discardableResult
+    private func pinch(_ at: Int64, from: Int64? = nil, _ x: Double? = nil, _ y: Double? = nil, saw: NextPinch? = nil, age: Int64 = 20) -> [HidCommand] {
+        take(.press(began: from ?? at - 80, x: x, y: y, saw: saw), at: at, age: age)
     }
 
     @discardableResult
-    private func say(_ s: String, at: Int64 = 1000) -> [HidCommand] { take(.say(s, confidence: 0.9, isFinal: true), at: at) }
+    private func say(_ s: String, at: Int64 = 1000) -> [HidCommand] { take(.say(s), at: at) }
 
-    private func down(_ at: Int64) -> [HidCommand] { take(.drag(.down, dx: 0, dy: 0), at: at) }
-    private func move(_ dx: Double, _ dy: Double, _ at: Int64, age: Int64 = 20) -> [HidCommand] { take(.drag(.move, dx: dx, dy: dy), at: at, age: age) }
-    private func up(_ at: Int64, age: Int64 = 20) -> [HidCommand] { take(.drag(.up, dx: 0, dy: 0), at: at, age: age) }
-
-    private func flick(_ dx: Double, _ dy: Double, at t: Int64, holdMs: Int64 = 50) -> [HidCommand] {
-        down(t) + move(dx, dy, t + 100) + up(t + 100 + holdMs)
+    @discardableResult
+    private func grab(_ p: GrabPhase, _ x: Double, _ y: Double, _ at: Int64, id: Int64 = 1, age: Int64 = 20) -> [HidCommand] {
+        take(.grab(p, id: id, x: x, y: y), at: at, age: age)
     }
 
-    private func pt(_ b: UInt8, _ x: Int16 = 0, _ y: Int16 = 0) -> HidCommand { .point(buttons: b, dx: x, dy: y, wheel: 0) }
+    /// The watch took every frame of the last event.
+    private func landed(_ got: Got = .done, at: Int64) { e.finished(n, got, now: at) }
 
-    /// pinch, then pinch again and hold and move: the button is down at the end
-    private func grab() {
-        take(.pinch, at: 1000)
-        down(1200)
-        move(10, 0, 1500)
-    }
+    private func typing() { e.tuning.typing = true }
 
     // MARK: the map
 
@@ -49,164 +50,306 @@ final class ControlEngineTests: XCTestCase {
         XCTAssertEqual(take(.swipe(.left), at: 1100), [Keys.previous])
         XCTAssertEqual(take(.swipe(.up), at: 1200), [Keys.up])
         XCTAssertEqual(take(.swipe(.down), at: 1300), [Keys.down])
-        XCTAssertEqual(take(.pinch, at: 1400), [space])
+        XCTAssertEqual(e.next, .select)
+        XCTAssertEqual(pinch(1400), [Keys.press])
+        XCTAssertNil(e.refusal)
     }
 
-    func testTheLastThingMovedDecidesWhatAPinchPresses() {
-        // pinch, hold, move: the pointer follows with the finger up
-        XCTAssertEqual(down(1000) + move(3, 0, 1100) + move(10, 5, 1300) + up(1400), [pt(0, 26, 10)])
-        XCTAssertEqual(take(.pinch, at: 2000), [pt(1), pt(0)])   // dragged last: a tap under the pointer
-        take(.swipe(.right), at: 2500)
-        XCTAssertEqual(take(.pinch, at: 3000), [space])          // swiped last: the highlighted item
-    }
-
-    func testPinchFlicksAreHomeBackSearchAndUndo() {
-        XCTAssertEqual(flick(0, -50, at: 1000), [Keys.home])
-        XCTAssertEqual(flick(50, 0, at: 2000), [Keys.back])
-        XCTAssertEqual(flick(0, 50, at: 3000), [Keys.search])
+    func testTheThrowsAreHomeBackSearchAndUndo() {
+        XCTAssertEqual(take(.system(.home), at: 1000), [Keys.home])
+        XCTAssertEqual(take(.system(.back), at: 2000), [Keys.back])
+        XCTAssertEqual(take(.system(.search), at: 3000), [Keys.search])
         take(.swipe(.right), at: 4000)
-        XCTAssertEqual(flick(-50, 0, at: 5000), [Keys.previous])   // the highlight move, reversed
+        XCTAssertEqual(take(.system(.undo), at: 5000), [Keys.previous])   // the highlight move, reversed
     }
 
-    func testFlickUpThenHoldStillIsTheAppSwitcher() {
-        XCTAssertEqual(flick(0, -50, at: 1000, holdMs: 399), [Keys.home])
-        XCTAssertEqual(flick(0, -50, at: 2000, holdMs: 400), [Keys.apps])
+    func testThePointerFollowsHisTotalsAndALostOneLosesNothing() {
+        XCTAssertEqual(take(.point(x: 5, y: 2), at: 1000), [pt(0, 10, 4)])
+        XCTAssertEqual(e.next, .tap)
+        n += 1   // one that never came
+        XCTAssertEqual(take(.point(x: 12, y: 2.4), at: 1100), [pt(0, 14, 1)])
+        XCTAssertEqual(take(.point(x: 12, y: 2.5), at: 1130), [])          // under a unit: kept for the next
+        XCTAssertEqual(take(.point(x: 12, y: 3), at: 1160), [pt(0, 0, 1)])
+        XCTAssertEqual(take(.point(x: 50, y: 3), at: 1200, age: 251), [])  // stale: dropped, and the next one carries it
+        XCTAssertEqual(take(.point(x: 60, y: 3), at: 1500), [pt(0, 96, 0)])
+        e.lost(pt(0, 96, 0))                                               // the watch did not take it
+        XCTAssertEqual(pinch(1600), [pt(0, 96, 0), pt(1), pt(0)])          // so the tap goes there first
     }
 
-    func testPinchTwiceHoldTheSecondAndMoveGrabsThenLetsGo() {
-        XCTAssertEqual(take(.pinch, at: 1000), [space])   // the first pinch presses at once: no wait is added
-        XCTAssertEqual(down(1200), [])
-        XCTAssertEqual(move(10, 0, 1500), [pt(1), pt(1, 20, 0)])
+    func testTurningTheWristScrollsAndKeepsTheRest() {
+        XCTAssertEqual(take(.roll(90), at: 1000), [pt(0, 0, 0, -2)])
+        XCTAssertEqual(take(.roll(110), at: 1100), [])
+        XCTAssertEqual(take(.roll(120), at: 1200), [pt(0, 0, 0, -1)])
+        XCTAssertEqual(take(.roll(40), at: 1300), [pt(0, 0, 0, 2)])
+        XCTAssertEqual(e.next, .select)
+    }
+
+    // MARK: must 4 and the grab
+
+    func testMust4AGrabIsAFingerDownWhereThePointerWasAndNeverAPressFirst() {
+        take(.swipe(.right), at: 900)
+        take(.point(x: 5, y: 0), at: 1000)
+        XCTAssertEqual(grab(.down, 6, 0, 1100), [pt(0, 2, 0), pt(1)])   // there first, then down
         XCTAssertEqual(e.held, 1)
-        XCTAssertEqual(move(5, 0, 1540), [pt(1, 10, 0)])
-        XCTAssertEqual(up(1600), [pt(0)])
+        XCTAssertEqual(grab(.move, 6, 10, 1140), [pt(1, 0, 20)])
+        XCTAssertEqual(grab(.up, 6, 12, 1180), [pt(1, 0, 4), pt(0)])
         XCTAssertEqual(e.held, 0)
+        XCTAssertEqual(pinch(1190, from: 1000), [])                     // the same pinch as a press: nothing
+        XCTAssertEqual(e.refusal, .refused)
+        XCTAssertEqual(pinch(1400), [pt(1), pt(0)])
     }
 
-    func testOnePinchSeenAsSelectAndAsDragIsOnePress() {
-        XCTAssertEqual(down(1000) + up(1080), [space])
-        XCTAssertEqual(take(.pinch, at: 1100), [])
-        XCTAssertEqual(take(.pinch, at: 2000), [space])
-        XCTAssertEqual(down(2010) + up(2090), [])
-        XCTAssertEqual(take(.pinch, at: 3000), [space])   // a later pinch is his next press
-    }
-
-    func testAHeldButtonIsReportedWithinEachSecondAndLetGoWhenTheBandGoesQuiet() {
-        grab()   // the last report at 1520
-        XCTAssertEqual(e.tick(now: 1600).map(\.cmd), [])
-        XCTAssertEqual(e.tick(now: 2020).map(\.cmd), [pt(1)])
-        XCTAssertEqual(e.tick(now: 2519).map(\.cmd), [])
-        for t in [2520, 3020, 3520, 4020] as [Int64] { XCTAssertEqual(e.tick(now: t).map(\.cmd), [pt(1)]) }
-        XCTAssertEqual(e.tick(now: 4520).map(\.cmd), [pt(0)])   // 3 s with no drag event
+    func testMust2AGrabWhoseFingerNeverWentDownNeverPresses() {
+        XCTAssertEqual(grab(.down, 0, 0, 1000, age: 251), [])
+        XCTAssertEqual(e.refusal, .late)
+        XCTAssertEqual(grab(.move, 5, 0, 1300), [])
+        XCTAssertEqual(grab(.move, 9, 0, 1340), [])
+        XCTAssertEqual(grab(.up, 9, 0, 1380), [])
         XCTAssertEqual(e.held, 0)
-        XCTAssertEqual(e.tick(now: 5300).map(\.cmd), [])
+        XCTAssertEqual(take(.point(x: 9, y: 0), at: 1500), [pt(0, 18, 0)])
     }
 
-    func testASessionDropLetsGoAndEndsPhoneModeVisibly() {
-        grab()
-        XCTAssertEqual(e.stop("The glasses' session ended", now: 1600).map(\.cmd), [pt(0)])
+    func testShould3ALateOrRepeatedDownLeavesTheLiveGrabAlone() {
+        grab(.down, 0, 0, 1000)
+        let again = ControlEvent(input: .grab(.down, id: 1, x: 0, y: 0), at: 1000, n: n)
+        XCTAssertEqual(e.take(again, now: 1100).map(\.cmd), [])
+        XCTAssertEqual(grab(.move, 5, 0, 1140), [pt(1, 10, 0)])
+        XCTAssertEqual(grab(.down, 5, 0, 1150, id: 2, age: 300), [])   // late: it changes nothing
+        XCTAssertEqual(grab(.move, 6, 0, 1460), [pt(1, 2, 0)])
+        XCTAssertEqual(grab(.down, 6, 0, 1500, id: 3), [pt(0), pt(1)])  // a fresh one: the old let-go was lost
+        XCTAssertEqual(grab(.up, 6, 0, 1510, id: 1), [])                // which now comes, and is not this grab's
+        XCTAssertEqual(e.held, 1)
+    }
+
+    func testALetGoAlwaysLetsGoHoweverLateRepeatedOrOvertaken() {
+        grab(.down, 0, 0, 1000)
+        let up = ControlEvent(input: .grab(.up, id: 1, x: 50, y: 0), at: 1100, n: 2, mode: .web)
+        n = 5
+        grab(.move, 3, 0, 1140)
+        XCTAssertEqual(e.take(up, now: 9000).map(\.cmd), [pt(0)])
+        XCTAssertEqual(e.take(up, now: 9040).map(\.cmd), [])
+        grab(.down, 0, 0, 10_000, id: 2)
+        XCTAssertEqual(take(.grab(.up, id: 2, x: .nan, y: .nan), at: 10_100), [pt(0)])
+    }
+
+    func testAHeldGrabIsReportedAndLetGoWhenHisHandGoesQuiet() {
+        grab(.down, 0, 0, 980)
+        XCTAssertEqual(e.tick(now: 1499).map(\.cmd), [])
+        grab(.move, 0, 0, 1480)   // at rest: still there
+        XCTAssertEqual(e.tick(now: 1500).map(\.cmd), [pt(1)])
+        XCTAssertEqual(e.tick(now: 2000).map(\.cmd), [pt(1)])
+        XCTAssertEqual(e.tick(now: 2499).map(\.cmd), [])
+        XCTAssertEqual(e.tick(now: 2500).map(\.cmd), [pt(0)])
+        XCTAssertEqual(e.held, 0)
+        XCTAssertTrue(e.note.contains("quiet"))
+        XCTAssertEqual(grab(.move, 9, 0, 2600), [])
+    }
+
+    func testMust3AndShould1AHoldNotReportedFor1200msIsLetGoAndNeverPressedAgain() {
+        XCTAssertEqual(e.tuning.holdGoneMs, 1200)
+        let ends: [() -> [HidCommand]] = [{ self.grab(.move, 5, 0, 2300) }, { self.grab(.up, 0, 0, 2300) }, { self.e.tick(now: 2301).map(\.cmd) },
+                                          { self.pinch(2300) }]
+        for last in ends {
+            setUp()
+            grab(.down, 0, 0, 1080)   // reported at 1,100, then the app was asleep
+            let out = last()
+            XCTAssertEqual(out, [pt(0)])
+            XCTAssertEqual(e.held, 0)
+            XCTAssertEqual(grab(.move, 6, 0, 2400), [])
+        }
+    }
+
+    func testWhenTheWatchHasLetGoSoHasTheEngine() {
+        grab(.down, 0, 0, 1000)
+        XCTAssertEqual(e.dropHold(now: 1100).map(\.cmd), [pt(0)])
+        XCTAssertEqual(e.dropHold(now: 1110).map(\.cmd), [])
+        XCTAssertEqual(grab(.move, 5, 0, 1140), [])
+    }
+
+    func testASessionEndLetsGoVisibly() {
+        grab(.down, 0, 0, 1000)
+        XCTAssertEqual(e.stop("The road broke", now: 1100).map(\.cmd), [pt(0)])
         XCTAssertFalse(e.on)
-        XCTAssertEqual(e.note, "The glasses' session ended")
-        XCTAssertEqual(take(.pinch, at: 2000), [])
+        XCTAssertEqual(e.note, "The road broke")
+        XCTAssertEqual(pinch(2000), [])
+        XCTAssertEqual(e.refusal, .off)
     }
 
     // MARK: the guard
 
-    func testNothingOlderThanASecondActsAndStaleMotionIsDropped() {
-        XCTAssertEqual(take(.pinch, at: 1000, age: 1001), [])
-        XCTAssertEqual(take(.pinch, at: 3000, age: 1000), [space])
-        down(5000)
-        XCTAssertEqual(move(10, 0, 5300, age: 251), [])
-        XCTAssertEqual(move(10, 0, 5400, age: 250), [pt(0, 20, 0)])
-        XCTAssertEqual(take(.say("home", confidence: 0.9, isFinal: true), at: 6000, age: 1001), [])
+    func testMust6And7TheGuardOfEveryEvent() {
+        XCTAssertEqual(pinch(1000, age: 1001), []); XCTAssertEqual(e.refusal, .late)
+        XCTAssertEqual(e.note, "Late: dropped")
+        XCTAssertEqual(pinch(3000, age: 1000), [Keys.press])
+        XCTAssertEqual(take(.swipe(.right), at: 5000, age: -51), []); XCTAssertEqual(e.refusal, .refused)   // from the future: no clock to trust
+        XCTAssertEqual(take(.swipe(.right), at: 5000, age: -50), [Keys.next])
+        XCTAssertEqual(take(.swipe(.right), at: 6000, mode: .web), []); XCTAssertEqual(e.refusal, .mode)
+        XCTAssertEqual(take(.swipe(.right), at: 6100, mode: .navigate), [Keys.next])
+        let again = ControlEvent(input: .swipe(.right), at: 6200, n: n)
+        XCTAssertEqual(e.take(again, now: 6210).map(\.cmd), []); XCTAssertEqual(e.refusal, .late)
+        n += 5
+        take(.point(x: 1, y: 0), at: 6300)
+        XCTAssertEqual(e.take(ControlEvent(input: .swipe(.right), at: 6290, n: n - 1), now: 6330).map(\.cmd), [])   // overtaken
     }
 
-    func testARepeatedReplayedOrOldNumberNeverActs() {
-        let ev = ControlEvent(input: .pinch, at: 1000, from: "lily:a", n: 7)
-        XCTAssertEqual(e.take(ev, now: 1010).map(\.cmd), [space])
-        XCTAssertEqual(e.take(ev, now: 1020).map(\.cmd), [])          // the same event again
-        var old = ev
-        old.n = 6
-        old.at = 1500
-        XCTAssertEqual(e.take(old, now: 1510).map(\.cmd), [])         // overtaken
-        var other = ev
-        other.from = "lily:b"
-        other.n = 1
-        other.at = 2000
-        XCTAssertEqual(e.take(other, now: 2010).map(\.cmd), [space])  // another session counts afresh
+    func testMust7OnePinchIsOnePressAndItMustBeginAfterTheLast() {
+        XCTAssertEqual(pinch(1000), [Keys.press])
+        XCTAssertEqual(pinch(1010, from: 990), []); XCTAssertEqual(e.refusal, .refused)
+        XCTAssertEqual(pinch(1300, from: 1200), [Keys.press])
+        XCTAssertEqual(pinch(2000, from: 2100), [])   // begun after it ended: nonsense
+        setUp()
+        e.start(now: 5000)
+        XCTAssertEqual(pinch(5100, from: 4990), [])   // the pinch that started the session
     }
 
-    func testALateOrRepeatedLetGoStillLetsGo() {
-        grab()
-        XCTAssertEqual(up(1600, age: 2000), [pt(0)])
-        XCTAssertEqual(e.held, 0)
+    func testAPinchDoesOnlyWhatTheStripSaid() {
+        take(.point(x: 5, y: 0), at: 1000)
+        XCTAssertEqual(pinch(1200, 5, 0, saw: .select), []); XCTAssertEqual(e.refusal, .mode)   // his swipe was lost
+        XCTAssertEqual(pinch(1400, 5, 0, saw: .tap), [pt(1), pt(0)])
+        take(.swipe(.right), at: 1500)
+        XCTAssertEqual(pinch(1700, 9, 0, saw: .select), [Keys.press])   // an arm that crept does not matter
+        XCTAssertEqual(pinch(1900, 9, 0, saw: .tap), [pt(0, 8, 0), pt(1), pt(0)])   // his move was lost: it comes with the pinch
+        take(.swipe(.right), at: 2000)
+        XCTAssertEqual(pinch(2200, 12, 0), []); XCTAssertEqual(e.refusal, .mode)   // a page that does not say what it showed
+        XCTAssertEqual(e.next, .tap)
+        XCTAssertEqual(pinch(2200 + 200, 12, 0, saw: .enter), []); XCTAssertEqual(e.refusal, .mode)
     }
 
-    func testAWrongModeIsDroppedNotGuessed() {
-        XCTAssertEqual(take(.pinch, at: 1000, mode: .web), [])
-        XCTAssertEqual(take(.pinch, at: 2000, mode: .navigate), [space])
+    /// Any stream: an event that is late, repeated, overtaken, from the future or the wrong mode never presses, and after an
+    /// end nothing is held.
+    func testAnyStreamOfBadEventsNeverPressesAndAnEndLetsGo() {
+        var x: UInt64 = 42
+        func roll(_ below: Int) -> Int { x = x &* 6364136223846793005 &+ 1442695040888963407; return Int((x >> 33) % UInt64(below)) }
+        for _ in 0..<300 {
+            setUp()
+            e.tuning.typing = true
+            var now: Int64 = 1000
+            for _ in 0..<40 {
+                now += Int64(roll(400))
+                let d = { Double(roll(100) - 50) }, id = Int64(1 + roll(2))
+                let inputs: [ControlInput] = [.press(began: now - 220, x: d(), y: d(), saw: nil), .grab(.down, id: id, x: d(), y: d()),
+                                              .grab(.move, id: id, x: d(), y: d()), .grab(.up, id: id, x: d(), y: d()), .point(x: d(), y: d()),
+                                              .swipe(.right), .say("open Notes"), .roll(d() * 9), .system(.back)]
+                n += 1
+                var ev = ControlEvent(input: inputs[roll(inputs.count)], at: now - Int64(roll(200)), n: n)
+                let bad = roll(9)
+                switch bad {
+                case 0: ev.at = now - 1001 - Int64(roll(5000))
+                case 1: ev.n = max(0, n - 1 - Int64(roll(3))); n -= 1
+                case 2: ev.at = now + 51 + Int64(roll(5000))
+                case 3: ev.mode = .web
+                default: break
+                }
+                let was = e.held, out = e.take(ev, now: now).map(\.cmd)
+                if bad < 4 { XCTAssertFalse(out.contains { $0.presses && was == 0 }, "\(ev)") }
+                if roll(3) == 0 { e.finished(ev.n, roll(4) == 0 ? .busy : .done, now: now) }
+                if roll(3) == 0 { _ = e.tick(now: now) }
+            }
+            _ = e.stop("end", now: now + 10)
+            XCTAssertEqual(e.held, 0)
+        }
     }
 
-    func testTapByNameOnlyMovesTheHighlightAndNoSpokenWordSends() {
-        XCTAssertEqual(say("tap Inbox"), [])   // Find is not confirmed on his phone: its label would be typed into the app
-        XCTAssertTrue(e.note.contains("not confirmed"))
+    // MARK: must 5: nothing types until his phone has shown a typed space presses nothing
+
+    func testMust5TypingIsOffAndEveryWordThatWouldTypeSaysSo() {
+        XCTAssertFalse(Tuning().typing)
         e.tuning.findKey = true
-        for (i, w) in ["Send", "Inbox", "Allow", "Place Order"].enumerated() {
-            XCTAssertEqual(say("tap \(w)", at: 2000 + Int64(i) * 100), [Keys.find, .type(w)])
-            XCTAssertEqual(e.note, "\(w): pinch to press")
-        }
-        XCTAssertEqual(take(.pinch, at: 3000), [space])   // his own pinch presses it
-        for w in ["send", "pay", "buy", "confirm", "approve", "delete", "submit", "post", "order", "transfer"] {
-            XCTAssertEqual(say(w, at: 4000), [], w)
+        e.tuning.addressKey = true
+        var t: Int64 = 1000
+        for mode in ["navigate", "web", "play"] {
+            say(mode, at: t)
+            for w in ["open Notes", "open Clash Royale", "type hello there", "search for red shoes", "find price", "go to apple dot com", "tap Inbox"] {
+                t += 100
+                XCTAssertEqual(say(w, at: t), [], w)
+                XCTAssertEqual(e.note, "Typing is off for now", w)
+                XCTAssertEqual(e.refusal, .refused)
+                XCTAssertNotEqual(e.next, .enter)
+                XCTAssertNil(e.app)
+            }
+            t += 100
         }
     }
 
-    // MARK: fix round 1 of the independent read: no press he did not make
+    // MARK: must 1: the wait for Return
 
-    func testMust1ReturnWaitsForHisNextFreshPinch() {
-        XCTAssertEqual(say("open Notes"), [Keys.search, .type("Notes")])   // typed at 1020
-        XCTAssertEqual(e.note, "Open Notes: pinch to go")
-        XCTAssertEqual(take(.pinch, at: 1015, age: 50), [])          // made before the words were typed
-        XCTAssertEqual(take(.pinch, at: 1500), [Keys.enter])
-        XCTAssertEqual(take(.pinch, at: 2500), [space])              // one Return, once
-        say("open Notes", at: 3000)
-        XCTAssertEqual(down(3500) + up(3580), [Keys.enter])          // the same pinch seen as a drag
-        say("open Notes", at: 5000)
-        XCTAssertEqual(take(.pinch, at: 10_001), [space])            // 5,001 ms after the words: too late for Return
-        say("open Notes", at: 11_000)
-        _ = e.tick(now: 16_021)
+    func testMust1ReturnWaitsForTheWatchAndThenForHisNextFreshPinch() {
+        typing()
+        XCTAssertEqual(say("open Notes"), [Keys.search, .type("Notes")])
+        XCTAssertEqual(e.note, "Open: typing")
+        XCTAssertEqual(pinch(1100, from: 1050), [])                  // the watch has not taken them yet
+        XCTAssertEqual(e.next, .enter)
+        landed(at: 1200)
+        n += 1   // `landed` names the last event: here it was the pinch
+        e.finished(1, .done, now: 1200)
+        XCTAssertEqual(e.note, "Open: 1 word typed. Pinch to enter")
+        XCTAssertEqual(pinch(1500, from: 1449), [])                  // should 5: 249 ms after them: he had not seen it
+        XCTAssertEqual(pinch(1600, from: 1520, saw: .enter), [Keys.enter])
+        XCTAssertEqual(e.note, "Entered")
+        XCTAssertEqual(pinch(2500), [Keys.press])                    // one Return, once
+        say("open Notes", at: 3000); landed(at: 3050)
+        _ = e.tick(now: 6050); XCTAssertEqual(e.next, .enter)
+        _ = e.tick(now: 6051); XCTAssertEqual(e.next, .select)       // should 5: three seconds
         XCTAssertEqual(e.note, "Not entered: no pinch")
+        say("open Notes", at: 7000)                                  // the watch never answers
+        _ = e.tick(now: 10_021); XCTAssertEqual(e.next, .select)
     }
 
-    func testMust1AnyOtherInputClearsTheWaitingReturn() {
+    func testMust1EverythingButHisFreshPinchEndsTheWaitAndTheStripSaysSo() {
         let others: [(String, (ControlEngineTests) -> Void)] = [
-            ("swipe", { $0.take(.swipe(.right), at: 1200) }), ("back", { $0.take(.back, at: 1200) }),
-            ("aim", { $0.take(.aim(x: 0.5, y: 0.5), at: 1200) }), ("words", { $0.say("page down", at: 1200) }),
-            ("clutch", { _ = $0.down(1200) + $0.move(10, 0, 1500) + $0.up(1600) }), ("flick", { _ = $0.flick(0, 50, at: 1200) })]
+            ("swipe", { $0.take(.swipe(.right), at: 1600) }), ("back", { $0.take(.system(.back), at: 1600) }),
+            ("words", { $0.say("page down", at: 1600) }), ("a grab", { $0.grab(.down, 0, 0, 1600); $0.grab(.up, 0, 0, 1700) }),
+            ("the pointer", { $0.take(.point(x: 9, y: 0), at: 1600) }), ("a scroll", { $0.take(.roll(80), at: 1600) }),
+            ("a move of a grab held since before", { $0.take(.point(x: 4, y: 0), at: 1600) }),
+            ("a late swipe", { $0.take(.swipe(.right), at: 1600, age: 1001) }), ("a stale move", { $0.take(.point(x: 9, y: 0), at: 1600, age: 300) }),
+            ("the wrong mode", { $0.take(.swipe(.right), at: 1600, mode: .play) }),
+            ("from the future", { $0.take(.swipe(.right), at: 1700, age: -90) }),
+            ("a new session", { $0.e.start(now: 1600); $0.n = 0 })]
         for (name, act) in others {
             setUp()
-            say("open Notes")
+            typing()
+            say("open Notes"); landed(at: 1100)
+            XCTAssertEqual(e.next, .enter, name)
+            let was = e.note
             act(self)
-            XCTAssertFalse(take(.pinch, at: 2500).contains(Keys.enter), name)
+            XCTAssertNotEqual(e.next, .enter, name)
+            XCTAssertNotEqual(e.note, was, name)
+            XCTAssertFalse(pinch(2900).contains(Keys.enter), name)
         }
+        setUp()
+        typing()
+        let before = ControlEvent(input: .point(x: 1, y: 0), at: 980, n: 1)   // made before the words, and overtaken by them
+        n = 1
+        say("open Notes"); landed(at: 1100)
+        _ = e.take(before, now: 1110)
+        XCTAssertEqual(e.next, .enter)
     }
 
-    func testMust1ThePinchHeldWhileHeSpokeIsNotAFreshOne() {
-        down(1000)
-        say("open Notes", at: 1100)
-        XCTAssertEqual(up(1300), [])
-        XCTAssertEqual(take(.pinch, at: 1310), [])            // the same pinch again, as a select
-        XCTAssertEqual(take(.pinch, at: 2000), [Keys.enter])
+    func testMust1WordsTheWatchDidNotTakeWaitForNothing() {
+        for bad in [Got.busy, .late, .refused, .off] {
+            setUp()
+            typing()
+            say("open Notes"); landed(bad, at: 1100)
+            XCTAssertEqual(e.next, .select)
+            XCTAssertEqual(e.note, "Not typed: say it again")
+        }
+        say("open Notes", at: 2000); landed(at: 2050)
+        XCTAssertEqual(pinch(2500), [Keys.enter])
+        landed(.late, at: 2900)
+        XCTAssertEqual(e.note, "Return was not sent. Say it again")   // the next pinch is an ordinary press, so not "pinch again"
+        XCTAssertEqual(e.next, .select)
     }
 
-    func testMust1NoSpokenWordsPressAnythingOutsideAMatch() {
+    func testNoSpokenWordsPressAnythingOutsideAMatch() {
+        typing()
         e.tuning.findKey = true
         e.tuning.addressKey = true
         var t: Int64 = 1000
         for mode in ["navigate", "web", "play"] {
             for w in ["open Safari", "undo", "open Clash Royale", "undo", "search for red shoes", "go to apple dot com", "go to Settings",
-                      "tap Inbox", "find price", "type hello there", "scratch that", "home", "back", "switch apps", "search",
-                      "next", "previous", "up", "down", "two", "two left bridge", "keyboard", "new tab", "close tab", "reload", "stop"] {
+                      "tap Inbox", "tap Send", "find price", "type hello there", "scratch that", "home", "back", "switch apps", "search",
+                      "next", "previous", "up", "down", "two", "two left bridge", "keyboard", "new tab", "close tab", "reload", "stop",
+                      "send", "pay", "buy", "confirm", "approve", "delete", "submit", "post", "order", "transfer", "Lily, send it"] {
                 say(mode, at: t)
                 XCTAssertFalse(say(w, at: t + 10).contains { $0.presses }, "\(mode): \(w)")
                 t += 100
@@ -214,112 +357,35 @@ final class ControlEngineTests: XCTestCase {
         }
         say("web", at: t)
         XCTAssertEqual(say("open \u{5FAE}\u{4FE1}", at: t + 10), [])   // nothing in it can be typed: nothing waits
-        XCTAssertEqual(take(.pinch, at: t + 1000), [space])
-    }
-
-    func testMust2AGestureWhoseMovesCameLateIsNotAPress() {
-        XCTAssertEqual(down(1000) + move(0, -50, 1100, age: 251) + up(1150), [])
-        XCTAssertEqual(down(3000) + move(0, -50, 3100, age: 1001) + up(3150, age: 960), [])
-        XCTAssertEqual(down(6000) + up(6080), [space])   // a whole one still is
-    }
-
-    func testMust2OnARoadWithItsOwnPressesADownAndUpIsNotOne() {
-        func lily(_ i: ControlInput, _ at: Int64) -> [HidCommand] {
-            n += 1
-            return e.take(ControlEvent(input: i, at: at, from: "lily:a", n: n, taps: false), now: at + 20).map(\.cmd)
-        }
-        XCTAssertEqual(lily(.drag(.down, dx: 0, dy: 0), 1000) + lily(.drag(.up, dx: 0, dy: 0), 1080), [])   // its moves were lost
-        XCTAssertEqual(lily(.pinch, 1090), [space])
-    }
-
-    func testMust3AHoldThatWasNotReportedInTimeIsLetGoAndNeverPressedAgain() {
-        grab()   // the last report at 1520
-        XCTAssertEqual(e.tick(now: 2921).map(\.cmd), [pt(0)])   // 1,401 ms: the app was asleep
-        XCTAssertEqual(e.held, 0)
-        XCTAssertEqual(e.note, "Let go: the hold was interrupted")
-        XCTAssertEqual(move(5, 0, 2930) + up(2960), [])
-        let ends: [() -> [HidCommand]] = [{ self.move(5, 0, 2910) }, { self.up(2910) }, { self.take(.aim(x: 0.5, y: 0.5), at: 2910) }]
-        for last in ends {
-            setUp()
-            grab()
-            let out = last()   // the gap ends with one of his own events instead
-            XCTAssertEqual(out.first, pt(0))
-            XCTAssertFalse(out.contains { $0.presses })
-            XCTAssertEqual(e.held, 0)
-        }
-    }
-
-    func testMust6WordsNeverCarryAReturnOrATab() {
-        down(1000)
-        XCTAssertEqual(say("See you\nat\t six\r\n", at: 1100), [.type("See you at six")])
-        XCTAssertEqual(ControlEngine.typing("a\n\nb\u{2028}c"), [.type("a b c")])
-    }
-
-    func testMust7SearchDisarmsTheGame() {
-        clashWithTwoSpots()
-        let ways: [(Int64) -> [HidCommand]] = [{ self.flick(0, 50, at: $0) }, { self.say("search", at: $0) },
-                                               { self.say("search for red shoes", at: $0) }]
-        for (i, leave) in ways.enumerated() {
-            let t = 2000 + Int64(i) * 1000
-            say("battle", at: t)
-            XCTAssertNotNil(e.armedUntil)
-            XCTAssertFalse(leave(t + 100).isEmpty)
-            XCTAssertNil(e.armedUntil)
-            XCTAssertFalse(say("two", at: t + 500).contains { $0.presses })
-        }
-    }
-
-    func testAGestureWithNoLetGoExpiresAndALateEventSaysSo() {
-        down(1000)
-        _ = e.tick(now: 4020)
-        XCTAssertEqual(up(4030), [])
-        take(.pinch, at: 5000, age: 1001)
-        XCTAssertEqual(e.note, "Late: dropped")
-    }
-
-    /// Any stream: an event that is late, repeated, old, untimed or from the wrong mode never presses, and after a let-go
-    /// or a stop nothing is held.
-    func testAnyStreamOfBadEventsNeverPressesAndAnEndLetsGo() {
-        var x: UInt64 = 42
-        func roll(_ below: Int) -> Int { x = x &* 6364136223846793005 &+ 1442695040888963407; return Int((x >> 33) % UInt64(below)) }
-        for _ in 0..<300 {
-            setUp()
-            var now: Int64 = 1000
-            for _ in 0..<40 {
-                now += Int64(roll(500))
-                let d = { Double(roll(100) - 50) }
-                let inputs: [ControlInput] = [.pinch, .drag(.down, dx: 0, dy: 0), .drag(.move, dx: d(), dy: d()), .drag(.up, dx: 0, dy: 0),
-                                              .swipe(.right), .say("open Notes", confidence: 1, isFinal: true), .aim(x: 0.3, y: 0.6), .back]
-                n += 1
-                var ev = ControlEvent(input: inputs[roll(inputs.count)], at: now - Int64(roll(200)), from: "lily:a", n: n)
-                let bad = roll(8)
-                switch bad {
-                case 0: ev.at = now - 1001 - Int64(roll(5000))
-                case 1: ev.n = max(0, n - 1 - Int64(roll(3))); n -= 1
-                case 2: ev.timed = false
-                case 3: ev.mode = .web
-                default: break
-                }
-                let out = e.take(ev, now: now).map(\.cmd)
-                if bad < 4, ev.n != n || bad != 1 { XCTAssertFalse(out.contains { $0.presses }, "\(ev)") }
-                if roll(3) == 0 { _ = e.tick(now: now) }
-            }
-            if roll(2) == 0 { up(now + 10, age: Int64(roll(3000))) } else { _ = e.stop("end", now: now + 10) }
-            XCTAssertEqual(e.held, 0)
-        }
+        XCTAssertEqual(e.next, .select)
     }
 
     // MARK: voice, typing and undo
 
+    func testWhatHeTypedIsNeverOnTheStrip() {
+        typing()
+        e.tuning.findKey = true
+        e.tuning.addressKey = true
+        say("web", at: 900)
+        for (i, w) in ["open zebra", "type zebra crossing", "search for zebra", "find zebra", "go to zebra dot com", "tap zebra", "zebra", "undo"].enumerated() {
+            let t = 1000 + Int64(i) * 100
+            say(w, at: t)
+            XCTAssertFalse(e.note.lowercased().contains("zebra"), "\(w): \(e.note)")
+            landed(at: t + 30)
+            XCTAssertFalse(e.note.lowercased().contains("zebra"), "\(w): \(e.note)")
+            say("web", at: t + 50)
+        }
+    }
+
     func testOpenSetsTheModeAndUndoGoesBackToTheAppBefore() {
+        typing()
         XCTAssertEqual(say("open Safari"), [Keys.search, .type("Safari")])
         XCTAssertEqual(e.mode, .web)
         XCTAssertEqual(say("open Clash Royale", at: 1100), [Keys.search, .type("Clash Royale")])
         XCTAssertEqual(e.mode, .play)
         say("open Notes", at: 1200)
         XCTAssertEqual(e.mode, .navigate)
-        XCTAssertEqual(flick(-50, 0, at: 2000), [Keys.search, .type("clash royale")])
-        XCTAssertEqual(e.note, "Back to clash royale: pinch to go")
+        XCTAssertEqual(take(.system(.undo), at: 2000), [Keys.search, .type("clash royale")])
         XCTAssertEqual(e.mode, .play)
         say("open Notes", at: 3000)
         say("this app is a game", at: 3100)
@@ -328,12 +394,15 @@ final class ControlEngineTests: XCTestCase {
     }
 
     func testTypeNeverEndsWithReturnAndScratchThatRemovesExactlyIt() {
+        typing()
         XCTAssertEqual(say("type Hello there."), [.type("Hello there.")])
         XCTAssertEqual(e.note, "Typed 2 words")
         XCTAssertEqual(say("scratch that", at: 1100), Array(repeating: Keys.backspace, count: 12))
         XCTAssertEqual(say("scratch that", at: 1200), [])
         XCTAssertEqual(ControlEngine.typing(String(repeating: "a", count: 250)).count, 2)
         XCTAssertEqual(ControlEngine.typing("it\u{2019}s caf\u{E9}"), [.type("it's caf")])
+        XCTAssertEqual(say("type See you\nat\t six\r\n", at: 1300), [.type("See you at six")])
+        XCTAssertEqual(ControlEngine.typing("a\n\nb\u{2028}c"), [.type("a b c")])
     }
 
     func testEveryGestureHasASpokenTwin() {
@@ -350,14 +419,13 @@ final class ControlEngineTests: XCTestCase {
     }
 
     func testWebWords() {
-        say("open Safari")
+        typing()
+        say("web")
         XCTAssertEqual(say("go to apple dot com", at: 1100) + say("search for red shoes", at: 1110), [])   // Command-L: not confirmed
         XCTAssertTrue(e.note.contains("not confirmed"))
         e.tuning.addressKey = true
         e.tuning.findKey = true
         XCTAssertEqual(say("go to apple dot com", at: 1120), [Keys.address, .type("apple.com")])
-        XCTAssertEqual(e.note, "Go to apple.com: pinch to go")
-        XCTAssertEqual(take(.pinch, at: 1150), [Keys.enter])
         XCTAssertEqual(say("search for red shoes", at: 1200), [Keys.address, .type("red shoes")])
         XCTAssertEqual(say("new tab", at: 1300), [Keys.newTab])
         XCTAssertEqual(say("close tab", at: 1400), [Keys.closeTab])
@@ -368,30 +436,26 @@ final class ControlEngineTests: XCTestCase {
         XCTAssertEqual(say("top", at: 1900), [Keys.top])
         XCTAssertEqual(say("bottom", at: 2000), [Keys.bottom])
         XCTAssertEqual(say("go to Settings", at: 2100), [Keys.find, .type("Settings")])
-        XCTAssertFalse([Keys.pageDown, Keys.pageUp].contains(space))   // never Space: it is Activate
+        XCTAssertEqual(pinch(2400), [Keys.press])   // his own pinch presses what it found
+        XCTAssertFalse([Keys.pageDown, Keys.pageUp].contains(Keys.press))   // never Space: it is Activate
     }
 
-    func testOnlyTheClosedListActsUnlessTheClutchIsHeld() {
-        XCTAssertEqual(take(.say("home", confidence: 0.3, isFinal: true), at: 1000), [])
-        XCTAssertEqual(take(.say("home", confidence: 0.9, isFinal: false), at: 1000), [])
-        XCTAssertEqual(say("I think we should go home now", at: 1100), [])
-        down(2000)
-        XCTAssertEqual(say("See you at six", at: 2100), [.type("See you at six")])
-        XCTAssertEqual(up(2200), [])   // letting go after speaking presses nothing
-    }
-
-    func testLilyGetsAnythingAfterHerName() {
-        XCTAssertEqual(say("Lily, what's on today?"), [])
-        XCTAssertEqual(e.lily, ["what's on today?"])
+    func testOnlyTheClosedListActsEvenWithTheGrabHeld() {
+        XCTAssertEqual(say("I think we should go home now"), [])
+        XCTAssertEqual(e.refusal, .refused)
+        XCTAssertEqual(say("Lily, what's on today?", at: 1100), [])
+        grab(.down, 0, 0, 2000)
+        XCTAssertEqual(say("See you at six", at: 2100), [pt(0)])   // should 4: nothing is typed for being held; the finger lets go
     }
 
     // MARK: Play
 
     private func clashWithTwoSpots() {
+        typing()
         say("open Clash Royale")
-        XCTAssertEqual(take(.aim(x: 0.5, y: 0.9), at: 1100), [corner, pt(0, 195, 760)])
+        XCTAssertEqual(take(.point(x: 97.5, y: 380), at: 1100), [pt(0, 195, 760)])
         say("name this two", at: 1200)
-        XCTAssertEqual(take(.aim(x: 0.25, y: 0.5), at: 1300), [pt(0, -97, -338)])
+        XCTAssertEqual(take(.point(x: 49, y: 211), at: 1300), [pt(0, -97, -338)])
         say("name this left bridge", at: 1400)
     }
 
@@ -410,39 +474,45 @@ final class ControlEngineTests: XCTestCase {
         XCTAssertEqual(e.spots["clash royale"]?["2"], Pt(x: 195, y: 760))
     }
 
-    func testAMatchDisarmsAfterSixMinutesAndOnStop() {
+    func testAMatchDisarmsAfterSixMinutesOnStopAndOnEverySearch() {
         e.tuning.idleOffMs = .max
-        say("open Clash Royale")
+        say("play")
         say("battle", at: 1100)
         XCTAssertNotNil(e.armedUntil)
         _ = e.tick(now: 361_119)
         XCTAssertNotNil(e.armedUntil)
         _ = e.tick(now: 361_120)
         XCTAssertNil(e.armedUntil)
-        say("battle", at: 362_000)
-        say("stop", at: 362_100)
-        XCTAssertNil(e.armedUntil)
+        typing()
+        let ways: [(Int64) -> [HidCommand]] = [{ self.say("stop", at: $0) }, { self.take(.system(.search), at: $0) }, { self.say("search", at: $0) },
+                                               { self.say("search for red shoes", at: $0) }, { self.say("home", at: $0) }]
+        for (i, leave) in ways.enumerated() {
+            let t = 362_000 + Int64(i) * 1000
+            say("play", at: t)
+            say("battle", at: t + 10)
+            XCTAssertNotNil(e.armedUntil)
+            _ = leave(t + 100)
+            XCTAssertNil(e.armedUntil)
+        }
     }
 
     func testPlaySwipesStepCardsAndSpotsBridgesFirst() {
         clashWithTwoSpots()
-        take(.aim(x: 0.9, y: 0.1), at: 1450)
+        take(.point(x: 175.5, y: 42), at: 1450)
         say("name this king", at: 1460)
         XCTAssertEqual(take(.swipe(.right), at: 1500), [corner, pt(0, 195, 760)])   // card 2, not armed: no tap
         XCTAssertEqual(take(.swipe(.down), at: 1600), [corner, pt(0, 98, 422)])     // the bridge first
         XCTAssertEqual(take(.swipe(.down), at: 1700), [corner, pt(0, 351, 84)])
-        XCTAssertEqual(take(.pinch, at: 1800), [pt(1), pt(0)])                        // his own pinch drops the card
+        XCTAssertEqual(pinch(1800), [pt(1), pt(0)])                                 // his own pinch drops the card
     }
 
     func testCalibrateWalksTheSpotsAndAPinchKeepsTheNudgedOne() {
         clashWithTwoSpots()
         XCTAssertEqual(say("calibrate", at: 1500), [corner, pt(0, 195, 760)])
-        down(1600)
-        XCTAssertEqual(move(6, 0, 1900), [pt(0, 12, 0)])
-        up(2000)
-        XCTAssertEqual(take(.pinch, at: 2100), [corner, pt(0, 98, 422)])   // kept, and on to the next
+        XCTAssertEqual(take(.point(x: 55, y: 211), at: 1600), [pt(0, 12, 0)])
+        XCTAssertEqual(pinch(1800), [corner, pt(0, 98, 422)])   // kept, and on to the next
         XCTAssertEqual(e.spots["clash royale"]?["2"], Pt(x: 207, y: 760))
-        XCTAssertEqual(take(.pinch, at: 2200), [])
+        XCTAssertEqual(pinch(2000), [])
         XCTAssertEqual(e.note, "Calibrated")
     }
 
@@ -461,16 +531,20 @@ final class ControlEngineTests: XCTestCase {
 final class HidSinkTests: XCTestCase {
     private var seq: UInt16 = 0
     private func next() -> UInt16 { seq &+= 1; return seq }
-    private func out(_ c: HidCommand, _ at: Int64) -> HidOut { HidOut(cmd: c, at: at) }
+    private func out(_ c: HidCommand, _ at: Int64, _ n: Int64 = 0, carry: Bool = false) -> HidOut { HidOut(cmd: c, at: at, n: n, carry: carry) }
+    private func pump(_ s: inout HidSink, _ t: Int64) -> [UInt8] { s.pump(now: t, linkUp: true, nextSeq: next).map { $0.payload[$0.payload.startIndex] } }
+    private func done(_ s: HidSink) -> [String] { s.finished.map { "\($0.n) \($0.got.rawValue)" } }
+
+    override func setUp() { seq = 0 }
 
     func testFrameFourteenIsTheHeaderKindAgeThenTheFieldsBigEndian() {
         var s = HidSink()
         s.push([out(Keys.home, 1000)], now: 1000)
         XCTAssertEqual(s.pump(now: 1005, linkUp: true, nextSeq: next).map { [UInt8]($0.bytes) },
                        [[0xFF, 14, 0, 1, 1, 0, 5, 0x0C, 0, 0x00, 0x40]])
-        XCTAssertEqual(HidCommand.point(buttons: 1, dx: -2, dy: 300, wheel: -1).payload(age: 70).map { [UInt8]($0) },
-                       [3, 0, 70, 1, 0xFF, 0xFE, 0x01, 0x2C, 0xFF])
+        XCTAssertEqual(pt(1, -2, 300, -1).payload(age: 70).map { [UInt8]($0) }, [3, 0, 70, 1, 0xFF, 0xFE, 0x01, 0x2C, 0xFF])
         XCTAssertEqual(HidCommand.type("Hi\n").payload(age: 0).map { [UInt8]($0) }, [2, 0, 0, 0x48, 0x69, 0x0A])
+        XCTAssertEqual(HidCommand.beat.payload(age: 5).map { [UInt8]($0) }, [0, 0, 5])
         XCTAssertEqual(Keys.previous.payload(age: 0).map { [UInt8]($0) }, [1, 0, 0, 7, 0x02, 0, 0x2B])
         XCTAssertEqual(Keys.home.payload(age: 70_000).map { [UInt8]($0.prefix(3)) }, [1, 0xFF, 0xFF])   // stops, never wraps
         XCTAssertNil(HidCommand.type("").payload(age: 0))
@@ -479,95 +553,147 @@ final class HidSinkTests: XCTestCase {
         XCTAssertNil(HidCommand.key(page: 7, mods: 0, usage: 0x66).payload(age: 0))
         XCTAssertNil(HidCommand.key(page: 0x0C, mods: 2, usage: 0x40).payload(age: 0))
         XCTAssertNil(HidCommand.key(page: 7, mods: 0, usage: 0).payload(age: 0))
-        XCTAssertNil(HidCommand.point(buttons: 0, dx: .min, dy: 0, wheel: 0).payload(age: 0))
-        XCTAssertTrue(Keys.press.presses && HidCommand.type("x\n").presses && HidCommand.point(buttons: 1, dx: 0, dy: 0, wheel: 0).presses)
-        XCTAssertFalse(Keys.next.presses || Keys.home.presses || HidCommand.type("x").presses)
+        XCTAssertNil(pt(0, .min).payload(age: 0))
+        XCTAssertTrue(Keys.press.presses && Keys.enter.presses && HidCommand.type("x\n").presses && pt(1).presses)
+        XCTAssertFalse(Keys.next.presses || Keys.home.presses || HidCommand.type("x").presses || HidCommand.beat.presses)
     }
 
     func testNothingOverASecondNoStaleMotionAndAPressGoesWithin300msOrNever() {
         var s = HidSink()
-        s.push([out(Keys.home, 0)], now: 0)
-        XCTAssertTrue(s.pump(now: 1001, linkUp: true, nextSeq: next).isEmpty)
-        s.push([out(.point(buttons: 0, dx: 5, dy: 0, wheel: 0), 1000)], now: 1000)
-        XCTAssertTrue(s.pump(now: 1251, linkUp: true, nextSeq: next).isEmpty)
+        s.push([out(Keys.home, 0, 1)], now: 0)
+        XCTAssertEqual(pump(&s, 1001), [])
+        s.push([out(pt(0, 5), 1000, 2, carry: true)], now: 1000)
+        XCTAssertEqual(pump(&s, 1251), [])
+        XCTAssertEqual(done(s), ["1 late", "2 late"])
+        XCTAssertEqual(s.lost, [pt(0, 5)])   // not lost: the engine sends it with the next
         s.push(Array(repeating: out(Keys.next, 2000), count: 8), now: 2000)
-        XCTAssertEqual(s.pump(now: 2000, linkUp: true, nextSeq: next).count, 8)
-        s.push([out(Keys.press, 2000)], now: 2000)
-        XCTAssertTrue(s.pump(now: 2100, linkUp: true, nextSeq: next).isEmpty)   // the watch is full
-        XCTAssertTrue(s.answer(seq: seq, code: 0, now: 2350))
-        XCTAssertTrue(s.pump(now: 2350, linkUp: true, nextSeq: next).isEmpty)   // 350 ms: cancelled, never late
-        XCTAssertEqual(s.note, "Not sent: pinch again")
+        XCTAssertEqual(pump(&s, 2000).count, 8)
+        s.push([out(Keys.press, 2000, 3)], now: 2000)
+        XCTAssertEqual(pump(&s, 2100), [])   // the watch is full
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
+        XCTAssertEqual(pump(&s, 2350), [])   // 350 ms: cancelled, never late
+        XCTAssertEqual(done(s).last, "3 late")
+        XCTAssertFalse(s.note.contains("again"))   // must 1: it cannot know what the next pinch would do
         XCTAssertTrue(s.waiting.isEmpty)
     }
 
-    func testAPressIsNeverSentTwiceAndARefusalMeansNotAvailable() {
+    func testDoneIsTheWatchesOwnZeroToEveryFrame() {
         var s = HidSink()
-        s.push([out(Keys.press, 1000)], now: 1000)
-        XCTAssertEqual(s.pump(now: 1000, linkUp: true, nextSeq: next).count, 1)
-        XCTAssertTrue(s.answer(seq: 1, code: 4, now: 1010))
-        XCTAssertTrue(s.pump(now: 1010, linkUp: true, nextSeq: next).isEmpty)
-        s.push([out(.point(buttons: 0, dx: 5, dy: 0, wheel: 0), 1100)], now: 1100)
-        XCTAssertEqual(s.pump(now: 1100, linkUp: true, nextSeq: next).map(\.seq), [2])
-        XCTAssertTrue(s.answer(seq: 2, code: 4, now: 1110))
-        let again = s.pump(now: 1110, linkUp: true, nextSeq: next)   // a full watch: movement is sent again under a new seq
-        XCTAssertEqual(again.map(\.seq), [3])
-        XCTAssertEqual(again.first?.payload.first, 3)
-        XCTAssertTrue(s.answer(seq: 3, code: 1, now: 1120))
-        XCTAssertEqual(s.note, "Phone control is not available on the watch yet")
-        XCTAssertTrue(s.pump(now: 1120, linkUp: true, nextSeq: next).isEmpty)   // a refusal is never sent again
-        s.push([out(Keys.search, 1200), out(.type("Notes"), 1200)], now: 1200)
-        XCTAssertEqual(s.pump(now: 1200, linkUp: true, nextSeq: next).map(\.seq), [4, 5])
-        XCTAssertTrue(s.answer(seq: 4, code: 4, now: 1210))
-        XCTAssertTrue(s.pump(now: 1210, linkUp: true, nextSeq: next).isEmpty)   // a key would land after the words behind it
-        _ = s.pump(now: 6000, linkUp: true, nextSeq: next)
-        XCTAssertTrue(s.answer(seq: 5, code: 0, now: 6200))     // a late answer is still ours, not a failed sync
-        XCTAssertFalse(s.answer(seq: 99, code: 0, now: 1130))   // a SYNC's ACK is not ours
+        s.push([out(Keys.search, 1000, 7), out(.type("Notes"), 1000, 7), out(Keys.next, 1000, 8)], now: 1000)
+        XCTAssertEqual(pump(&s, 1000), [1])          // the words wait for the key they lean on
+        XCTAssertNotNil(s.answer(seq: 1, code: 0))
+        XCTAssertEqual(done(s), [])
+        XCTAssertEqual(pump(&s, 1010), [2, 1])
+        XCTAssertNotNil(s.answer(seq: 3, code: 0))
+        XCTAssertNotNil(s.answer(seq: 2, code: 0))
+        XCTAssertEqual(done(s), ["8 done", "7 done"])
+        XCTAssertNil(s.answer(seq: 99, code: 0))     // a SYNC's ACK is not ours
     }
 
-    func testNothingIsWrittenWithoutTheLink() {
-        var s = HidSink()
-        s.push([out(Keys.home, 1000)], now: 1000)
-        XCTAssertTrue(s.pump(now: 1000, linkUp: false, nextSeq: next).isEmpty)
-        XCTAssertTrue(s.waiting.isEmpty)
-        XCTAssertTrue(s.pump(now: 1001, linkUp: true, nextSeq: next).isEmpty)   // and not later either
+    func testShould2NothingIsSentTwiceAndWhatLeanedOnItGoesToo() {
+        for (code, got) in [(UInt8(1), "refused"), (2, "late"), (3, "refused"), (4, "busy")] {
+            setUp()
+            var s = HidSink()
+            s.push([out(Keys.search, 1000, 7), out(.type("Notes"), 1000, 7)], now: 1000)
+            XCTAssertEqual(pump(&s, 1000), [1])
+            XCTAssertNotNil(s.answer(seq: 1, code: code))
+            XCTAssertEqual(done(s), ["7 \(got)"])    // the words never go into the wrong app
+            XCTAssertEqual(pump(&s, 1010), [])
+        }
     }
 
-    private let press = HidCommand.point(buttons: 1, dx: 0, dy: 0, wheel: 0)
-    private let drag = HidCommand.point(buttons: 1, dx: 5, dy: 0, wheel: 0)
+    func testMust3ATapIsNeverSentWhenItsAimingMoveWasNot() {
+        // "two left bridge": corner, card, tap, corner, bridge, tap
+        let play = [corner, pt(0, 195, 760), pt(1), pt(0), corner, pt(0, 98, 422), pt(1), pt(0)]
+        var s = HidSink()
+        s.push(play.map { out($0, 1000, 5) }, now: 1300)   // his words came 300 ms late: every move is too old
+        XCTAssertFalse(s.pump(now: 1300, linkUp: true, nextSeq: next).contains { $0.payload[3] != 0 })
+        XCTAssertFalse(s.pump(now: 1400, linkUp: true, nextSeq: next).contains { $0.payload[3] != 0 })
+        XCTAssertEqual(done(s), ["5 late"])
+
+        setUp()
+        s = HidSink()
+        s.push(play.map { out($0, 1000, 5) }, now: 1000)
+        XCTAssertEqual(pump(&s, 1000), [3, 3])              // the finger waits until both moves are taken
+        XCTAssertNotNil(s.answer(seq: 1, code: 0))
+        XCTAssertEqual(pump(&s, 1030), [])
+        XCTAssertNotNil(s.answer(seq: 2, code: 4))          // the second is refused: no finger, here or at the bridge
+        let rest = s.pump(now: 1040, linkUp: true, nextSeq: next)
+        XCTAssertFalse(rest.contains { $0.payload[3] != 0 })
+        rest.forEach { XCTAssertNotNil(s.answer(seq: $0.seq, code: 0)) }
+        XCTAssertEqual(done(s), ["5 busy"])
+
+        setUp()
+        s = HidSink()
+        s.push(play.map { out($0, 1000, 5) }, now: 1000)
+        var kinds: [UInt8] = [], t: Int64 = 1000
+        while !s.waiting.isEmpty, t < 1300 {                // an ordinary link: each answer 30 ms later
+            let f = s.pump(now: t, linkUp: true, nextSeq: next)
+            kinds += f.map { $0.payload[3] }
+            t += 30
+            f.forEach { XCTAssertNotNil(s.answer(seq: $0.seq, code: 0)) }
+        }
+        XCTAssertEqual(kinds, [0, 0, 1, 0, 0, 0, 1, 0])
+        XCTAssertEqual(done(s), ["5 done"])
+
+        // his own tap after a move of an earlier event, which the watch then refuses
+        setUp()
+        s = HidSink()
+        s.push([out(pt(0, 9), 1000, 0, carry: true)], now: 1000)
+        XCTAssertEqual(pump(&s, 1000), [3])
+        s.push([out(pt(1), 1010, 6), out(.release, 1010, 6)], now: 1010)
+        XCTAssertEqual(pump(&s, 1010), [])
+        XCTAssertNotNil(s.answer(seq: 1, code: 2))
+        XCTAssertFalse(s.pump(now: 1020, linkUp: true, nextSeq: next).contains { $0.payload[3] != 0 })
+        XCTAssertEqual(s.lost, [pt(0, 9)])
+        s.push([out(pt(0, 9), 1100, 7), out(pt(1), 1100, 7), out(.release, 1100, 7)], now: 1100)
+        XCTAssertEqual(pump(&s, 1100), [3])
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
+        XCTAssertEqual(pump(&s, 1110), [3, 3])              // and the next one is whole
+    }
 
     private func send(_ s: inout HidSink, _ c: HidCommand, _ t: Int64) -> Int {
         s.push([out(c, t)], now: t)
         return s.pump(now: t, linkUp: true, nextSeq: next).count
     }
 
-    func testMust3NoReportIsWrittenAfterTheWatchHasLetGo() {
+    func testShould1And2AHoldTheWatchLetGoOfIsNeverPressedAgainAndOneItRefusedAMoveOfGoesOn() {
+        let press = pt(1), drag = pt(1, 5)
         var s = HidSink()
         XCTAssertEqual(send(&s, press, 1000), 1)
-        XCTAssertEqual(send(&s, press, 2400), 1)            // 1,400 ms: still held
-        XCTAssertEqual(send(&s, press, 3801), 0)            // 1,401 ms: it would be a new press
-        XCTAssertEqual(send(&s, drag, 3850), 0)
-        XCTAssertEqual(send(&s, .release, 3900), 1)
-        XCTAssertEqual(send(&s, press, 4000), 1)            // his next press
-        XCTAssertTrue(s.answer(seq: seq, code: 2, now: 4010))   // refused: the watch played it as a release
-        XCTAssertEqual(send(&s, drag, 4020), 0)
-        XCTAssertEqual(send(&s, .release, 4030), 1)
+        XCTAssertEqual(send(&s, press, 2200), 1)            // 1,200 ms: still held
+        XCTAssertEqual(send(&s, press, 3401), 0)            // 1,201 ms: it would be a new press
+        XCTAssertTrue(s.gone)
+        XCTAssertEqual(send(&s, drag, 3450), 0)
+        XCTAssertEqual(send(&s, .release, 3500), 1)
+        XCTAssertFalse(s.gone)
+        XCTAssertEqual(send(&s, press, 3600), 1)            // his next press
+        let down = seq
+        XCTAssertEqual(send(&s, drag, 3610), 1)
+        XCTAssertNotNil(s.answer(seq: seq, code: 4))        // a move in the middle of it: the button stays, PIPE.md "Update 21"
+        XCTAssertFalse(s.gone)
+        XCTAssertEqual(send(&s, drag, 3620), 1)
+        XCTAssertNotNil(s.answer(seq: down, code: 2))       // the press itself: played as a release
+        XCTAssertTrue(s.gone)
+        XCTAssertEqual(send(&s, drag, 3630), 0)
+        XCTAssertEqual(send(&s, .release, 3640), 1)
         s.push([out(press, 5000)], now: 5000)
         XCTAssertTrue(s.pump(now: 5301, linkUp: true, nextSeq: next).isEmpty)   // a grab's press, cancelled
         XCTAssertEqual(send(&s, drag, 5310), 0)             // its moves would press late
         XCTAssertEqual(send(&s, .release, 5400), 1)
         XCTAssertEqual(send(&s, press, 5500), 1)
+        XCTAssertEqual(send(&s, pt(0, 5), 5600), 1)         // a finger-up move refused before a press never touches it
     }
 
-    func testMust4TheAgeAndTheLimitsAreOfTheWriteItself() {
+    func testTheAgeAndTheLimitsAreOfTheWriteItself() {
         var s = HidSink()
         s.push([out(Keys.next, 1000), out(Keys.press, 1000), out(Keys.next, 1000)], now: 1000)
         XCTAssertTrue(s.pump(now: 1000, linkUp: true, nextSeq: next, max: 0).isEmpty)    // the radio is full
         XCTAssertEqual(s.pump(now: 1100, linkUp: true, nextSeq: next, max: 1).map { [UInt8]($0.payload.prefix(3)) }, [[1, 0, 100]])
         XCTAssertEqual(s.pump(now: 1301, linkUp: true, nextSeq: next, max: 8).map { [UInt8]($0.payload) }, [[1, 1, 45, 7, 0, 0, 0x2B]])
-        XCTAssertEqual(s.note, "Not sent: pinch again")
     }
 
-    func testMust4PhoneControlIsWrittenBeforeTheOutbox() {
+    func testPhoneControlIsWrittenBeforeTheOutbox() {
         var outbox = [Data([1]), Data([2])], hid = [Data([14])], room = 2, wrote: [Data] = []
         Relay.drain(&outbox, hid: { hid.isEmpty ? nil : hid.removeFirst() }, canWrite: { room > 0 }, write: { wrote.append($0); room -= 1 })
         XCTAssertEqual(wrote, [Data([14]), Data([1])])
@@ -577,88 +703,273 @@ final class HidSinkTests: XCTestCase {
     func testAReleaseIsNeverDroppedForItsAgeNorKeptBehindAFullWatch() {
         var s = HidSink()
         s.push(Array(repeating: out(Keys.next, 1000), count: 8), now: 1000)
-        XCTAssertEqual(s.pump(now: 1000, linkUp: true, nextSeq: next).count, 8)
+        XCTAssertEqual(pump(&s, 1000).count, 8)
         s.push([out(.release, 1000)], now: 1000)
-        XCTAssertEqual(s.pump(now: 1001, linkUp: true, nextSeq: next).count, 1)
+        XCTAssertEqual(pump(&s, 1001).count, 1)
         s.push([out(.release, 1000)], now: 1000)
-        XCTAssertEqual(s.pump(now: 9000, linkUp: true, nextSeq: next).count, 1)
+        XCTAssertEqual(pump(&s, 9000).count, 1)
     }
 
-    func testTheWatchSendsNoHidAndTheRouterIgnoresIt() {
-        XCTAssertEqual(PipeRouter().receive(Frame(stream: 0xFF, type: .hid, seq: 1, payload: Data([1, 0, 0])).bytes), [])
+    func testNothingIsWrittenWithoutTheLinkAndANewSessionIsNotAnsweredForTheOld() {
+        var s = HidSink()
+        s.push([out(Keys.home, 1000, 1)], now: 1000)
+        XCTAssertTrue(s.pump(now: 1000, linkUp: false, nextSeq: next).isEmpty)
+        XCTAssertEqual(done(s), ["1 off"])
+        XCTAssertEqual(pump(&s, 1001), [])   // and not later either
+        s = HidSink()
+        s.push([out(Keys.home, 2000, 1), out(.release, 2000, 1)], now: 2000)
+        _ = s.pump(now: 2000, linkUp: true, nextSeq: next, max: 1)
+        s.newSession()
+        s.push([out(Keys.next, 2010, 1)], now: 2010)
+        XCTAssertNotNil(s.answer(seq: 1, code: 4))
+        XCTAssertEqual(done(s), [])
+        XCTAssertEqual(pump(&s, 2020), [3, 1])   // the old let-go still goes
     }
 }
 
-final class LilyRoadTests: XCTestCase {
-    private func j(_ s: String) -> Data { Data(s.utf8) }
+final class LensMessageTests: XCTestCase {
+    private func m(_ rest: String, s: String = "7", t: String = "1234", mode: String? = "nav") -> LensMessage? {
+        LensMessage(#"{"v":1,"sid":"k3f9","s":\#(s),"t":\#(t),\#(mode.map { "\"m\":\"\($0)\"," } ?? "")\#(rest)}"#)
+    }
+    private func input(_ rest: String) -> ControlInput? { if case .event(let i)? = m(rest)?.what { return i }; return nil }
 
-    private func ev(_ s: Int, _ t: Int64, _ rest: String = #""k":"press""#, sid: String = "k3f9", road: String = "page") -> Data {
-        j(#"{"v":1,"sid":"\#(sid)","s":\#(s),"t":\#(t),"m":"nav","road":"\#(road)",\#(rest)}"#)
+    func testThePagesLines() {
+        let a = m(#""k":"nav","d":"right""#)
+        XCTAssertEqual(a, LensMessage(#"{"v":1,"sid":"k3f9","s":7,"t":1234,"m":"nav","k":"nav","d":"right"}"#))
+        XCTAssertEqual([a?.sid, a?.mode?.rawValue], ["k3f9", "nav"]); XCTAssertEqual([a?.n, a?.at], [7, 1234])
+        XCTAssertEqual(input(#""k":"nav","d":"right""#), .swipe(.right))
+        XCTAssertEqual(input(#""k":"press","b":1100,"x":3.5,"y":-2"#), .press(began: 1100, x: 3.5, y: -2, saw: nil))
+        XCTAssertEqual(input(#""k":"press","b":1100,"as":"return""#), .press(began: 1100, x: nil, y: nil, saw: .enter))
+        for a in ["home", "back", "search", "undo"] { XCTAssertEqual(input("\"k\":\"sys\",\"a\":\"\(a)\""), .system(Sys(rawValue: a)!)) }
+        XCTAssertEqual(input(#""k":"say","text":"page down""#), .say("page down"))
+        XCTAssertEqual(input(#""k":"ptr","x":0.5,"y":-0.25"#), .point(x: 0.5, y: -0.25))
+        XCTAssertEqual(input(#""k":"grab","ph":"down","g":2,"x":1,"y":2"#), .grab(.down, id: 2, x: 1, y: 2))
+        XCTAssertEqual(input(#""k":"roll","y":120"#), .roll(120))
+        XCTAssertEqual(m(#""k":"begin""#, mode: nil)?.what, .begin)
+        XCTAssertEqual(m(#""k":"end""#, mode: nil)?.what, .end)
+        XCTAssertNotEqual(m(#""k":"grab","ph":"up","g":2"#, mode: nil)?.what, .unknown)   // a let-go counts without a mode or a place
+        for quiet in [#""k":"ptr","x":1,"y":1"#, #""k":"grab","ph":"move","g":1,"x":1,"y":1"#, #""k":"roll","y":1"#] { XCTAssertEqual(m(quiet)?.answered, false) }
+        for loud in [#""k":"grab","ph":"down","g":1,"x":1,"y":1"#, #""k":"nav","d":"up""#, #""k":"begin""#, #""k":"what""#] { XCTAssertEqual(m(loud)?.answered, true) }
     }
 
-    func testHerEventsBecomeTheEnginesAndAnOldSessionIsRefused() {
-        var r = LilyRoad()
-        XCTAssertEqual(r.event(ev(4182, 83341123), now: 5000),
-                       ControlEvent(input: .pinch, at: 5000, from: "lily:k3f9", n: 4182, mode: .navigate, timed: false, taps: false))
-        let b = r.event(ev(4183, 83341223, #""k":"nav","d":"right""#), now: 5150)
-        XCTAssertEqual(b, ControlEvent(input: .swipe(.right), at: 5100, from: "lily:k3f9", n: 4183, mode: .navigate,
-                                       timed: true, taps: false))   // 50 ms above the fastest gap seen
-        XCTAssertEqual(r.event(ev(4184, 83341300, #""k":"aim","x":0.5,"y":0.25"#), now: 5200)?.input, .aim(x: 0.5, y: 0.25))
-        XCTAssertEqual(r.event(ev(4185, 83341400, #""k":"grab","ph":"move","dx":3,"dy":-2"#), now: 5300)?.input, .drag(.move, dx: 3, dy: -2))
-        XCTAssertEqual(r.event(ev(4186, 83341500, #""k":"sys","a":"apps""#), now: 5400)?.input, .say("switch apps", confidence: 1, isFinal: true))
-        XCTAssertNil(r.event(j(#"{"v":1,"sid":"k3f9","s":4187,"t":83341550,"k":"press"}"#), now: 5450))   // no mode
-        XCTAssertNil(r.event(j(#"{"v":1,"sid":"k3f9","s":4187,"t":83341550,"k":"press","m":"x"}"#), now: 5450))
-        XCTAssertNotNil(r.event(j(#"{"v":1,"sid":"k3f9","s":4187,"t":83341550,"k":"grab","ph":"up"}"#), now: 5450))   // a let-go counts
-        XCTAssertEqual(r.event(ev(1, 9, sid: "z1"), now: 6000)?.from, "lily:z1")
-        XCTAssertNil(r.event(ev(4188, 83341600), now: 6100))   // an old session
-        XCTAssertNil(r.event(j("{}"), now: 6200))
-        XCTAssertNil(r.event(j(#"{"v":2,"sid":"z1","s":2,"t":10,"k":"press","m":"nav"}"#), now: 6200))
-        XCTAssertNil(r.event(ev(3, 11, #""k":"type","text":"x""#, sid: "z1"), now: 6200))
-        XCTAssertNil(r.event(ev(4, .min, sid: "z1"), now: 6200))   // a time no clock has
-        XCTAssertNil(r.event(ev(4, .max, sid: "z1"), now: 6200))
-        XCTAssertNil(r.event(j("not json"), now: 6200))
-    }
-
-    func testMust5AnOldEventIsNeverMadeFreshByTheClockStep() {
-        var r = LilyRoad(), e = ControlEngine()
-        e.start(now: 0)
-        func play(_ d: Data, _ now: Int64) -> [HidCommand] { r.event(d, now: now).map { e.take($0, now: now).map(\.cmd) } ?? [] }
-        XCTAssertEqual(play(ev(1, 1000), 5000), [])               // the first sets the clock and presses nothing
-        XCTAssertEqual(play(ev(2, 2000), 6000), [Keys.press])
-        for i in 0..<5 { XCTAssertEqual(play(ev(3 + i, 3000 + Int64(i) * 100), 100_000), []) }   // queued over a long reconnect
-        XCTAssertEqual(play(ev(8, 97_000), 101_000), [Keys.press])
-        XCTAssertEqual(play(ev(9, 900_000, road: "dat"), 102_000), [])   // the other road's clock is another clock
-        XCTAssertEqual(play(ev(10, 901_000, road: "dat"), 103_000), [Keys.press])
-        XCTAssertEqual(play(ev(11, 98_000), 104_000), [])         // and it did not move the first one's: this is 2 s late
-        XCTAssertEqual(play(ev(12, 101_000), 105_000), [Keys.press])
+    func testWhatIsNotOneOfThemIsNothing() {
+        for bad in [#""k":"nav","d":"in""#, #""k":"press""#, #""k":"press","b":-5"#, #""k":"ptr","x":1"#, #""k":"ptr","x":1e9,"y":0"#, #""k":"grab","ph":"down","g":1"#,
+                    #""k":"sys","a":"power""#, #""k":"say""#, #""k":"type","text":"x""#] { XCTAssertEqual(m(bad)?.what, .unknown, bad) }
+        XCTAssertEqual(m(#""k":"nav","d":"up""#, mode: nil)?.what, .unknown)
+        XCTAssertEqual(m(#""k":"nav","d":"up""#, mode: "x")?.what, .unknown)
+        for t in ["-1", "1e16", "9223372036854775808", "\"5\"", "null"] { XCTAssertNil(m(#""k":"begin""#, t: t), t) }
+        for s in ["0", "-3", "1e99"] { XCTAssertNil(m(#""k":"begin""#, s: s), s) }
+        for bad in ["", "{}", "not json", "[1]", #"{"v":2,"sid":"a","s":1,"t":1,"k":"begin"}"#, #"{"v":1,"sid":"","s":1,"t":1,"k":"begin"}"#] { XCTAssertNil(LensMessage(bad), bad) }
     }
 }
 
-/// The host: the wiring between the road, the engine, the sink and Relay's radio.
+/// The host with a made-up watch that has the key, checks every seal and answers, and a page that keeps what it is told.
 final class ControlHostTests: XCTestCase {
-    func testTheFirstEventOnlyStartsPhoneModeFramesAreMadeAtTheWriteAndARefusalEndsIt() {
-        let was = UserDefaults.standard.object(forKey: ControlHost.savedLily)
-        defer { UserDefaults.standard.set(was, forKey: ControlHost.savedLily) }
-        let h = ControlHost()
-        var seq: UInt16 = 0, woken = 0
-        h.linkUp = { true }
-        h.nextSeq = { seq += 1; return seq }
-        h.wake = { woken += 1 }
-        func press(_ s: Int) { h.lilyEvent(Data(#"{"v":1,"sid":"a","s":\#(s),"t":\#(phoneMonoMs()),"k":"press","m":"nav"}"#.utf8)) }
-        press(1)
-        XCTAssertFalse(h.on)   // the switch is off
+    private let keys = CredentialStore(service: "web4.test.control-key"), key = WatchKey(bytes: Data(repeating: 7, count: 32)), nonce = Data(repeating: 9, count: 16)
+    private var h: ControlHost!
+    private var now: Int64 = 1_000_000, up = true, seq: UInt16 = 0, s = 0, answersAfter: Int64 = 20
+    private var told: [[String: Any]] = [], played: [[UInt8]] = [], owing: [(at: Int64, seq: UInt16)] = [], posted: [Frame] = []
+    private var code: UInt8 = 0, mute = false
+    private var kept: [String: Any?] = [:]
+
+    override func setUp() {
+        for k in [ControlHost.savedLily, ControlHost.savedModes, ControlHost.savedSpots] { kept[k] = UserDefaults.standard.object(forKey: k); UserDefaults.standard.removeObject(forKey: k) }
+        XCTAssertTrue(key.save(keys))
+        make()
         h.lilyOn = true
-        press(1)
-        XCTAssertTrue(h.on)
-        XCTAssertNil(h.nextFrame())
-        press(2)
-        XCTAssertGreaterThan(woken, 0)
-        XCTAssertEqual(seq, 0)                       // nothing is made before the radio has room
-        XCTAssertEqual(h.nextFrame()?.last, 0x2C)
-        XCTAssertNil(h.nextFrame())
-        XCTAssertTrue(h.answer(seq: 1, code: 1))
-        XCTAssertFalse(h.on)
-        XCTAssertEqual(h.note, "Phone control is not available on the watch yet")
+        h.ping(hello(key))
+        h.lens(true)
+        run(100)
+    }
+
+    override func tearDown() {
+        h.lens(false)
+        keys.delete()
+        for (k, v) in kept { UserDefaults.standard.set(v, forKey: k) }
+    }
+
+    private func make() {
+        h = ControlHost(clock: { [unowned self] in self.now }, keys: keys)
+        h.linkUp = { [unowned self] in self.up }
+        h.nextSeq = { [unowned self] in self.seq += 1; return self.seq }
+        h.post = { [unowned self] in self.posted.append($0) }
+        h.tell = { [unowned self] in self.told.append((try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any] ?? ["bad": $0]) }
+        h.wake = { [unowned self] in self.radio() }
+    }
+
+    private func hello(_ k: WatchKey?) -> Data { Data([0x77, 0x34, 1]) + (k?.id ?? Data(count: 4)) + nonce }
+
+    private func radio() {
+        while let d = h.nextFrame() {
+            guard let f = Frame(d) else { return XCTFail("not a frame") }
+            let open = Frame(stream: f.stream, type: f.type, seq: f.seq, payload: f.payload.dropLast(8))
+            XCTAssertEqual(key.seal(open, nonce: nonce).bytes, d)
+            if open.payload.first != 0 { played.append([UInt8](open.payload)) }
+            if !mute { owing.append((now + answersAfter, f.seq)) }
+        }
+    }
+
+    private func run(_ ms: Int64) {
+        for _ in 0..<(ms / 10) {
+            now += 10
+            for o in owing where o.at <= now { XCTAssertTrue(h.answer(seq: o.seq, code: code)) }
+            owing.removeAll { $0.at <= now }
+            if now % 50 == 0 { h.tick() }
+        }
+    }
+
+    private func page(_ rest: String, sid: String = "a", n: Int? = nil, t: Int64? = nil) {
+        s = n ?? s + 1
+        h.hear(#"{"v":1,"sid":"\#(sid)","s":\#(s),"t":\#(t ?? now),"m":"\#(h.mode.rawValue)",\#(rest)}"#)
+    }
+
+    private func got(_ n: Int) -> [String] { told.filter { $0["k"] as? String == "got" && $0["s"] as? Int == n }.compactMap { $0["r"] as? String } }
+    private var state: [String: Any] { told.last { $0["k"] as? String == "state" } ?? [:] }
+    private func begin(_ sid: String = "a") { s = 0; page(#""k":"begin""#, sid: sid); run(100) }
+
+    func testTheSwitchIsOffByDefaultAndEachReasonIsTold() {
+        XCTAssertEqual(state["why"] as? String, ""); XCTAssertEqual(state["on"] as? Bool, false)
         h.lilyOn = false
+        XCTAssertEqual(state["why"] as? String, "switch")
+        begin(); XCTAssertEqual(got(1), ["off"]); XCTAssertFalse(h.on)
+        UserDefaults.standard.removeObject(forKey: ControlHost.savedLily)
+        XCTAssertFalse(ControlHost(keys: keys).lilyOn)
+        h.lilyOn = true
+        h.ping(Data([0x77, 0x34])); XCTAssertEqual(state["why"] as? String, "old")      // a watch before update 25
+        let before = seq
+        told = []; begin("b"); run(5000)
+        XCTAssertEqual(got(1), ["off"]); XCTAssertEqual(seq, before, "an old watch was sent a frame 14")
+        h.ping(hello(WatchKey(bytes: Data(count: 32)))); XCTAssertEqual(state["why"] as? String, "app")   // another app's key, or none
+        XCTAssertEqual(h.why, .key); XCTAssertTrue((state["note"] as? String ?? "").contains("Allow"))
+        h.ping(hello(key)); XCTAssertEqual(state["why"] as? String, "")
+        up = false; h.linkDropped(); XCTAssertEqual(state["why"] as? String, "watch")
+        h.lens(false); told = []; h.tick(); XCTAssertTrue(told.isEmpty)
+    }
+
+    func testASessionIsOnAfterAQuickAnswerAndAPressIsSealedPlayedOnceAndAnswered() {
+        s = 0
+        page(#""k":"begin""#)
+        XCTAssertFalse(h.on)
+        run(50)
+        XCTAssertTrue(h.on); XCTAssertEqual(got(1), ["done"]); XCTAssertEqual(state["on"] as? Bool, true)
+        run(200)
+        page("\"k\":\"press\",\"b\":\(now - 80)")
+        XCTAssertEqual(got(2), [], "done is the watch's word, not the app's")
+        run(30)
+        XCTAssertEqual(got(2), ["done"]); XCTAssertEqual(played, [[1, 0, 0, 7, 0, 0, 0x2C]])
+        page("\"k\":\"press\",\"b\":\(now - 80)", n: 2)   // the same number again
+        XCTAssertEqual(got(2), ["done", "done"]); XCTAssertEqual(played.count, 1)
+        page(#""k":"ptr","x":4,"y":0"#); run(50)
+        XCTAssertEqual(got(3), []); XCTAssertEqual(state["next"] as? String, "tap")
+        h.hear(#"{"v":1,"sid":"a","s":9,"t":\#(now),"m":"web","k":"nav","d":"up"}"#); XCTAssertEqual(got(9), ["mode"])
+        page(#""k":"say","text":"tell her I am late""#, n: 10); XCTAssertEqual(got(10), ["refused"])
+        XCTAssertFalse(told.contains { "\($0)".contains("late") && $0["k"] as? String == "state" })
+        code = 4; page(#""k":"nav","d":"up""#); run(30); XCTAssertEqual(got(11), ["busy"])
+        code = 0; page(#""k":"what""#); XCTAssertEqual(got(12), ["refused"])
+        page(#""k":"say","text":"phone off""#); XCTAssertEqual(got(13), ["done"]); XCTAssertFalse(h.on)
+        page(#""k":"nav","d":"up""#); XCTAssertEqual(got(14), ["off"])
+    }
+
+    func testASlowOrSilentWatchStartsNothing() {
+        answersAfter = 300   // the link is at rest
+        begin(); run(2300)
+        XCTAssertFalse(h.on); XCTAssertEqual(got(1), []); run(200)
+        XCTAssertEqual(got(1), ["off"]); XCTAssertTrue((state["note"] as? String ?? "").contains("did not answer"))
+        told = []; answersAfter = 900
+        s = 0; page(#""k":"begin""#, sid: "b"); run(500)
+        answersAfter = 20; owing = owing.map { (min($0.at, now + 10), $0.seq) }   // it woke
+        run(800); XCTAssertTrue(h.on); XCTAssertEqual(got(1), ["done"])
+        mute = true; run(8000); XCTAssertTrue(h.on)
+        run(1500); XCTAssertFalse(h.on, "a watch that says nothing for nine seconds is gone")
+    }
+
+    func testTheBeatGoesEveryFourSecondsWhileTheGlassesAreThereAndNotAfter() {
+        let before = seq
+        run(40_000)
+        XCTAssertTrue((9...11).contains(seq - before), "\(seq - before) beats in 40 s")
+        XCTAssertTrue(played.isEmpty)
+        h.lens(false)
+        let after = seq
+        run(20_000); h.tick(); XCTAssertEqual(seq, after)
+        code = 1; h.lens(true); run(100)   // phone control is off on the watch
+        XCTAssertEqual(state["why"] as? String, "watch"); begin(); XCTAssertEqual(got(1), ["off"])
+        code = 0; run(4200); XCTAssertEqual(state["why"] as? String, "", "turned on again, it is found again")
+    }
+
+    func testMust6AQueueFromBeforePlaysNothingAndOnlyAFreshBeginStarts() {
+        let old = now
+        run(5000)
+        s = 0
+        page(#""k":"begin""#, t: old); run(100); XCTAssertFalse(h.on)            // a begin kept somewhere
+        begin("b"); XCTAssertTrue(h.on)
+        for i in 0..<5 { page("\"k\":\"press\",\"b\":\(old + Int64(i) * 300)", sid: "b", t: old + Int64(i) * 300 + 80); XCTAssertEqual(got(s), ["late"]) }
+        run(100); XCTAssertTrue(played.isEmpty)
+        page(#""k":"nav","d":"up""#, sid: "b", t: now + 51); XCTAssertEqual(got(s), ["refused"])   // a clock ahead of the phone's
+        page(#""k":"end""#, sid: "b"); XCTAssertFalse(h.on)
+        begin("b"); XCTAssertFalse(h.on, "a session that ended never comes back")
+        page(#""k":"nav","d":"up""#, sid: "b"); XCTAssertEqual(got(s).last, "off")                 // nothing but a begin opens one
+        begin("c"); XCTAssertTrue(h.on)
+        page(#""k":"nav","d":"up""#, sid: "b", n: 50); XCTAssertEqual(got(50), ["off"])
+        XCTAssertTrue(h.on)
+    }
+
+    func testARoadThatBreaksWithAGrabHeldLetsGoAndEndsTheSession() {
+        let breaks: [(ControlHostTests) -> Void] = [{ $0.h.lens(false) }, { $0.page(#""k":"end""#) }, { $0.h.lilyOn = false }, { $0.begin("z") }]
+        for (i, end) in breaks.enumerated() {
+            if i > 0 { h.lilyOn = true; h.lens(true); run(100) }
+            begin("s\(i)"); XCTAssertTrue(h.on)
+            s = 1
+            h.hear(#"{"v":1,"sid":"s\#(i)","s":2,"t":\#(now),"m":"nav","k":"grab","ph":"down","g":1,"x":0,"y":0}"#); run(30)
+            XCTAssertEqual(state["held"] as? Bool, true)
+            played = []
+            if i == 1 { h.hear(#"{"v":1,"sid":"s1","s":3,"t":\#(now),"k":"end"}"#) } else { end(self) }
+            run(50)
+            XCTAssertEqual(played.last?.prefix(1).first, 3); XCTAssertEqual(played.last?[3], 0, "break \(i) left a finger down")
+            XCTAssertEqual(h.on, i == 3)
+        }
+    }
+
+    func testMust1And3AFingerTheWatchDidNotTakeIsNotHeld() {
+        begin()
+        code = 4
+        page(#""k":"grab","ph":"down","g":1,"x":0,"y":0"#); run(40)
+        XCTAssertEqual(got(2), ["busy"]); XCTAssertEqual(state["held"] as? Bool, false)
+        code = 0
+        page(#""k":"grab","ph":"move","g":1,"x":9,"y":0"#); run(40)
+        XCTAssertFalse(played.dropFirst().contains { $0[0] == 3 && $0[3] != 0 })
+        code = 4; page(#""k":"ptr","x":5,"y":0"#); run(40); code = 0; played = []
+        page("\"k\":\"press\",\"b\":\(now - 5),\"x\":5,\"y\":0"); run(100)
+        XCTAssertEqual(played.first.map { Array($0[3...5]) }, [0, 0, 10], "the lost move goes first")
+        XCTAssertEqual(played.map { $0[3] }, [0, 1, 0]); XCTAssertEqual(got(s), ["done"])
+    }
+
+    func testEveryLineOfStateIsNumberedAndComesEachSecond() {
+        told = []; run(3000)
+        let lines = told.filter { $0["k"] as? String == "state" }
+        XCTAssertTrue((3...4).contains(lines.count), "\(lines.count)")
+        begin(); page(#""k":"nav","d":"up""#); page(#""k":"ptr","x":1,"y":1"#); run(50)
+        let n = told.compactMap { $0["n"] as? Int }
+        XCTAssertEqual(n, n.sorted()); XCTAssertEqual(Set(n).count, n.count)
+        for k in ["on", "why", "m", "next", "note", "held"] { XCTAssertNotNil(state[k], k) }
+    }
+
+    func testAllowingShowsTheNumberKeepsTheKeyAndTakesItBack() throws {
+        keys.delete(); make(); h.lilyOn = true; h.ping(hello(nil)); h.lens(true)
+        XCTAssertEqual(h.why, .key); XCTAssertEqual(state["why"] as? String, "app")
+        h.allow()
+        let watch = P256.KeyAgreement.PrivateKey(), ask = try XCTUnwrap(posted.last)
+        h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([2]) + watch.publicKey.rawRepresentation))
+        XCTAssertEqual(h.number?.count, 6); XCTAssertEqual(posted.count, 2)
+        // the watch's half of the sum
+        let show = [UInt8](posted[1].payload), pub = Data(show[1..<65]), salt = Data(show[65...])
+        XCTAssertEqual(Data(SHA256.hash(data: Data("web4 commit 25".utf8) + pub + salt)), Data(ask.payload.dropFirst()))
+        let z = try watch.sharedSecretFromKeyAgreement(with: .init(rawRepresentation: pub)).withUnsafeBytes { Data($0) }
+        let sum = Data(SHA256.hash(data: pub + watch.publicKey.rawRepresentation + salt))
+        let k = WatchKey(bytes: Data(HMAC<SHA256>.authenticationCode(for: Data("web4 key 25".utf8) + sum, using: SymmetricKey(data: z))))
+        h.keyFrame(Frame(stream: 0xFF, type: .key, seq: ask.seq, payload: Data([4, 0]) + k.proof))
+        XCTAssertNil(h.number); XCTAssertTrue(h.hasKey); XCTAssertNil(h.why)
+        XCTAssertEqual(WatchKey.load(keys), k)
+        h.forget(); XCTAssertNil(WatchKey.load(keys)); XCTAssertEqual(h.why, .key)
+        h.allow(); h.linkDropped(); XCTAssertNil(h.number); XCTAssertTrue(h.keyNote?.contains("Try again") == true)
     }
 }

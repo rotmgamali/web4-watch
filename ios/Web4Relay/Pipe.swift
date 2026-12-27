@@ -9,6 +9,7 @@ enum FrameType: UInt8 {
     case talk, view             // 11 phone to watch, 12 watch to phone: live talk (PIPE.md target 4)
     case talklog                // 13 watch to phone: why its last talks ended (update 20)
     case hid                    // 14 phone to watch: the phone's keyboard and pointer (update 21; Controls.swift)
+    case key                    // 15 both ways: giving this app its own key (update 25; WatchKey.swift)
 }
 
 enum Target: UInt8 {
@@ -229,6 +230,7 @@ enum PipeAction: Equatable {
     case action(WatchAction)            // a whole ACT, for the door
     case watchAck(UInt16, UInt8)        // the watch's ACK to a SYNC: 0 taken, 1 could not parse
     case talkLog([WatchTalkEnd])        // the watch's last talk ends, newest first
+    case key(Frame)                     // the watch's part of giving the key
 }
 
 /// The pipe's state machine: frames from the watch in, actions out.
@@ -323,6 +325,8 @@ final class PipeRouter {
         case .talklog:
             guard s == Frame.linkStream, let ends = WatchTalkEnd.parse(f.payload) else { return [] }
             return [.talkLog(ends)]
+        case .key:
+            return s == Frame.linkStream ? [.key(f)] : []
         case .line, .sync, .talk, .hid:
             return []   // phone to watch only
         }

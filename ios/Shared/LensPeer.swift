@@ -1,7 +1,8 @@
 import CRtc
 import Foundation
 
-/// One pair of glasses at the other end of one data channel (libdatachannel). Direct roads only: no relay, no outside server.
+/// One pair of glasses at the other end (libdatachannel): `pictures`, and beside it `hand`, his gestures and words, if the page has it.
+/// Direct roads only: no relay, no outside server.
 /// Its callbacks come on the library's threads and only ever hop to `queue`; deleting it waits for them, so it is
 /// deleted from `queue` and its raw pointer cannot outlive it.
 final class LensPeer {
@@ -9,9 +10,11 @@ final class LensPeer {
     var opened: (() -> Void)?
     var word: ((String) -> Void)?
     var closed: (() -> Void)?
+    var hand: ((String) -> Void)?       // one line on `hand`
+    var handOpen: ((Bool) -> Void)?
     private(set) var open = false
     private let queue: DispatchQueue
-    private var pc: Int32 = -1, dc: Int32 = -1, told = false
+    private var pc: Int32 = -1, dc: Int32 = -1, handDc: Int32 = -1, told = false
 
     private static let quiet: Void = {
         rtcInitLogger(RTC_LOG_NONE, nil)
@@ -34,6 +37,18 @@ final class LensPeer {
             if state == RTC_DISCONNECTED || state == RTC_FAILED || state == RTC_CLOSED { LensPeer.hop(p) { $0.lost() } }
         }
         rtcSetDataChannelCallback(pc) { _, dc, p in
+            var label = [CChar](repeating: 0, count: 32)
+            if rtcGetDataChannelLabel(dc, &label, 32) > 0, String(cString: label) == "hand" {
+                LensPeer.hop(p) { if $0.handDc >= 0 { rtcDeleteDataChannel($0.handDc) }; $0.handDc = dc }   // first, so an open that follows finds it
+                rtcSetOpenCallback(dc) { dc, p in LensPeer.hop(p) { if $0.handDc == dc { $0.handOpen?(true) } } }
+                rtcSetClosedCallback(dc) { dc, p in LensPeer.hop(p) { if $0.handDc == dc { $0.handOpen?(false) } } }
+                rtcSetMessageCallback(dc) { _, bytes, size, p in
+                    guard let bytes, size < 0, size >= -1001 else { return }   // text under 1,000 bytes, and its closing zero
+                    let s = String(cString: bytes)
+                    LensPeer.hop(p) { $0.hand?(s) }
+                }
+                return
+            }
             rtcSetOpenCallback(dc) { _, p in LensPeer.hop(p) { $0.open = true; $0.opened?() } }
             rtcSetClosedCallback(dc) { _, p in LensPeer.hop(p) { $0.lost() } }
             rtcSetMessageCallback(dc) { _, bytes, size, p in
@@ -69,9 +84,12 @@ final class LensPeer {
 
     func send(_ s: String) { if open, dc >= 0 { rtcSendMessage(dc, s, -1) } }
 
+    func sendHand(_ s: String) { if handDc >= 0 { rtcSendMessage(handDc, s, -1) } }
+
     /// On `queue`.
     func close() {
         open = false
+        if handDc >= 0 { rtcDeleteDataChannel(handDc); handDc = -1 }
         if dc >= 0 { rtcDeleteDataChannel(dc); dc = -1 }
         if pc >= 0 { rtcDeletePeerConnection(pc); pc = -1 }
     }

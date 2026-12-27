@@ -8,8 +8,10 @@ final class ScreenShare {
     var ended: ((String) -> Void)?   // the broadcast must stop, and why, in words for him
     var patience = 60_000.0          // ms without Lily, while no glasses watch, before it stops
     var ceiling = 40.0               // MB; iOS ends the extension at about 50 without a word
+    var roadPass: () -> RoadPass? = { RoadPass.store.read(RoadPass.self) }   // where the app listens for his hand
     private let queue = DispatchQueue(label: "web4.screen", qos: .userInteractive)
     private let line: LilyLine
+    private var appRoad: AppRoad?, handAt: Int64 = 0   // his hand's road on to the app, only while the glasses use `hand`
     private lazy var press = ScreenPress(queue: queue)
     private var peer: LensPeer?, timer: DispatchSourceTimer?, over = false
     private var screen: (picture: CVPixelBuffer, turn: Int, time: Double)?   // ReplayKit's newest, held until its next
@@ -58,11 +60,29 @@ final class ScreenShare {
         p.opened = { [weak self] in self?.begin() }
         p.closed = { [weak self, weak p] in if let self, let p, self.peer === p { self.leave() } }
         p.word = { [weak self] s in self?.hear(s) }
+        p.handOpen = { [weak self, weak p] on in if let self, let p, self.peer === p { on ? self.hand() : self.handGone() } }
+        p.hand = { [weak self, weak p] s in
+            guard let self, let p, self.peer === p else { return }
+            let now = phoneMonoMs()
+            self.handAt = now
+            if self.appRoad == nil { self.hand() }   // it had gone quiet and is back
+            if let back = handEcho(s, now: now) { p.sendHand(back) } else { self.appRoad?.send(s) }
+        }
         peer = p
         if !p.take(offer: o.sdp) { leave() }
     }
 
+    private func hand() {
+        handAt = phoneMonoMs()
+        handGone()
+        appRoad = AppRoad(queue: queue, pass: roadPass) { [weak self] s in self?.peer?.sendHand(s) }
+        appRoad?.tick(handAt)
+    }
+
+    private func handGone() { appRoad?.close(); appRoad = nil }
+
     private func leave() {
+        handGone()
         timer?.cancel(); timer = nil
         peer?.close(); peer = nil
     }
@@ -101,6 +121,8 @@ final class ScreenShare {
     }
 
     private func tick() {
+        let mono = phoneMonoMs()
+        appRoad?.tick(mono)   // three seconds without the page's echo: the road to the glasses broke
         let now = ScreenShare.now()
         if now - lastSecond >= 1000 {
             lastSecond = now
@@ -110,7 +132,7 @@ final class ScreenShare {
                 if eased { return finish("Your phone ran short of memory for sharing its screen. Press the round button in Web4 Relay to start again.") }
                 eased = true; wantKey = true; press.drop()   // the presser and its pictures are nearly all of it
             }
-            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(road.kbps),\"pressedPct\":\(Int(road.shrink * 100)),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
+            peer?.send("s {\"hand\":1,\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(road.kbps),\"pressedPct\":\(Int(road.shrink * 100)),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
         }
         go(now)
     }

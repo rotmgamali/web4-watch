@@ -5,7 +5,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.2"
+    MARKETING_VERSION: "1.3"
     CURRENT_PROJECT_VERSION: "1"
 settingGroups:
   rtc:   # what build_rtc.sh put in Vendor/
@@ -17,7 +17,7 @@ targets:
   Web4Relay:
     type: application
     platform: iOS
-    sources: [Web4Relay, Shared/LilyPhone.swift]
+    sources: [Web4Relay, Shared/LilyPhone.swift, Shared/AppRoad.swift]
     dependencies:
       - target: Web4Screen
     settings:

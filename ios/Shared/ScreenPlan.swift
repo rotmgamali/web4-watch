@@ -107,6 +107,9 @@ struct RoadMeter {
     /// A smaller size only when the rate is well under what this one needs, so that one size is held on a road at its edge.
     private mutating func shrinkToFit() { if need(step) * 0.85 > Double(kbps) { step = max(step, fit) } }
 
+    /// The size was just made smaller: if that size had just been grown to, the next try waits longer, also when its own key picture was what failed.
+    private mutating func failed() { if grew { wait = min(wait * 3, 60); grew = false } }
+
     /// The size he asked for, in points. Call before each picture.
     mutating func asked(points: Int) {
         guard points != self.points else { return }
@@ -167,7 +170,7 @@ struct RoadMeter {
                 let was = step
                 shrinkToFit()
                 if bad >= 2, step < RoadMeter.shrinks.count - 1 { step += 1; bad = 0 }
-                if step > was, grew { wait = min(wait * 3, 60); grew = false }
+                if step > was { failed() }
             }
         } else if held == 0, made > 10 {
             let near = wall.map { ($0 * 0.85..<$0 * 1.15).contains(Double(kbps)) } ?? false

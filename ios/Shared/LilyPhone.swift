@@ -1,10 +1,11 @@
 import Foundation
 import Security
 
-/// Lily's address and this phone's own key, in the keychain group the app and its broadcast extension share.
+/// Lily's address and this phone's own key (and the `road` between the two), in the keychain group the app and its broadcast extension share.
 struct LilyStore {
     struct Pass: Codable, Equatable { var address: String; var key: String }
     var group: String? = LilyStore.sharedGroup
+    var account = "pass"
 
     /// AltStore puts his team in front of every group, so the team is read off an item of our own, never written down.
     static let sharedGroup: String? = {
@@ -22,12 +23,12 @@ struct LilyStore {
     }()
 
     private var query: [String: Any] {
-        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "web4.lily.phone", kSecAttrAccount as String: "pass"]
+        var q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "web4.lily.phone", kSecAttrAccount as String: account]
         if let group { q[kSecAttrAccessGroup as String] = group }
         return q
     }
 
-    @discardableResult func save(_ pass: Pass) -> Bool {
+    @discardableResult func save<T: Encodable>(_ pass: T) -> Bool {
         delete()
         var q = query
         q[kSecValueData as String] = try? JSONEncoder().encode(pass)
@@ -35,11 +36,13 @@ struct LilyStore {
         return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 
-    func load() -> Pass? {
+    func load() -> Pass? { read(Pass.self) }
+
+    func read<T: Decodable>(_ type: T.Type) -> T? {
         var q = query, out: CFTypeRef?
         q[kSecReturnData as String] = true
         guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return try? JSONDecoder().decode(Pass.self, from: d)
+        return try? JSONDecoder().decode(type, from: d)
     }
 
     func delete() { SecItemDelete(query as CFDictionary) }

@@ -177,7 +177,7 @@ final class Relay: NSObject, ObservableObject {
     private var menu = PromptMenu()      // the prompt menu the watch was last sent, with its version
     private var takesZone = false        // the door's last sync answer said `takesZone: true`
     private var linkSeq: UInt16 = 0   // SYNC, LINE, TALK and HID frames: one counter, so each ACK names one frame
-    let controls = ControlHost()      // piece 8: phone control, frame 14 to the watch
+    let controls = ControlHost()      // phone control: frame 14 to the watch
 
     private override init() {
         super.init()
@@ -191,6 +191,8 @@ final class Relay: NSObject, ObservableObject {
             self.linkSeq &+= 1
             return self.linkSeq
         }
+        controls.post = { [weak self] in self?.perform([.send($0)]) }
+        controls.door.open()
         speech.onWords = { [weak self] s, text in
             guard let self else { return }
             self.perform(self.router.speechWords(s, text, maxPayload: self.maxPayload))
@@ -205,6 +207,7 @@ final class Relay: NSObject, ObservableObject {
         }
         nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.tryNow()
+            self?.controls.door.wake()
         }
         // The restore identifier lets iOS keep the link and relaunch the app for it.
         central = CBCentralManager(delegate: self, queue: nil, options: [CBCentralManagerOptionRestoreIdentifierKey: "web4.relay.central"])
@@ -301,6 +304,8 @@ final class Relay: NSObject, ObservableObject {
                 openTalk(s, format, number: number, resume: resume)
             case .talkLog(let ends):
                 talkEnds.watch(ends)
+            case .key(let frame):
+                controls.keyFrame(frame)
             case .talk(_, let payload):
                 live?.frame(payload)
             case .closeTalk(_, let reason):
@@ -417,10 +422,10 @@ extension Relay: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
         guard c.uuid == Relay.up, let value = c.value else { return }
-        let ping = Frame(value)?.type == .ping
-        if ping { perform(router.closeOrphanTalkOnce()) }   // before the PONG, so a re-OPEN can never cross it
+        let ping = Frame(value).flatMap { $0.type == .ping ? $0 : nil }
+        if ping != nil { perform(router.closeOrphanTalkOnce()) }   // before the PONG, so a re-OPEN can never cross it
         perform(router.receive(value))
-        if ping { pinged() }
+        if let ping { pinged(); controls.ping(ping.payload) }
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse p: CBPeripheral) {
