@@ -15,6 +15,13 @@ inline bool web4MayDoze(const Web4Busy &b) { return !(b.screenOn || b.usb || b.w
 // Milliseconds from now to at; 0 once it has come. Both are millis() readings, so the 49-day wrap is safe.
 inline uint32_t web4MsTo(uint32_t at, uint32_t now) { return (int32_t)(at - now) > 0 ? at - now : 0; }
 
+// Fast advertising goes slow once its time is up. Never while a new start is still waiting (the wait after a refused
+// pairing): advertising then would let a phone link before the old link was cleared away.
+inline bool web4AdvSlow(bool linked, bool fast, bool waiting, uint32_t now, uint32_t until)
+{
+    return !linked && fast && !waiting && (int32_t)(now - until) > 0;
+}
+
 // The battery in words: a percent never stands alone where it could be read as a fault ("0%" on the cable).
 static const int WEB4_LOW_PCT = 10, WEB4_SAVE_PCT = 5;
 inline void web4BattText(char *out, size_t cap, int pct, bool onCable, bool charging)

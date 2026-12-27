@@ -11,7 +11,8 @@ enum PipeType : uint8_t { PIPE_OPEN = 1, PIPE_DATA = 2, PIPE_CLOSE = 3, PIPE_CRE
                           PIPE_SYNC = 10,                              // v1d, PIPE.md "Additions (v1d)"
                           PIPE_TALK = 11, PIPE_VIEW = 12,              // live talk, PIPE.md "Target 4"
                           PIPE_TALKLOG = 13,                           // update 20, watch to phone only (never parsed here)
-                          PIPE_HID = 14 };                             // update 21, phone (or the serial line) to watch
+                          PIPE_HID = 14,                               // update 21, phone (or the serial line) to watch
+                          PIPE_KEY = 15 };                             // update 25, both ways: giving one app its key (web4_key.h)
 static const size_t PIPE_HDR = 4;
 static const uint8_t PIPE_STREAMS = 2;        // streams 0 and 1
 static const uint8_t PIPE_PING_STREAM = 0xFF; // PING and PONG travel here and only here
@@ -34,8 +35,8 @@ inline bool web4PipeParse(const uint8_t *b, size_t n, PipeFrame &f)
     f.seq = (uint16_t)((b[2] << 8) | b[3]);
     f.data = b + PIPE_HDR;
     f.len = n - PIPE_HDR;
-    if (f.type < PIPE_OPEN || (f.type > PIPE_VIEW && f.type != PIPE_HID)) return false;
-    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC, TALK, VIEW, HID travel on the link stream only
+    if (f.type < PIPE_OPEN || (f.type > PIPE_VIEW && f.type != PIPE_HID && f.type != PIPE_KEY)) return false;
+    bool link = f.type >= PIPE_PING;  // PING, PONG, ACT, ACK, LINE, SYNC, TALK, VIEW, HID, KEY travel on the link stream only
     return link ? f.stream == PIPE_PING_STREAM : f.stream < PIPE_STREAMS;
 }
 
@@ -192,7 +193,9 @@ struct PipeSyncAsm {
 
 // ---------- update 21 (PIPE.md "Update 21"): HID = 14, the watch as the phone's keyboard, keys and pointer ----------
 // Phone (or the serial line's "hid <hex>") to watch, on the link stream, no credit. seq is the event's number.
+// On the pipe an 8-byte seal follows (update 25, web4KeyUnseal takes it off first).
 // Payload kind(1) age(2) then by kind, all big-endian, dx dy wheel signed:
+//   0 beat   nothing                         plays nothing: asks whether a key and a move could play now, holds the busy link
 //   1 key    page(1) mods(1) usage(2)       page 7 keyboard (usage 0 to 0x65), 0x0C consumer (1 to 0x3FF, no mods)
 //   2 type   ASCII, 1 to 200 bytes           printable, '\n' Enter, '\t' Tab; one press and release per character
 //   3 point  buttons(1) dx(2) dy(2) wheel(1) one mouse report
@@ -200,7 +203,7 @@ struct PipeSyncAsm {
 // age is how long ago the gesture was, in ms, when the last hop wrote the frame: the watch has no clock shared with
 // the sender (it sets its own only from NTP on the charger), so the sender's clock measures the gesture's time.
 // The watch answers ACK (same seq) on the pipe, or a "HID" line on serial: PipeHidAck.
-enum PipeHidKind : uint8_t { HID_KEY = 1, HID_TYPE = 2, HID_POINT = 3, HID_GLIDE = 4 };
+enum PipeHidKind : uint8_t { HID_BEAT = 0, HID_KEY = 1, HID_TYPE = 2, HID_POINT = 3, HID_GLIDE = 4 };
 enum PipeHidAck : uint8_t { HID_ACK_TAKEN = 0, HID_ACK_REFUSED = 1, HID_ACK_LATE = 2, HID_ACK_BAD = 3, HID_ACK_FULL = 4 };
 enum HidReportId : uint8_t { HID_RID_KBD = 1, HID_RID_CONS = 2, HID_RID_MOUSE = 3 };
 static const size_t HID_TYPE_MAX = 200;
@@ -249,6 +252,8 @@ inline bool web4PipeHid(const PipeFrame &f, HidCmd &c)
     c.kind = f.data[0];
     c.age = (uint16_t)((f.data[1] << 8) | f.data[2]);
     switch (c.kind) {
+    case HID_BEAT:
+        return !n;
     case HID_KEY:
         if (n != 4) return false;
         c.page = d[0];
@@ -352,6 +357,7 @@ inline uint8_t web4HidAdmit(HidGate &g, HidQueue &q, HidCmd c, uint16_t seq, uin
     uint8_t a = g.check(seq, c.age, heldMs, now);
     if (a != HID_ACK_TAKEN && !web4HidReleaseOnly(c)) return a;
     if (!linked) return HID_ACK_REFUSED;
+    if (c.kind == HID_BEAT) return a;  // nothing to play, so no place taken
     if (!c.release && !q.push(c)) {
         if (!web4HidReleaseOnly(c)) return HID_ACK_FULL;
         a = HID_ACK_FULL;

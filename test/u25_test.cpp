@@ -185,7 +185,13 @@ int main(int argc, char **argv)
         }
         assert(parse(s.substr(0, s.size() - 1), f) && !web4KeyUnseal(u8(key), u8(nonce), f));
     }
-    assert(parse(V["hid_type"], f) && f.len == 211);  // the longest
+    {
+        S longest = S("\xFF\x0E\x00\x01\x02\x00\x00", 7) + S(HID_TYPE_MAX, 'a'), m = S("\x01") + nonce + longest;
+        uint8_t h[32];
+        assert(web4Hmac(u8(key), h, m.data(), m.size()));
+        longest += S((char *)h, 8);
+        assert(parse(longest, f) && f.len == 211 && web4KeyUnseal(u8(key), u8(nonce), f) && web4PipeHid(f, c) && c.len == 200);
+    }
     assert(parse(S("\xFF\x0E\x00\x01", 4) + S(10, 0), f) && !web4KeyUnseal(u8(key), u8(nonce), f));  // under 11 bytes
 
     // the beat: the walls hold for it, it is never queued, and it answers whether the phone listens
