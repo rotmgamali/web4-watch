@@ -624,6 +624,7 @@ static void runSelfTest()
     int bad = web4ArtCheck();
     Serial.printf("SELFTEST art %s bad_px=%d of 16\n", bad == 0 ? "ok" : "fail", bad);
     bleSelfTest();
+    bleHidSelfTest();
     otaSelfTest();
     // largest_internal: the biggest single block left inside the chip (DMA and the radio need whole blocks)
     Serial.printf("SELFTEST heap ok internal_free=%u internal_min=%u largest_internal=%u psram_free=%u\n",
@@ -1019,7 +1020,8 @@ void loop()
     instance.loop();
     loopStep(ST_SERIAL);
     // Serial: one letter on its own acts at once (t self-test, p battery log, f forget bonds); lines ending in a
-    // newline: "ota ...", "demo on", "demo off", "speed on", "speed off", "talk test". Nothing typed is ever echoed back.
+    // newline: "ota ...", "demo on", "demo off", "speed on", "speed off", "talk test", "hid <hex>" (update 21: one HID
+    // frame for the phone, PIPE.md "Update 21"). Nothing typed is ever echoed back.
     while (Serial.available()) {
         char ch = Serial.read();
         // a letter right behind it makes a word ("talk test"), not a one-letter command; send such lines whole
@@ -1035,6 +1037,7 @@ void loop()
             else if (line == "speed on") perfSet(true);  // not "perf": a 'p' first is the battery log, at once
             else if (line == "speed off") perfSet(false);
             else if (line == "talk test") web4TalkTest();
+            else if (line.startsWith("hid ")) bleHidSerial(line.c_str() + 4);
             line = "";
         } else if (line.length() < 4096) {
             line += ch;
@@ -1063,6 +1066,7 @@ void loop()
     if (millis() - lastSecond > 1000) {
         lastSecond = millis();
         deviceToStore();
+        bleBattery(web4Store.battery);  // read by deviceToStore just now; -1 (no battery) is ignored
         if (!screenOff) sysToStore();
         bool usb = usbIn();
         saveBattery(screenOff && !usb && wifiState != W_PORTAL);  // also catches USB pulled out

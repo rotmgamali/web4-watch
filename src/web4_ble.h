@@ -15,6 +15,9 @@ int bleBonds();                 // phones bonded to this watch
 void bleWake();                 // after a light sleep: advertise again
 String bleText();               // for the Watch screen
 void bleSelfTest();             // one SELFTEST line
+void bleHidSelfTest();          // update 21: the SELFTEST hid line
+void bleHidSerial(const char *hex);  // update 21: "hid <hex>" on serial, a whole HID frame (PIPE.md "Update 21")
+void bleBattery(int pct);       // the HID battery level, 0 to 100 (anything else is ignored)
 
 // Live talk's stream (PIPE.md "Target 4"), used by web4_talk.cpp. Sound goes only on the held (bonded) link.
 uint16_t bleMtu();
