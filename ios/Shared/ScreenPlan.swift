@@ -11,27 +11,72 @@ enum ScreenPlan {
 
     /// Quarter turns clockwise the lens must make, from ReplayKit's orientation tag. "left" (8) is one turn: the reading
     /// shipped screen-sharing apps use (Ant Media, Voximplant), the opposite of a photograph's. Not tried on his phone.
-    static func turn(orientation: UInt32) -> Int { 0 }
+    static func turn(orientation: UInt32) -> Int { [3: 2, 8: 1, 6: 3][orientation] ?? 0 }
 
     /// The part worth sending: upright, without the clock bar and the home line; sideways, all of it.
-    static func crop(width: Int, height: Int, turn: Int) -> CGRect { CGRect(x: 0, y: 0, width: width, height: height) }
+    static func crop(width: Int, height: Int, turn: Int) -> CGRect {
+        let w = Double(width), h = Double(height)
+        guard turn % 2 == 0, h > w else { return CGRect(x: 0, y: 0, width: w, height: h) }
+        // 59 and 34 of 852 points on a phone with no home button; 20 of 667 and no line on one that has it
+        let (top, bottom) = h / w > 2 ? (59.0 / 852, 34.0 / 852) : (20.0 / 667, 0.0)
+        let (y, cut) = turn == 2 ? (bottom, top) : (top, bottom)
+        return CGRect(x: 0, y: (h * y).rounded(), width: w, height: (h * (1 - y - cut)).rounded())
+    }
 
     /// The size to press, even both ways, never larger than the screen's own picture. Sideways the long side fills the lens.
-    static func target(_ crop: CGRect, size: ScreenSize, turn: Int) -> (width: Int, height: Int) { (64, 64) }
+    static func target(_ crop: CGRect, size: ScreenSize, turn: Int) -> (width: Int, height: Int) {
+        let w = crop.width, h = crop.height
+        guard w > 0, h > 0 else { return (2, 2) }
+        let scale: Double
+        if turn % 2 == 1 || w > h { scale = lens / max(w, h) } else {
+            switch size {
+            case .whole: scale = lens / h
+            case .middle: scale = 420 / w
+            case .wide: scale = lens / w
+            }
+        }
+        let even = { (n: Double) in max(2, Int((n * min(scale, 1) / 2).rounded()) * 2) }
+        return (even(w), even(h))
+    }
 
     /// Lily's wire (lily/film.js): 8 bytes of the picture's own time in ms (big-endian Float64), then one byte.
     /// Bit 0 of that byte is film.js's key mark; bits 1 and 2 are new, the quarter turns: turning on the lens costs the phone nothing.
-    static func head(time: Double, key: Bool, turn: Int) -> Data { Data() }
+    static func head(time: Double, key: Bool, turn: Int) -> Data {
+        var d = withUnsafeBytes(of: time.bitPattern.bigEndian) { Data($0) }
+        d.append((key ? 1 : 0) | UInt8(turn & 3) << 1)
+        return d
+    }
 
     /// VideoToolbox's length-prefixed units as Annex B; nil when the lengths do not add up.
-    static func annexB(_ avcc: Data, parameterSets: [Data] = []) -> Data? { nil }
+    static func annexB(_ avcc: Data, parameterSets: [Data] = []) -> Data? {
+        let mark = Data([0, 0, 0, 1])
+        var out = Data(capacity: avcc.count + 64)
+        for p in parameterSets { out += mark; out += p }
+        var i = avcc.startIndex
+        while i < avcc.endIndex {
+            guard avcc.endIndex - i > 4 else { return nil }
+            let n = avcc[i..<i + 4].reduce(0) { $0 << 8 | Int($1) }
+            guard n > 0, n <= avcc.endIndex - i - 4 else { return nil }
+            out += mark
+            out += avcc[i + 4..<i + 4 + n]
+            i += 4 + n
+        }
+        return out
+    }
 }
 
 /// What the lens says down the channel.
 enum LensWord: Equatable {
     case key, size(ScreenSize), got(Double), ping(String)
 
-    init?(_ s: String) { return nil }
+    init?(_ s: String) {
+        let p = s.split(separator: " ")
+        if s == "key" { self = .key }
+        else if p.count == 2, p[0] == "size", let z = ScreenSize(rawValue: String(p[1])) { self = .size(z) }
+        else if p.count == 2, p[0] == "a", let t = Double(p[1]), t.isFinite { self = .got(t) }
+        else if s.count < 32, let t = Double(s), t.isFinite { self = .ping(s) }
+        else { return nil }
+    }
 }
 
 /// Is the road free for one more picture, and how many bits may it have. The library counts a byte as gone once it is in
@@ -45,17 +90,31 @@ struct RoadMeter {
     private var known = false
     private var made = 0, held = 0
 
-    func clear(at now: Double) -> Bool { true }
+    func clear(at now: Double) -> Bool {
+        guard let first = out.first else { return true }
+        return now - first.sent < best + RoadMeter.slack
+    }
 
-    mutating func sent(_ time: Double, at now: Double) {  }
+    mutating func sent(_ time: Double, at now: Double) { out.append((time, now)); made += 1 }
     /// A picture was due and the road was not free.
-    mutating func hold() {  }
+    mutating func hold() { held += 1 }
 
     /// The channel keeps order, so an answer settles every picture before it too.
-    mutating func got(_ time: Double, at now: Double) {  }
+    mutating func got(_ time: Double, at now: Double) {
+        guard let i = out.lastIndex(where: { $0.time == time }) else { return }
+        let trip = now - out[i].sent
+        best = known ? min(trip, best + 0.1) : trip   // creeps up, so a road that became longer is learned
+        known = true
+        out.removeSubrange(...i)
+    }
 
     /// Once a second: fewer bits when pictures were held back, a few more when none was. Frame rate before sharpness.
-    mutating func second() -> Int { kbps }
+    mutating func second() -> Int {
+        if held * 5 > made + held { kbps = max(RoadMeter.least, kbps * 3 / 4) }
+        else if held == 0, made > 10 { kbps = min(RoadMeter.most, kbps + 25) }
+        made = 0; held = 0
+        return kbps
+    }
 }
 
 /// When to press a picture: 30 a second at most while it changes; when it rests, three more to sharpen it, then one every 2 s.
@@ -64,7 +123,9 @@ struct ScreenBeat {
     private(set) var last = -Double.infinity
     private var rests = 0
 
-    func mayTry(at now: Double) -> Bool { true }
-    func due(changed: Bool, at now: Double) -> Bool { true }
-    mutating func pressed(changed: Bool, at now: Double) { last = now }
+    func mayTry(at now: Double) -> Bool { now - last >= ScreenBeat.gap }
+    func due(changed: Bool, at now: Double) -> Bool {
+        changed ? mayTry(at: now) : now - last >= (rests < 3 ? 150 : 2000)
+    }
+    mutating func pressed(changed: Bool, at now: Double) { last = now; rests = changed ? 0 : rests + 1 }
 }

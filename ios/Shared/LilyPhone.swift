@@ -45,7 +45,12 @@ struct LilyStore {
     func delete() { SecItemDelete(query as CFDictionary) }
 
     /// What he typed as Lily's web address, or nil. Only https: the key travels with every call.
-    static func address(_ typed: String) -> String? { nil }
+    static func address(_ typed: String) -> String? {
+        let t = typed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let u = URLComponents(string: t.contains("://") ? t : "https://" + t), u.scheme == "https", u.user == nil,
+              let host = u.host, host.contains("."), !host.contains(" ") else { return nil }
+        return "https://" + host + (u.port.map { ":\($0)" } ?? "")
+    }
 }
 
 /// The introduction, and nothing else: Lily's server passes the glasses' offer to the phone and the answer back.
@@ -75,7 +80,12 @@ class LilyLine: NSObject, URLSessionTaskDelegate {
         }.resume()
     }
 
-    static func heard(_ status: Int?, _ json: [String: Any]) -> Heard { .nothing }
+    static func heard(_ status: Int?, _ json: [String: Any]) -> Heard {
+        if status == 401 { return .forgotten }
+        guard status == 200 else { return .unreached }
+        guard let id = json["id"] as? String, let sdp = json["sdp"] as? String, sdp.hasPrefix("v=0") else { return .nothing }
+        return .offer(Offer(id: id, sdp: sdp))
+    }
 
     func close() { session.invalidateAndCancel() }
 
