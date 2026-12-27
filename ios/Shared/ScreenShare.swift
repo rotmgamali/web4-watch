@@ -104,13 +104,13 @@ final class ScreenShare {
         let now = ScreenShare.now()
         if now - lastSecond >= 1000 {
             lastSecond = now
-            press.kbps = road.second()
+            _ = road.second()
             let m = Footprint.now()
             if m.mb >= ceiling {
                 if eased { return finish("Your phone ran short of memory for sharing its screen. Press the round button in Web4 Relay to start again.") }
                 eased = true; wantKey = true; press.drop()   // the presser and its pictures are nearly all of it
             }
-            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(press.kbps),\"pressedPct\":\(Int(road.shrink * 100)),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
+            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(road.kbps),\"pressedPct\":\(Int(road.shrink * 100)),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
         }
         go(now)
     }
@@ -118,6 +118,10 @@ final class ScreenShare {
     private func go(_ now: Double) {
         guard peer?.open == true, let screen, wantKey || beat.due(changed: fresh, at: now), beat.mayTry(at: now) else { return }
         guard press.inside < 2, road.clear(at: now) else { if road.hold(at: now) { skipped += 1 }; return }
+        let crop = ScreenPlan.crop(width: CVPixelBufferGetWidth(screen.picture), height: CVPixelBufferGetHeight(screen.picture), turn: screen.turn)
+        let full = ScreenPlan.target(crop, size: size, turn: screen.turn)
+        road.asked(points: full.width * full.height)
+        press.kbps = road.kbps   // also what the last key picture taught, without waiting for the second to end
         guard let small = press.scale(screen.picture, size: size, turn: screen.turn, shrink: road.shrink) else { fresh = false; return }
         let changed = !press.same(small)
         fresh = false
@@ -135,7 +139,7 @@ final class ScreenShare {
         guard peer?.send(d) == true else { wantKey = true; return }   // later pictures lean on this one
         made += 1
         bytes += d.count
-        road.sent(out.time, bytes: d.count, at: ScreenShare.now())
+        road.sent(out.time, bytes: d.count, key: out.key, at: ScreenShare.now())
     }
 }
 

@@ -80,32 +80,47 @@ enum LensWord: Equatable {
     }
 }
 
-/// Is the road free for one more picture, and how many bits may it have. The library counts a byte as gone once it is in
-/// its own megabyte of buffer (20 s at 400 kbps), so its count cannot keep pictures from queueing: the lens says "a <time>"
-/// for each picture it gets, and one is made only while the oldest unanswered one is no more than 100 ms over the best trip.
+/// Is the road free for one more picture, how many bits may it have, and how large may it be. The library counts a byte as gone
+/// once it is in its own megabyte of buffer (20 s at 400 kbps), so its count cannot keep pictures from queueing: the lens says
+/// "a <time>" for each picture it gets, and one is made only while the oldest unanswered one is no more than 100 ms over the best trip.
+/// Frame rate before sharpness: on a thin road first fewer bits, then smaller pictures, which the lens draws as large as before.
 struct RoadMeter {
     static let slack = 100.0, least = 100, most = 600, shrinks = [1, 0.75, 0.5]
-    private(set) var out: [(time: Double, sent: Double, bytes: Int)] = []
-    private(set) var best = 150.0   // ms, a first guess that the first answer replaces
-    private(set) var kbps = 300
+    /// Bits a point that scrolling words need: under about this, Apple's presser overshoots whatever it is asked (measured on the hosted Mac).
+    static let perPoint = 0.027
+    private(set) var out: [(time: Double, sent: Double, bytes: Int, key: Bool)] = []
+    private(set) var best = 150.0   // ms, the first guess; never taken from the first answer, which is one large key picture's
+    private(set) var kbps = 200
     private(set) var step = 0
     var shrink: Double { RoadMeter.shrinks[step] }
-    private var known = false
+    private var points = 0
     private var made = 0, held = 0, lastHold = -Double.infinity, answered = 0
-    private var wall = Double(RoadMeter.most), shrunkAt = 0.0, bad = 0, good = 0
+    private var wall: Double?, bad = 0, good = 0                        // the rate that last failed; seconds in a row
+    private var shrunkAt = 0.0, wait = 5, grew = false                  // a larger size that failed is tried again later each time
+
+    private func need(_ step: Int) -> Double { Double(points) * RoadMeter.shrinks[step] * RoadMeter.shrinks[step] * 30 * RoadMeter.perPoint / 1000 }
+    private var fit: Int { RoadMeter.shrinks.indices.first { need($0) <= Double(kbps) } ?? RoadMeter.shrinks.count - 1 }
+
+    /// The size he asked for, in points. Call before each picture.
+    mutating func asked(points: Int) {
+        guard points != self.points else { return }
+        self.points = points
+        step = fit; shrunkAt = 0; good = 0; bad = 0
+    }
 
     func clear(at now: Double) -> Bool {
         guard let first = out.first else { return true }
         return now - first.sent < best + RoadMeter.slack
     }
 
-    mutating func sent(_ time: Double, bytes: Int, at now: Double) { out.append((time, now, bytes)); made += 1 }
+    mutating func sent(_ time: Double, bytes: Int, key: Bool, at now: Double) { out.append((time, now, bytes, key)); made += 1 }
 
     /// A picture was due and the road was not free. One due picture is asked for several times; it counts once (true).
+    /// Waiting behind a key picture is that picture's size, not the rate: it does not weigh in `second`.
     mutating func hold(at now: Double) -> Bool {
         guard now - lastHold >= ScreenBeat.gap else { return false }
         lastHold = now
-        held += 1
+        if out.first?.key != true { held += 1 }
         return true
     }
 
@@ -113,27 +128,36 @@ struct RoadMeter {
     mutating func got(_ time: Double, at now: Double) {
         guard let i = out.lastIndex(where: { $0.time == time }) else { return }
         let trip = now - out[i].sent
-        best = known ? min(trip, best + 0.1) : trip   // creeps up, so a road that became longer is learned
-        known = true
+        if out[i].key, trip > best + RoadMeter.slack {   // one large picture alone on the road measures it at once
+            let road = Int(Double(out[i].bytes) * 8 / (trip - best) * 0.8)
+            if road < kbps { wall = Double(kbps); kbps = max(RoadMeter.least, road); step = max(step, fit) }
+        }
+        best = min(trip, best + 0.1)   // creeps up, so a road that became longer is learned
         answered += out[...i].reduce(0) { $0 + $1.bytes }
         out.removeSubrange(...i)
     }
 
-    /// Once a second. Pictures held: ask for a little less than what the lens really got. None held: a little more, and only
-    /// by a hair near the rate that last failed. Two seconds under 24 pictures: smaller ones, until the road carries a quarter more than failed.
+    /// Once a second. Pictures held: ask for a little less than what the lens really got, and a size that rate can carry; two such
+    /// seconds under 24 pictures: a smaller size whatever the sum says. None held: a little more, by a hair near the rate that last failed.
     mutating func second() -> Int {
         let due = made + held
         if due >= 15, held * 10 > due {   // fewer is a screen that hardly moved: it says nothing about the road
-            wall = bad > 0 ? max(wall, Double(kbps)) : Double(kbps)
+            wall = bad > 0 ? max(wall ?? 0, Double(kbps)) : Double(kbps)
             kbps = max(RoadMeter.least, min(kbps, answered > 0 ? answered * 8 / 1250 : kbps / 2))
             good = 0
             bad = held * 5 > due ? bad + 1 : 0
-            if bad >= 2, step < RoadMeter.shrinks.count - 1 { step += 1; shrunkAt = wall; bad = 0 }
+            let was = step
+            step = max(step, fit)
+            if bad >= 2, step < RoadMeter.shrinks.count - 1 { step += 1; shrunkAt = wall ?? 0; bad = 0 }
+            if step > was, grew { wait = min(wait * 3, 60); grew = false }
         } else if held == 0, made > 10 {
-            kbps = min(RoadMeter.most, kbps + ((wall * 0.85..<wall * 1.15).contains(Double(kbps)) ? 4 : max(10, kbps / 16)))
+            let near = wall.map { ($0 * 0.85..<$0 * 1.15).contains(Double(kbps)) } ?? false
+            kbps = min(RoadMeter.most, kbps + (near ? 4 : max(10, kbps / (wall == nil ? 8 : 16))))
             good += 1
             bad = 0
-            if step > 0, good >= 5, Double(kbps) >= shrunkAt * 1.25 { step -= 1; good = 0 }
+            if step > 0, good >= wait, Double(kbps) >= min(Double(RoadMeter.most), 1.25 * max(need(step - 1), shrunkAt)) {
+                step -= 1; good = 0; shrunkAt = 0; grew = true
+            }
         }
         made = 0; held = 0; answered = 0
         return kbps

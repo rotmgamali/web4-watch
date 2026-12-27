@@ -10,7 +10,7 @@ final class ScreenPress {
     private let queue: DispatchQueue
     private(set) var inside = 0   // handed to the presser and not back yet; none are once the presser is dropped
     private(set) var run = 0      // which presser: a picture that comes back from one already dropped is nobody's
-    var kbps = 450 { didSet { if kbps != oldValue { rate() } } }
+    var kbps = 200 { didSet { if kbps != oldValue { rate() } } }
     private var mover: VTPixelTransferSession?
     private var encoder: VTCompressionSession?
     private var pool: CVPixelBufferPool?
