@@ -327,7 +327,9 @@ Built in the watch (`watch/fw-update-21-hid`, on update 20), not in any app. Des
 
 1. **HID over GATT on the same link.** The watch's GATT server also holds Device Information (0x180A: "Web4", PnP
    0x303A/0x8021), HID (0x1812: report map, information, control point, protocol mode, three input reports and the
-   keyboard's LED output, all needing encryption) and Battery (0x180F). The advertisement adds 0x1812 and appearance
+   keyboard's LED output) and Battery (0x180F). Only the three input reports and the LED report need encryption (the
+   library's defaults); the report map, HID information, PnP, maker's name and battery level read in the clear, and
+   protocol mode and the control point can be written in the clear. None holds a secret. The advertisement adds 0x1812 and appearance
    0x03C0. Reports: ID 1 keyboard `mods(1) 0 keys(6)`, ID 2 consumer `usage(2, little-endian)`, ID 3 mouse `buttons(1)
    x(2) y(2) wheel(1)`, little-endian, relative. A watch paired before update 21 is forgotten on the phone and paired
    again once, so iOS reads the new services.
@@ -338,6 +340,10 @@ Built in the watch (`watch/fw-update-21-hid`, on update 20), not in any app. Des
      Command 0xCF, volume 0xE9 and 0xEA). One press, then the release.
    - 2 type: ASCII, 1 to 200 bytes, printable plus `\n` (Enter) and `\t` (Tab); US layout, one press and release each.
    - 3 point: `buttons(1) dx(2) dy(2) wheel(1)`: one mouse report. A tap is a point with button 1, then one with 0.
+     **A release is never lost** (fix round 1): a point that the age, order or room wall refuses is still played as a
+     release with no movement, as the buttons then held AND its own, so it can lower buttons but never press one. Its
+     answer stays 2 or 4. **The watch lets go by itself** of any button or key held 1.5 s with no report sent; a sender
+     that means to hold longer (a slow hold-and-drag) sends the same point again, no movement, within each second.
    - 4 glide: `buttons(1) dx(2) dy(2) ms(2)`, ms at most 5000: the button pressed in place, the move in 15 ms steps that
      add up exactly, then the release. A whole drag in one frame, played by the watch.
 3. **`age` is the gesture's time:** how many ms before this frame was written the gesture was made, filled by the last
@@ -345,11 +351,23 @@ Built in the watch (`watch/fw-update-21-hid`, on update 20), not in any app. Des
    watch adds the time the frame waited in its own queue and **drops anything older than 1,000 ms**. It also drops a
    `seq` not newer than the last one it took within that second (a repeat, or one overtaken); after a second with
    nothing taken any `seq` starts anew. Commands it takes wait in order (8 at most) behind the one playing.
+   `age` stops at 0xFFFF and never wraps (a wrapped age makes an old event look new). The wall counts the age written
+   and the wait in the radio's queue; it does not count the wait behind other commands (eight 5 s glides: the ninth
+   plays 40 s after it was taken) or the Bluetooth hop itself.
 4. **The watch answers `ACK` (8), same `seq`, 1 byte:** 0 taken, 1 refused (the link is not held, or the phone has not
    subscribed to that report), 2 late or out of order (dropped, nothing played), 3 not a valid command (nothing played),
    4 eight already waiting. Every taken command asks for the busy link (15-30 ms) with a 6 s timeout (ADG §57.6).
+   The order wall moves before the other checks: after a 1 or a 4, send again under a new `seq`.
 5. **The serial line** takes `hid <hex>`: the whole frame, header included, as hex pairs with no spaces, through the same
    handler, its sender's `seq` counted apart from the pipe's. It answers `HID src=serial seq= kind= len= ack= sub_kbd=
    sub_cons= sub_mouse= queued=`, never the text. `t` adds `SELFTEST hid sub_kbd= sub_cons= sub_mouse= interval= sent=
    late= refused= queued=`.
 6. **Today's app** never sends type 14. An app that does must expect the `ACK` above, not the SYNC's.
+7. **Fix round 1: on the pipe, type 14 is refused (`ACK` 1) until step 2.** iOS lets every app on the phone with
+   Bluetooth permission write on the bonded link, so step 2 must first give the Relay app a key of its own; then the
+   watch takes type 14 again. Only the serial line carries it today.
+8. **The Watch screen** has two items: "Show phone keyboard" sends consumer 0x1AE (the on-screen keyboard) to the linked
+   phone; "Phone control: On/Off" switches the phone keyboard and pointer off or on, kept in NVS (`web4hid`, `off`)
+   across every restart. The watch restarts to apply it: with it off there are no HID services and no 0x1812 in the
+   advertisement, and the next start indicates Service Changed so the bonded phone reads the services again. The
+   serial line answers `HID src=watch usage= sent=`; `SELFTEST hid` adds `on= kept= letgo=`.
