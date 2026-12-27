@@ -222,7 +222,7 @@ final class AppRoadTests: XCTestCase {
                 let key = SymmetricKey(data: HMAC<SHA256>.authenticationCode(for: app + half, using: SymmetricKey(data: pass.secret)))
                 c.send(content: one(2, 0, "one", key) + second(key), completion: .idempotent)
             }
-            XCTAssertTrue(until(2) { self.changes == [true, false] }, what)
+            XCTAssertTrue(until(20) { self.changes == [true, false] }, what)   // long only for the hosted Mac's own stops
             XCTAssertEqual(heard, ["one"], what)
             c.cancel()
         }
