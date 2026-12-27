@@ -319,3 +319,37 @@ update 19 did, and what the next app must do. A new app must also work with upda
 13. **The new app with update 19:** update 19 sends a 2-byte `OPEN`, so rule 4 does not apply (end at the drop, as
     today); it sends no `TALKLOG` and no `CLOSE` 8; it reads only 10 cards and no `kind`. Nothing in rules 1 to 12 asks
     update 19 for anything it does not send.
+
+## Update 21 (watch firmware 0.7.0, seq 21): the watch as the phone's keyboard, consumer keys and pointer
+
+Built in the watch (`watch/fw-update-21-hid`, on update 20), not in any app. Design: `wearable/PHONE-FROM-WRISTBAND-STEP0.md`
+§2. Step 1 drives it from the Mac's USB serial line (`hid <hex>`); step 2's app will carry the same frame.
+
+1. **HID over GATT on the same link.** The watch's GATT server also holds Device Information (0x180A: "Web4", PnP
+   0x303A/0x8021), HID (0x1812: report map, information, control point, protocol mode, three input reports and the
+   keyboard's LED output, all needing encryption) and Battery (0x180F). The advertisement adds 0x1812 and appearance
+   0x03C0. Reports: ID 1 keyboard `mods(1) 0 keys(6)`, ID 2 consumer `usage(2, little-endian)`, ID 3 mouse `buttons(1)
+   x(2) y(2) wheel(1)`, little-endian, relative. A watch paired before update 21 is forgotten on the phone and paired
+   again once, so iOS reads the new services.
+2. **`HID` = 14, phone to watch** (stream `0xFF`, no credit). `seq` is the event's number. Payload `kind(1) age(2)` then,
+   big-endian, `dx dy wheel` signed:
+   - 1 key: `page(1) mods(1) usage(2)`: page 7 keyboard (usage 0 to 0x65), page 0x0C consumer (1 to 0x3FF, mods 0:
+     Menu 0x40 Home, AC Search 0x221, AL Keyboard Layout 0x1AE the on-screen keyboard, Globe 0x29D, Power 0x30, Voice
+     Command 0xCF, volume 0xE9 and 0xEA). One press, then the release.
+   - 2 type: ASCII, 1 to 200 bytes, printable plus `\n` (Enter) and `\t` (Tab); US layout, one press and release each.
+   - 3 point: `buttons(1) dx(2) dy(2) wheel(1)`: one mouse report. A tap is a point with button 1, then one with 0.
+   - 4 glide: `buttons(1) dx(2) dy(2) ms(2)`, ms at most 5000: the button pressed in place, the move in 15 ms steps that
+     add up exactly, then the release. A whole drag in one frame, played by the watch.
+3. **`age` is the gesture's time:** how many ms before this frame was written the gesture was made, filled by the last
+   hop from its own clock (the watch's clock is set only on the charger and cannot be compared to the sender's). The
+   watch adds the time the frame waited in its own queue and **drops anything older than 1,000 ms**. It also drops a
+   `seq` not newer than the last one it took within that second (a repeat, or one overtaken); after a second with
+   nothing taken any `seq` starts anew. Commands it takes wait in order (8 at most) behind the one playing.
+4. **The watch answers `ACK` (8), same `seq`, 1 byte:** 0 taken, 1 refused (the link is not held, or the phone has not
+   subscribed to that report), 2 late or out of order (dropped, nothing played), 3 not a valid command (nothing played),
+   4 eight already waiting. Every taken command asks for the busy link (15-30 ms) with a 6 s timeout (ADG §57.6).
+5. **The serial line** takes `hid <hex>`: the whole frame, header included, as hex pairs with no spaces, through the same
+   handler, its sender's `seq` counted apart from the pipe's. It answers `HID src=serial seq= kind= len= ack= sub_kbd=
+   sub_cons= sub_mouse= queued=`, never the text. `t` adds `SELFTEST hid sub_kbd= sub_cons= sub_mouse= interval= sent=
+   late= refused= queued=`.
+6. **Today's app** never sends type 14. An app that does must expect the `ACK` above, not the SYNC's.
