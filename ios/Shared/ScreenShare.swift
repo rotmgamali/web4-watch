@@ -88,7 +88,6 @@ final class ScreenShare {
             guard !over else { return }
             let now = ScreenShare.now()
             screen = (picture, turn, abs(now - time) < 1000 ? time : now)
-            if peer?.open == true, fresh { skipped += 1 }   // the one before was never looked at
             fresh = true
             go(now)
         }
@@ -100,14 +99,14 @@ final class ScreenShare {
             lastSecond = now
             press.kbps = road.second()
             let m = Footprint.now()
-            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(press.kbps),\"memMb\":\(m.mb),\"memPeakMb\":\(m.peak),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
+            peer?.send("s {\"made\":\(made),\"skipped\":\(skipped),\"sentKb\":\(bytes / 1000),\"askKbps\":\(press.kbps),\"memMb\":\(Int(m.mb)),\"memPeakMb\":\(Int(m.peak)),\"heat\":\(ProcessInfo.processInfo.thermalState.rawValue)}")
         }
         go(now)
     }
 
     private func go(_ now: Double) {
         guard peer?.open == true, let screen, wantKey || beat.due(changed: fresh, at: now), beat.mayTry(at: now) else { return }
-        guard pressing < 2, road.clear(at: now) else { road.hold(); return }
+        guard pressing < 2, road.clear(at: now) else { road.hold(); skipped += 1; return }
         guard let small = press.scale(screen.picture, size: size, turn: screen.turn) else { fresh = false; return }
         let changed = !press.same(small)
         fresh = false
@@ -132,13 +131,13 @@ final class ScreenShare {
 
 /// This process's memory as iOS counts it against the limit, now and at its highest.
 enum Footprint {
-    static func now() -> (mb: Int, peak: Int) {
+    static func now() -> (mb: Double, peak: Double) {
         var i = task_vm_info_data_t()
         var n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
         let r = withUnsafeMutablePointer(to: &i) { p in
             p.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) }
         }
         guard r == KERN_SUCCESS else { return (0, 0) }
-        return (Int(i.phys_footprint >> 20), Int(i.ledger_phys_footprint_peak >> 20))
+        return (Double(i.phys_footprint) / 1_048_576, Double(i.ledger_phys_footprint_peak) / 1_048_576)
     }
 }
