@@ -107,7 +107,7 @@ final class ScreenPlanTests: XCTestCase {
     }
 
     /// Every picture and every second of a made-up road, in made-up time: `kbps` at each moment (0 is shut), trips up to `wobble` ms longer.
-    /// The made-up presser's pictures are as large as Apple's were on the hosted Mac.
+    /// The made-up presser's pictures are as large as Apple's were on the hosted Mac; its key pictures grow with the rate (middle: 12 kB at 200, 23 at 600).
     private struct Drive {
         var late: [(at: Double, ms: Double)] = [], sizes: [Double] = [], keys: [Double] = [], kbps = 0   // a size for each second; bytes
         init(_ points: Double, seconds: Int, trip: Double, wobble: Double = 0, road: (Double) -> Double) {
@@ -124,7 +124,7 @@ final class ScreenPlanTests: XCTestCase {
                 let key = meter.shrink != size, pressed = points * meter.shrink * meter.shrink
                 size = meter.shrink
                 let miss = 0.6 + 0.8 * roll()
-                let bytes: Double = 60 + (key ? 27.4 * pressed.squareRoot() : max(Double(meter.kbps) * 125 / 30, 0.0028 * pressed) * miss)
+                let bytes: Double = 60 + (key ? 27.4 * pressed.squareRoot() * max(1, 1 + 0.45 * Double(meter.kbps - 200) / 400) : max(Double(meter.kbps) * 125 / 30, 0.0028 * pressed) * miss)
                 if key { keys.append(bytes) }
                 free = max(free, now)
                 var left = bytes * 8
@@ -162,7 +162,7 @@ final class ScreenPlanTests: XCTestCase {
         func say(_ what: String, _ d: Drive, _ from: Int) -> (fps: Double, mid: Double, worst: Double) {
             let p = d.pace(Double(from), Double(d.sizes.count + 1))
             print(String(format: "BACK: %@: %.1f pictures a second, %.0f ms late, 95th %.0f, asked %d kbps, ends at %.2f, under full %.0f%%, keys %d, largest %.0f bytes", what, p.fps, p.mid, p.worst, d.kbps, d.sizes.last!, d.under(1, from: from) * 100, d.keys.count, d.keys.max() ?? 0))
-            XCTAssertLessThan(d.keys.max() ?? 0, 24_000, what)
+            XCTAssertLessThan(d.keys.max() ?? 0, what.hasPrefix("whole") ? 13_000 : what.hasPrefix("middle") ? 24_000 : 37_000, what)
             return p
         }
         for (name, points) in [("whole", whole), ("middle", middle), ("wide", wide)] {
@@ -360,7 +360,9 @@ final class ScreenRoadTests: XCTestCase {
             if kbps > 1000 { runner = fps } else {   // against what this machine can do at all, with no road in the way
                 XCTAssertGreaterThan(fps, min(24, runner) * (kbps < 200 ? 0.8 : 0.9), "road \(kbps), trip \(trip)")
                 XCTAssertLessThan(mid, trip / 2 + 150, "road \(kbps), trip \(trip)")
-                XCTAssertLessThan(all.map(\.bytes).max() ?? 0, 20_000, "road \(kbps), trip \(trip)")
+                // the first picture comes before the road is known; a later key picture may not hold the road for 0.3 s
+                XCTAssertLessThan(Double(all.map(\.bytes).max() ?? 0), max(12_500, kbps * 125 * 0.3), "road \(kbps), trip \(trip)")
+                if kbps >= 800 { XCTAssertEqual(lens.words.last { $0.hasPrefix("s {") }?.contains("\"pressedPct\":100"), true, "full size on a road of \(kbps), trip \(trip)") }
             }
         }
     }

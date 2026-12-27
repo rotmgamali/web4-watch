@@ -140,11 +140,12 @@ struct RoadMeter {
         if out[i].key {   // one large picture alone on the road measures it at once
             keyCame = true
             let bits = Double(out[i].bytes) * 8
-            if trip > best + RoadMeter.slack {
+            kbps = max(kbps, min(top, Int(bits / max(trip, 1) * 0.8)))   // at least this fast
+            if trip > best + RoadMeter.slack {                           // and no faster than this
                 wall = bits / (trip - best)
                 kbps = max(RoadMeter.least, min(kbps, Int(bits / (trip - best) * 0.8)))
                 shrinkToFit()
-            } else { kbps = max(kbps, min(top, Int(bits / max(trip, 1) * 0.8))) }   // the road is at least this fast
+            }
         }
         best = min(trip, best + 0.1)   // creeps up, so a road that became longer is learned
         answered += out[...i].reduce(0) { $0 + $1.bytes }
