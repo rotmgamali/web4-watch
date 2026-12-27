@@ -65,17 +65,6 @@ jobs:
           mkdir replay
           python3 -W ignore ../test/host_clock.py > replay/host-clock.txt &
           TEST_RUNNER_REPLAY_DIR="$PWD/replay" xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
-      - name: "THE STANDSTILL, for this round only: the road's tests on a machine kept busy, with Apple's log lines and without"
-        if: success() || failure()
-        run: |
-          for i in 1 2 3 4 5 6 7 8; do yes > /dev/null & done
-          for arm in default disable default disable; do
-            echo "ARM $arm $(date -u +%T)"
-            TEST_RUNNER_OS_ACTIVITY_MODE=$arm xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build \
-              -only-testing:Web4RelayTests/AppRoadTests -skip-testing:Web4RelayTests/AppRoadTests/testASlowRoadIsGivenLongerEachTimeAndNeverBecomesNever \
-              -test-iterations 4 test-without-building 2>&1 | grep -E "STANDSTILL|STRANGERS|error:|passed|failed" || true
-          done
-          killall yes
       - name: The presser's own pictures of made-up screens, and the app's lines to the page, to be replayed to a real decoder and page
         if: success() || failure()
         uses: actions/upload-artifact@v4
@@ -83,3 +72,36 @@ jobs:
           name: replay
           path: ios/replay/*
           retention-days: 30
+  standstill:   # this round only: the road's tests right after the Simulator starts, 24 times, with Apple's own log lines and without
+    runs-on: macos-15
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [1, 2, 3, 4]
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ios/Vendor
+          key: rtc-${{ hashFiles('ios/build_rtc.sh') }}
+      - run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate' | sort -V | tail -1)"
+          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          xcodegen generate
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
+          xcodebuild -quiet -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build build-for-testing
+          python3 -u -W ignore ../test/host_clock.py &
+          for arm in default disable default disable default disable; do
+            xcrun simctl shutdown "$UDID" || true
+            echo "ARM $arm"
+            TEST_RUNNER_OS_ACTIVITY_MODE=$arm xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build \
+              -only-testing:Web4RelayTests/AppRoadTests test-without-building 2>&1 | tee -a all.txt | grep --line-buffered -E "STANDSTILL|STRANGERS|error:|Executed" || true
+          done
+          grep -c "\[connection\]" all.txt || true

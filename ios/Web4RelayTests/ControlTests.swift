@@ -1123,19 +1123,19 @@ final class ControlHostTests: XCTestCase {
         // what the watch did not take is never said to be done, in that line or any after it
         var x = 0.0, g = 0
         let acts: [(String, () -> Void)] = [("Pressed", { self.press(self.now - 5, x: x) }), ("Next", { self.page(#""k":"nav","d":"right""#) }), ("Home", { self.page(#""k":"sys","a":"home""#) }),
-                                            ("Tapped", { self.press(self.now - 5, x: x, as: "tap") }), ("Holding", { self.page("\"k\":\"grab\",\"ph\":\"down\",\"g\":\(g),\"x\":\(x),\"y\":0") })]
+                                            ("Holding", { self.page("\"k\":\"grab\",\"ph\":\"down\",\"g\":\(g),\"x\":\(x),\"y\":0") }), ("Tapped", { self.press(self.now - 5, x: x, as: "tap") })]
         for (c, r, says) in [(UInt8(4), "busy", "Your watch was busy. Not done"), (2, "late", "Your watch did not say yes in time. Look before you pinch"), (3, "refused", "Your watch could not do that")] {
             g += 1
             for (word, act) in acts {
                 code = 0
-                if word == "Tapped" { x += 4; page("\"k\":\"ptr\",\"x\":\(x),\"y\":0"); run(30) }
+                if word == "Holding" { x += 4; page("\"k\":\"ptr\",\"x\":\(x),\"y\":0"); run(30) }
                 lines = []; code = c; act(); run(1200)
                 XCTAssertEqual(got(s), [r], word); XCTAssertEqual(state["note"] as? String, says, word); XCTAssertEqual(h.note, says, word)
                 XCTAssertFalse(lines.contains { $0.line.contains(#""state""#) && $0.line.contains(word) }, "\(word), \(r)")
             }
-            page("\"k\":\"ptr\",\"x\":\(x),\"y\":0"); page(#""k":"nav","d":"up""#); run(1200)   // the highlight again: the next pinch is a press
+            code = 0; press(now - 5, x: x, as: "tap"); run(30)       // after a refused tap the sink lets the next finger down pass by too, until a let-go
+            page(#""k":"nav","d":"up""#); run(1200)   // the highlight again: the next pinch is a press
         }
-        code = 0
         // two on their way: the newer one's word is not wiped by the older one's refusal
         mute = true
         page(#""k":"nav","d":"up""#); let older = seq
