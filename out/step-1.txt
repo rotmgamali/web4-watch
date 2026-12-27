@@ -1,0 +1,3 @@
+$ g++ -std=c++17 -I src test/u23_test.cpp -o /tmp/u23 && /tmp/u23
+u23_test ok
+exit 0
