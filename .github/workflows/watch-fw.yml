@@ -15,7 +15,6 @@ jobs:
       matrix:
         include:
           - { name: u26, ref: watch/fw-update-26-key }
-          - { name: back27, ref: watch/fw-back-27 }  # update 23's code, numbered 27: the way back
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
@@ -45,8 +44,7 @@ jobs:
         run: ls -la $WEB4_BOX_DIR/pio/packages $WEB4_BOX_DIR/pio/tools; find $WEB4_BOX_DIR/pio -name FortranCommon.py
       - name: Pictures
         if: matrix.name == 'u26'
-        continue-on-error: true
-        run: sh host/render.sh /tmp/shots 2>&1 | tail -40
+        run: set -o pipefail; sh host/render.sh /tmp/shots 2>&1 | tail -40
       - name: Gather
         if: always()
         run: |
