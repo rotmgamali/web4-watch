@@ -832,6 +832,13 @@ void web4UiBegin()
     watchText = wrapLabel(wc, &lv_font_montserrat_12, C_SEC, "", 196);
     lv_obj_set_width(button(wl, "Set up Wi-Fi", false, [](lv_event_t *) { web4HwWifiSetup(); }, NULL), lv_pct(100));
     lv_obj_set_width(button(wl, "Self-test", false, [](lv_event_t *) { web4HwSelfTest(); }, NULL), lv_pct(100));
+    // Fix round 1 (must 1): iOS hides its on-screen keyboard while the watch is linked as a keyboard
+    lv_obj_set_width(button(wl, "Show phone keyboard", false, [](lv_event_t *) {
+        toastInfo(web4HwPhoneKeyboard() ? "Sent to your phone" : "No keyboard link to the phone");
+    }, NULL), lv_pct(100));
+    lv_obj_set_width(button(wl, web4HwHidOn() ? "Phone control: On" : "Phone control: Off", false, [](lv_event_t *) {
+        if (!web4HwHidSet(!web4HwHidOn())) toastInfo("End the talk first");
+    }, NULL), lv_pct(100));
 
     lv_obj_t *dotRow = plain(scr);
     lv_obj_set_size(dotRow, 240, 10);

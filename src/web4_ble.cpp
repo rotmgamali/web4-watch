@@ -3,6 +3,7 @@
 #include "web4_ble.h"
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
+#include <Preferences.h>
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <freertos/idf_additions.h>  // xQueueCreateWithCaps
@@ -109,15 +110,15 @@ static const uint8_t HID_MAP[] = {
     0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
     0xC0, 0xC0,
 };
-static const uint8_t HID_QUEUE = 8;  // commands waiting behind the one playing
 static NimBLEHIDDevice *hid;
 static NimBLECharacteristic *hidIn[4];  // input reports by id (1 to 3)
 static HidGate hidGate[2];              // 0 the pipe, 1 the serial line: each sender has its own numbers
-static HidCmd hidQ[HID_QUEUE];
-static uint8_t hidHead, hidCount;
+static HidQueue hidQ;
 static HidPlay hidPlay;
-static uint32_t hidAt, hidSent, hidLate, hidRefused;
+static HidHeld hidHeld;  // what the phone holds now, for the let-go and a release's play
+static uint32_t hidSent, hidLate, hidRefused, hidKept, hidLetGo;
 static int hidBatt = -1;
+static bool hidOff;  // NVS web4hid "off": the phone keyboard and pointer switched off on the Watch screen (no HID services)
 
 static void push(QueueHandle_t q, const uint8_t *b, size_t n)
 {
@@ -312,45 +313,57 @@ static uint8_t hidTake(const PipeFrame &f, uint8_t src, uint32_t held)
 {
     HidCmd c;
     if (!web4PipeHid(f, c)) return HID_ACK_BAD;
-    uint8_t a = hidGate[src].check(f.seq, c.age, held, millis());
-    if (a != HID_ACK_TAKEN) {
-        hidLate++;
-        return a;
-    }
-    if (!bleLinkHeld() || !subscribed(conn, hidIn[web4HidReportId(c)])) {
-        hidRefused++;
-        return HID_ACK_REFUSED;  // the phone has not subscribed to that report: it would drop it unseen
-    }
-    if (hidCount >= HID_QUEUE) return HID_ACK_FULL;
-    hidQ[(hidHead + hidCount++) % HID_QUEUE] = c;
+    bool kept;  // a refused point that still lowers buttons went in as a release (must 3: a release is never lost)
+    // linked: refused (1) when the phone has not subscribed to that report: it would drop it unseen
+    uint8_t a = web4HidAdmit(hidGate[src], hidQ, c, f.seq, held, millis(), bleLinkHeld() && subscribed(conn, hidIn[web4HidReportId(c)]), kept);
+    if (a == HID_ACK_LATE) hidLate++;
+    if (a == HID_ACK_REFUSED) hidRefused++;
+    if (kept) hidKept++;
+    if (a != HID_ACK_TAKEN && !kept) return a;
     busyTo = BUSY_TO_6S;  // ADG 57.6: with HID on the link the timeout is 6 s or more, so ask that from the first time
     setBusy(true);
-    return HID_ACK_TAKEN;
+    return a;
+}
+
+static void hidReset()  // the link is gone: the phone lets go of every key itself
+{
+    hidPlay = HidPlay();
+    hidQ = HidQueue();
+    hidHeld = HidHeld();
 }
 
 // Plays the HID queue: keys as fast as the radio takes them (4 a pass), a glide one move per 15 ms. A report the radio
-// refuses is tried again next pass, so a release is never skipped while the link holds.
+// refuses is tried again next pass, so a release is never skipped while the link holds. Anything held 1.5 s with no
+// report sent (a release lost before it reached the watch, a stalled loop) is let go, and a stalled command ends there;
+// a sender that means to hold longer sends the same point again within the second.
 static void hidPump()
 {
     for (int k = 0; k < 4; k++) {
-        if (!hidPlay.busy()) {
-            if (!hidCount) return;
-            hidPlay.start(hidQ[hidHead]);
-            hidHead = (hidHead + 1) % HID_QUEUE;
-            hidCount--;
-        }
-        if (millis() - hidAt < hidPlay.gapMs()) return;
         HidReport r;
-        hidPlay.report(r);
-        if (!bleLinkHeld() || !hidIn[r.id]) {  // the link is gone: the phone lets go of every key itself
-            hidPlay = HidPlay();
-            hidCount = 0;
+        bool letGo = hidHeld.letGo(r, millis());
+        if (!letGo) {
+            if (!hidPlay.busy()) {
+                HidCmd c;
+                if (!hidQ.pop(c)) return;
+                hidPlay.start(c, hidHeld.buttons);
+                if (!hidPlay.busy()) continue;  // a release with nothing left to lower
+            }
+            if (millis() - hidHeld.at < hidPlay.gapMs()) return;
+            hidPlay.report(r);
+        }
+        if (!bleLinkHeld() || !hidIn[r.id]) {
+            hidReset();
             return;
         }
         if (!hidIn[r.id]->notify(r.b, r.len, conn)) return;
-        hidAt = millis();
+        hidHeld.sent(r, millis(), letGo);
         hidSent++;
-        hidPlay.next();
+        if (letGo) {
+            hidLetGo++;
+            hidPlay = HidPlay();
+        } else {
+            hidPlay.next();
+        }
         setBusy(true);
     }
 }
@@ -442,7 +455,10 @@ static void onFrame(const uint8_t *b, size_t n, uint32_t held)
         break;
     }
     case PIPE_HID: {  // update 21: built for step 2's app; today's app never sends it
-        uint8_t a = hidTake(f, 0, held);
+        // Fix round 1 (read should 5): iOS lets every app on the phone write on the bonded link, so frame 14 is refused
+        // (1) until step 2 gives the Relay app a key of its own; step 2 puts back: a = hidTake(f, 0, held).
+        uint8_t a = HID_ACK_REFUSED;
+        (void)held;
         sendFrame(PIPE_PING_STREAM, PIPE_ACK, f.seq, &a, 1);
         Serial.printf("HID src=pipe seq=%u kind=%u len=%u ack=%u\n", f.seq, f.len ? f.data[0] : 0, (unsigned)f.len, a);
         break;
@@ -610,21 +626,39 @@ void bleBegin()
         ->setCallbacks(&downCb);
     upChr = svc->createCharacteristic(PIPE_UP, NIMBLE_PROPERTY::NOTIFY);
     upChr->setCallbacks(&upCb);
-    hid = new NimBLEHIDDevice(server);  // Device Information, HID and Battery, on the same server and the same bonded link
-    hid->setManufacturer("Web4");
-    hid->setPnp(0x02, 0x303A, 0x8021, 0x0070);  // USB-IF vendor id source, Espressif's vendor id (never Apple's, ADG 14.1); shortcut: a test product id, a real one before Web4 sells it
-    hid->setHidInfo(0x00, 0x01);  // country 0, remote wake
-    hid->setReportMap((uint8_t *)HID_MAP, sizeof(HID_MAP));
-    for (uint8_t id = HID_RID_KBD; id <= HID_RID_MOUSE; id++) hidIn[id] = hid->getInputReport(id);
-    hid->getOutputReport(HID_RID_KBD);  // the keyboard's lights, written by the phone and never read
-    hid->setBatteryLevel(100);
+    Preferences p;
+    bool hidChanged = false;
+    if (p.begin("web4hid", true)) {
+        hidOff = p.getBool("off", false);
+        hidChanged = p.getBool("chg", false);
+        p.end();
+    }
+    if (!hidOff) {
+        hid = new NimBLEHIDDevice(server);  // Device Information, HID and Battery, on the same server and the same bonded link
+        hid->setManufacturer("Web4");
+        hid->setPnp(0x02, 0x303A, 0x8021, 0x0070);  // USB-IF vendor id source, Espressif's vendor id (never Apple's, ADG 14.1); shortcut: a test product id, a real one before Web4 sells it
+        hid->setHidInfo(0x00, 0x01);  // country 0, remote wake
+        hid->setReportMap((uint8_t *)HID_MAP, sizeof(HID_MAP));
+        for (uint8_t id = HID_RID_KBD; id <= HID_RID_MOUSE; id++) hidIn[id] = hid->getInputReport(id);
+        hid->getOutputReport(HID_RID_KBD);  // the keyboard's lights, written by the phone and never read
+        hid->setBatteryLevel(100);
+    }
     server->start();
+    if (hidChanged) {  // switched on the Watch screen: the bonded phone is told on its next link to read the services again
+        server->sendServiceChangedIndication();
+        if (p.begin("web4hid", false)) {
+            p.remove("chg");
+            p.end();
+        }
+    }
 
     NimBLEAdvertisementData ad, sr;
     ad.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
     ad.addServiceUUID(NimBLEUUID(PIPE_SVC));
-    ad.addServiceUUID(NimBLEUUID((uint16_t)0x1812));  // HID, and the appearance below: 29 of 31 bytes, as Apple's example
-    ad.setAppearance(GENERIC_HID);
+    if (!hidOff) {
+        ad.addServiceUUID(NimBLEUUID((uint16_t)0x1812));  // HID, and the appearance below: 29 of 31 bytes, as Apple's example
+        ad.setAppearance(GENERIC_HID);
+    }
     uint8_t sol[18] = {17, 0x15};  // service solicitation, 128-bit: ANCS
     memcpy(sol + 2, ANCS_SVC_LE, 16);
     sr.addData(sol, sizeof(sol));
@@ -651,8 +685,7 @@ void bleLoop()
         memset(txSeq, 0, sizeof(txSeq));
         xQueueReset(rxQ);
         burstLeft = 0;
-        hidPlay = HidPlay();
-        hidCount = 0;
+        hidReset();
         hidGate[0] = HidGate();
         busy = false;
         linkGen++;
@@ -930,7 +963,35 @@ void bleHidSerial(const char *hex)
     Serial.printf("HID src=serial seq=%u kind=%u len=%u ack=%u sub_kbd=%s sub_cons=%s sub_mouse=%s queued=%u\n", ok ? f.seq : 0,
                   ok && f.len ? f.data[0] : 0, (unsigned)n, a, subscribed(h, hidIn[HID_RID_KBD]) ? "yes" : "no",
                   subscribed(h, hidIn[HID_RID_CONS]) ? "yes" : "no", subscribed(h, hidIn[HID_RID_MOUSE]) ? "yes" : "no",
-                  (unsigned)hidCount);
+                  (unsigned)hidQ.count);
+}
+
+// Fix round 1 (must 1): the Watch screen's two items. A key the watch sends itself (no gate: the press is now).
+bool bleHidKey(uint16_t usage)
+{
+    HidCmd c;
+    c.kind = HID_KEY;
+    c.page = 0x0C;
+    c.usage = usage;
+    if (!bleUp || !bleLinkHeld() || !subscribed(conn, hidIn[HID_RID_CONS]) || !hidQ.push(c)) {
+        Serial.printf("HID src=watch usage=0x%03X sent=no on=%s\n", usage, hidOff ? "no" : "yes");
+        return false;
+    }
+    busyTo = BUSY_TO_6S;
+    setBusy(true);
+    Serial.printf("HID src=watch usage=0x%03X sent=yes queued=%u\n", usage, (unsigned)hidQ.count);
+    return true;
+}
+
+bool bleHidOn() { return !hidOff; }
+
+void bleHidSetOn(bool on)
+{
+    Preferences p;
+    if (!p.begin("web4hid", false)) return;
+    p.putBool("off", !on);
+    p.putBool("chg", true);  // the next start tells the bonded phone that the services changed
+    p.end();
 }
 
 void bleBattery(int pct)
@@ -944,9 +1005,9 @@ void bleHidSelfTest()
 {
     if (!bleUp) return;
     uint16_t h = conn;
-    Serial.printf("SELFTEST hid sub_kbd=%s sub_cons=%s sub_mouse=%s interval=%u sent=%u late=%u refused=%u queued=%u\n",
-                  subscribed(h, hidIn[HID_RID_KBD]) ? "yes" : "no", subscribed(h, hidIn[HID_RID_CONS]) ? "yes" : "no",
+    Serial.printf("SELFTEST hid on=%s sub_kbd=%s sub_cons=%s sub_mouse=%s interval=%u sent=%u late=%u refused=%u kept=%u letgo=%u queued=%u\n",
+                  hidOff ? "no" : "yes", subscribed(h, hidIn[HID_RID_KBD]) ? "yes" : "no", subscribed(h, hidIn[HID_RID_CONS]) ? "yes" : "no",
                   subscribed(h, hidIn[HID_RID_MOUSE]) ? "yes" : "no",
                   h != BLE_HS_CONN_HANDLE_NONE ? server->getPeerInfoByHandle(h).getConnInterval() : 0, (unsigned)hidSent,
-                  (unsigned)hidLate, (unsigned)hidRefused, (unsigned)hidCount);
+                  (unsigned)hidLate, (unsigned)hidRefused, (unsigned)hidKept, (unsigned)hidLetGo, (unsigned)hidQ.count);
 }

@@ -45,3 +45,6 @@ void web4HwBuzz(Web4Buzz pattern);
 void web4HwWifiSetup();  // the Watch screen's "Set up Wi-Fi": open the setup network (a press on the watch)
 void web4HwSelfTest();   // the Watch screen's "Self-test"
 void web4HwTalk(bool start);  // the double press: start live talk (web4_talk.cpp), or stop it
+bool web4HwPhoneKeyboard();   // the Watch screen's "Show phone keyboard" (consumer 0x1AE); false: no phone took it
+bool web4HwHidOn();           // the phone keyboard and pointer are on
+bool web4HwHidSet(bool on);   // the Watch screen's "Phone control": saved, then the watch restarts; false: refused (a talk is on)

@@ -18,6 +18,9 @@ void bleSelfTest();             // one SELFTEST line
 void bleHidSelfTest();          // update 21: the SELFTEST hid line
 void bleHidSerial(const char *hex);  // update 21: "hid <hex>" on serial, a whole HID frame (PIPE.md "Update 21")
 void bleBattery(int pct);       // the HID battery level, 0 to 100 (anything else is ignored)
+bool bleHidKey(uint16_t usage); // fix round 1: one consumer key to the linked phone now (0x1AE: its on-screen keyboard); false: not sent
+bool bleHidOn();                // the phone keyboard and pointer are on (NVS web4hid "off", read at start)
+void bleHidSetOn(bool on);      // saved for the next start (it survives a restart); the caller restarts the watch
 
 // Live talk's stream (PIPE.md "Target 4"), used by web4_talk.cpp. Sound goes only on the held (bonded) link.
 uint16_t bleMtu();

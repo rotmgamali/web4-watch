@@ -642,6 +642,24 @@ static void runSelfTest()
 
 void web4HwSelfTest() { runSelfTest(); }
 
+// Fix round 1 (must 1): the Watch screen's way back to the phone's own keyboard. 0x1AE: AL Keyboard Layout, which iOS
+// takes as "show or hide the on-screen keyboard" (ADG Table 14-3).
+bool web4HwPhoneKeyboard() { return bleHidKey(0x1AE); }
+bool web4HwHidOn() { return bleHidOn(); }
+bool web4HwHidSet(bool on)
+{
+    if (web4TalkLive()) {
+        Serial.println("EVENT hid_switch_refused (a talk is on)");
+        return false;
+    }
+    bleHidSetOn(on);  // NVS: it holds across this restart and every later one
+    Serial.printf("EVENT hid_switch on=%s restarting\n", yn(on));
+    sysShow(on ? "Phone keyboard and pointer on. Restarting..." : "Phone keyboard and pointer off. Restarting...", false);
+    delay(500);
+    esp_restart();  // the services are made once, at start: with the switch off the phone sees no keyboard at all
+    return true;
+}
+
 // ---------- the device half of the store ----------
 static void deviceToStore()
 {

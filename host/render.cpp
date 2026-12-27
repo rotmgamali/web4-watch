@@ -26,6 +26,9 @@ void web4HwBuzz(Web4Buzz b) { fprintf(stderr, "BUZZ %d\n", (int)b); }
 void web4HwWifiSetup() { fprintf(stderr, "WIFI SETUP\n"); }
 void web4HwSelfTest() { fprintf(stderr, "SELFTEST\n"); }
 void web4HwTalk(bool start) { fprintf(stderr, "TALK %s\n", start ? "start" : "stop"); }  // the bar is set below
+bool web4HwPhoneKeyboard() { fprintf(stderr, "PHONE KEYBOARD\n"); return true; }
+bool web4HwHidOn() { return true; }
+bool web4HwHidSet(bool on) { fprintf(stderr, "HID %s\n", on ? "on" : "off"); return true; }
 
 // Live talk's bar as web4_talk.cpp writes it, in its three states.
 static void talkBar(Web4TalkMode m, const char *text, uint16_t heard, uint16_t sent, uint16_t taken, uint8_t level)
