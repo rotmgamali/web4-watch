@@ -15,6 +15,8 @@ jobs:
       matrix:
         include:
           - { name: u23, ref: watch/fw-update-23-battery }
+          - { name: u25, ref: watch/fw-update-23-battery, seq: 25 }  # the same code, a higher number: proves the way back over the air
+          - { name: back24, ref: watch/fw-back-24 }  # must come out byte for byte as the one in hand
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
@@ -38,6 +40,7 @@ jobs:
           d = json.load(open(f)); t = d['packages']['tool-scons']; assert t['package-version'] == '4.40801.0', t
           t['version'] = sys.argv[1]; t['package-version'] = '4.41101.0'; json.dump(d, open(f, 'w'), indent=2); print('SCons set in', f)
           EOF
+          if [ -n '${{ matrix.seq }}' ]; then sed -i 's/WEB4_FW_SEQ=23/WEB4_FW_SEQ=${{ matrix.seq }}/' platformio.ini; grep -c 'WEB4_FW_SEQ=${{ matrix.seq }}' platformio.ini; fi
           WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
       - name: If it failed, where the tools are
         if: failure()
