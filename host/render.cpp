@@ -141,25 +141,19 @@ static void must(bool ok, const char *what)
     wrong++;
 }
 
-// Presses the button with these words, wherever its list has it.
+// Presses the button with these words, wherever the open page's list has it.
 static void press(const char *text)
 {
     lv_obj_t *l = NULL;
     auto look = [&](auto &self, lv_obj_t *o) -> void {
-        if (lv_obj_check_type(o, &lv_label_class) && !strcmp(lv_label_get_text(o), text) && lv_obj_is_visible(o)) l = o;
+        if (lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN)) return;
+        if (lv_obj_check_type(o, &lv_label_class) && !strcmp(lv_label_get_text(o), text)) l = o;
         for (uint32_t i = 0; i < lv_obj_get_child_count(o); i++) self(self, lv_obj_get_child(o, i));
     };
-    for (int y = 0; y < 8 && !l; y++) {
-        look(look, lv_screen_active());
-        if (l) break;
-        fingerDown = true;  // a slow drag upward: the list scrolls under it
-        for (int k = 200; k >= 100; k -= 10) finger = {120, k}, advance(20);
-        fingerDown = false;
-        advance(400);
-    }
+    look(look, lv_screen_active());
     must(l, text);
     if (!l) return;
-    lv_obj_scroll_to_view_recursive(l, LV_ANIM_OFF);
+    lv_obj_scroll_to_view_recursive(lv_obj_get_parent(l), LV_ANIM_OFF);
     advance(50);
     lv_area_t a;
     lv_obj_get_coords(l, &a);
@@ -475,10 +469,10 @@ int main(int argc, char **argv)
         hostConn = WEB4_NO_APP;
         advance(50);
         before = acts;
-        int cards = web4Store.nCards;
+        int cards = web4NeedsShown(web4Store);
         ask(304921);
         advance(1100);
-        must(acts == before && web4Store.nCards == cards + 1, "the answer that could not go: its card is not back");
+        must(acts == before && web4NeedsShown(web4Store) == cards + 1, "the answer that could not go: its card is not back");
         snap("u25-ask-answer-could-not-go");
         tap(70, 206);
         must(keyPress == 0, "No, with the app gone quiet");
@@ -490,7 +484,11 @@ int main(int argc, char **argv)
         while (phoneOnly < web4Store.nCards && !(web4Store.cards[phoneOnly].id[0] && web4CardPhoneOnly(web4Store.cards[phoneOnly]))) phoneOnly++;
         must(phoneOnly < web4Store.nCards, "no phone-only card in the example");
         web4UiShow(WEB4_SCR_CARD, phoneOnly);
+        advance(500);
+        snap("u25-phone-only-card");
+        before = acts;
         press("Open on phone");
+        must(acts == before + 1, "the press on Open on phone");
         ask(304921);
         advance(1100);
         must(keyPress < 0 && web4UiCurrent() == WEB4_SCR_ASK, "Open on phone's page answered it");
