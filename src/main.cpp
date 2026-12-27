@@ -1008,6 +1008,7 @@ void web4OnKeyAsk(bool on, uint32_t number)
     web4HwBuzz(WEB4_BUZZ_YOU);
 }
 bool web4HwKeyPress(bool allow) { return bleKeyPress(allow); }
+void web4HwKeyOpen() { bleKeyOpen(); }
 
 void web4OnUpdating(const String &text) { sysShow(text.c_str(), false); }
 

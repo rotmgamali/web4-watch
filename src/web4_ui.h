@@ -50,6 +50,7 @@ void web4HwWifiSetup();  // the Watch screen's "Set up Wi-Fi": open the setup ne
 void web4HwSelfTest();   // the Watch screen's "Self-test"
 void web4HwTalk(bool start);  // the double press: start live talk (web4_talk.cpp), or stop it
 bool web4HwPhoneKeyboard();   // the Watch screen's "Show phone keyboard" (consumer 0x1AE); false: no phone took it
+void web4HwKeyOpen();             // the Watch screen's "Allow a phone": an app may ask for the next 2 minutes, at no other time
 bool web4HwKeyPress(bool allow);  // his answer to web4UiAsk's question; false: Allow, but it could not be kept
 bool web4HwHidOn();           // the phone keyboard and pointer are on
 bool web4HwHidSet(bool on);   // the Watch screen's "Phone control": saved, then the watch restarts; false: refused (a talk is on)

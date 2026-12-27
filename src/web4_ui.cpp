@@ -59,6 +59,7 @@ static lv_obj_t *askDigits;
 static bool askOn;         // a question waits for him
 static uint32_t askAt;
 static Web4Screen askBack = WEB4_SCR_HOME;
+static bool askUnsent;     // an answer the question found waiting did not go: said after it
 // undo bar
 static lv_obj_t *toast, *toastTxt;
 static lv_timer_t *toastTimer;
@@ -384,7 +385,16 @@ static void goBackOverlay(lv_event_t *) { show(overlayBack, true); }
 static void askShow()
 {
     askBack = cur;
-    if (!toastUndo) toastHide(NULL);  // it lies over the two buttons
+    // No bar may lie over the two buttons: an answer waiting in it goes now, and what comes of it is said after the question
+    if (toastUndo) {
+        if (!commitNow()) {
+            if (pending.kind == WEB4_ACT_CARD_ANSWER) web4UnhideNow(pending.id);
+            heldFail = true;
+        }
+        askUnsent = askUnsent || heldFail;
+        heldFail = false;
+    }
+    toastHide(NULL);
     askAt = lv_tick_get();
     show(WEB4_SCR_ASK, false);
 }
@@ -844,8 +854,8 @@ static void buildOverlays(lv_obj_t *scr)
     lv_obj_t *row = buttonRow(o);
     lv_obj_set_width(row, 208);
     lv_obj_set_pos(row, 16, 184);
-    lv_obj_set_flex_grow(button(row, "No", false, [](lv_event_t *) { show(askBack, false); }, NULL), 1);
-    lv_obj_set_flex_grow(button(row, "Allow", true, onAskAllow, NULL), 1);
+    lv_obj_set_flex_grow(button(row, "No", true, [](lv_event_t *) { show(askBack, false); }, NULL), 1);  // gold: the safe one
+    lv_obj_set_flex_grow(button(row, "Allow", false, onAskAllow, NULL), 1);
 }
 
 void web4UiBegin()
@@ -898,6 +908,11 @@ void web4UiBegin()
     }, NULL), lv_pct(100));
     lv_obj_set_width(button(wl, web4HwHidOn() ? "Phone control: On" : "Phone control: Off", false, [](lv_event_t *) {
         if (!web4HwHidSet(!web4HwHidOn())) toastInfo("End the talk first");
+    }, NULL), lv_pct(100));
+    if (web4HwHidOn()) lv_obj_set_width(button(wl, "Allow a phone", false, [](lv_event_t *) {  // the only time an app may ask
+        web4HwKeyOpen();
+        toastInfo("Open for 2 minutes.\nNow ask in the phone app.");
+        lv_timer_set_period(toastTimer, 4000);
     }, NULL), lv_pct(100));
 
     lv_obj_t *dotRow = plain(scr);
@@ -1098,7 +1113,7 @@ void web4UiLoop()
     seenVersion = web4Store.version;
     rebuild();
     const Web4Result &r = web4Store.result;
-    if (r.seq != seenResult) {  // the phone's answer to a send: the only source of "Sent"
+    if (r.seq != seenResult && cur != WEB4_SCR_ASK) {  // the phone's answer to a send: the only source of "Sent"
         seenResult = r.seq;
         if (toastUndo) {
             if (!r.ok) heldFail = true;  // said when the undo bar closes, never hidden
@@ -1115,6 +1130,10 @@ void web4UiLoop()
         } else {
             toastInfo("Sent");
         }
+    }
+    if (askUnsent && cur != WEB4_SCR_ASK) {
+        askUnsent = false;
+        toastInfo("Earlier one not sent");
     }
     const Web4Line &ln = web4Store.line;
     if (!lineSeqKnown) {  // the line already there at start is not news
