@@ -149,7 +149,7 @@ enum Keys {
 
 /// Every threshold in one place, to tune on his wrist.
 struct Tuning {
-    var typing = true                // nothing is typed until his phone has shown that a typed space never presses anything
+    var typing = false                // nothing is typed until his phone has shown that a typed space never presses anything
     var findKey = false               // Keys.find reaches Full Keyboard Access's Find on his phone: step 1 confirms (†)
     var addressKey = false            // Keys.address reaches Safari's address bar on his phone: step 1 confirms (†)
     var pressMaxAgeMs: Int64 = 1000   // nothing older reaches the watch (§2.6 rule 4)
@@ -159,10 +159,10 @@ struct Tuning {
     var gain = 2.0                    // pointer units for one of the page's: the lens draws its ring with the same number
     var rollStep = 40.0               // pixels of the page's scroll for one step of the wheel (a guess, for the sitting)
     var holdRepeatMs: Int64 = 500     // a held button is reported to the watch again this often: one lost report is survivable
-    var holdGoneMs: Int64 = 1500      // no report this long: the watch lets go at 1.5 s, so another would be a new press
+    var holdGoneMs: Int64 = 1200      // no report this long: the watch lets go at 1.5 s, so another would be a new press
     var grabLostMs: Int64 = 1000      // the page tells of a held grab four times a second; this long without: it is over
-    var returnWaitMs: Int64 = 5000    // typed words wait this long for the pinch that sends Return
-    var returnMinMs: Int64 = 0      // and a pinch begun sooner after them was not an answer to what he saw
+    var returnWaitMs: Int64 = 3000    // typed words wait this long for the pinch that sends Return
+    var returnMinMs: Int64 = 250      // and a pinch begun sooner after them was not an answer to what he saw
     var armMs: Int64 = 360_000        // "battle" arms Play's presses for one match
     var idleOffMs: Int64 = 180_000    // hands down 3 minutes: phone control off
     var corner: Int16 = -4000         // every jump to a spot first runs the pointer into the top-left corner
@@ -252,7 +252,7 @@ struct ControlEngine {
         // a let-go always lets go of its own grab, however late, repeated or overtaken; its last travel only counts fresh
         if case .grab(.up, let id, let x, let y) = e.input {
             grabOver = max(grabOver, id)
-            
+            guard id == grab else { return [] }   // already let go
             n = e.n
             let last = e.n > lastMove && !stale && x.isFinite && y.isFinite ? travel(x, y, e.at) : []
             (lastN, lastMove) = (max(lastN, e.n), max(lastMove, e.n))
@@ -261,8 +261,10 @@ struct ControlEngine {
         }
         // The guard (§2.6): a repeat, a replay, an overtaken or late event, a clock from the future or a wrong mode never acts.
         let moving = e.input.moving
-        let news = true   // a step he made before the last thing he did changes where the pointer is, and nothing else
+        guard e.n > (moving ? lastMove : lastN) else { return drop(.late, e) }
+        let news = e.n > lastN   // a step he made before the last thing he did changes where the pointer is, and nothing else
         if moving { lastMove = e.n } else { lastN = e.n }
+        guard age >= -tuning.aheadMs else { return drop(.refused, e) }
         guard age <= tuning.pressMaxAgeMs else { note = "Late: dropped"; return drop(.late, e) }
         guard e.mode == nil || e.mode == mode else { return drop(.mode, e) }
         switch e.input {
@@ -282,10 +284,11 @@ struct ControlEngine {
         case .grab(let phase, let id, let x, let y):
             guard !stale else { return drop(.late, e) }
             if phase == .move {
-                if id != grab { grab = id; held = 1 }
+                guard id == grab else { return [] }   // its finger never went down, or is up again: a move alone never presses
                 grabHeard = now
                 return travel(x, y, e.at)
             }
+            guard id > grabOver else { return no() }   // its let-go was faster
             // his finger on the glass where the pointer was when he closed his fingers: never a press first
             let old = letGo(e.at)
             n = e.n
@@ -298,7 +301,7 @@ struct ControlEngine {
             held = 1
             (grabHeard, heldReport) = (now, now)
             note = "Holding"
-            return old + out([.point(buttons: 1, dx: 0, dy: 0, wheel: 0)], e.at) + there
+            return old + there + out([.point(buttons: 1, dx: 0, dy: 0, wheel: 0)], e.at)
         case .press(let from, let x, let y, let saw):
             lastInput = now
             return press(from, x, y, saw, e)
@@ -306,6 +309,7 @@ struct ControlEngine {
             lastInput = now
             let old = letGo(e.at)   // these are not made with a finger on the glass: the let-go was lost
             n = e.n
+            endWait("Not entered")
             switch e.input {
             case .swipe(let d): return old + swipe(d, at: e.at)
             case .system(let s): return old + system(s, e.at)
@@ -318,6 +322,7 @@ struct ControlEngine {
     /// An event that does nothing. Words that wait for his pinch stop waiting too, unless it was made before them.
     private mutating func drop(_ why: Got, _ e: ControlEvent) -> [HidOut] {
         refusal = why
+        if let w = words, e.n > w.n { endWait(why == .late ? "That came late. Not entered" : "Not entered: say it again") }
         return []
     }
 
@@ -355,6 +360,7 @@ struct ControlEngine {
             if got != .done { note = "Return was not sent. Say it again" }
         }
         guard let w = words, w.n == n else { return }
+        guard got == .done else { return endWait("Not typed: say it again") }
         words?.from = now
         note = w.note
     }
@@ -408,10 +414,11 @@ struct ControlEngine {
     /// then it does exactly what the strip promised him, or nothing.
     private mutating func press(_ from: Int64, _ tx: Double, _ ty: Double, _ saw: NextPinch, _ e: ControlEvent) -> [HidOut] {
         // the pinch that holds the grab, or began before the session, the last pinch's end or its own let-go, is not a new one
-        guard held == 0 else { return no() }
+        guard held == 0, from > pinchOver, from <= e.at else { return no() }
         pinchOver = min(e.at, now)
         var there = tx != x || ty != y || next == .tap ? travel(tx, ty, e.at) : []
         lastMove = max(lastMove, e.n)
+        guard saw == next else { refusal = .mode; return there }
         n = e.n
         for i in there.indices { there[i].n = n }   // the tap leans on it
         if let w = words {
@@ -750,7 +757,7 @@ struct HidSink {
     /// `o` did not reach the phone: neither does what leaned on it. A release always goes.
     private mutating func fail(_ o: HidOut, _ got: Got) {
         settle(o, got)
-        let up = downAt == nil, aimed = false
+        let up = downAt == nil, aimed = up && o.cmd.moves
         func leans(_ w: Pending) -> Bool { w.out.cmd != .release && ((o.n > 0 && w.out.n == o.n) || (aimed && w.out.cmd.touches)) }
         let with = waiting.filter(leans)
         waiting.removeAll(where: leans)
@@ -762,7 +769,7 @@ struct HidSink {
     private func mustWait(_ o: HidOut, _ now: Int64) -> Bool {
         func flies(_ which: (HidOut) -> Bool) -> Bool { flying.values.contains { now - $0.since < tuning.pressMaxAgeMs && which($0.out) } }
         if case .type = o.cmd { return flies { $0.n == o.n } }
-        return false
+        return o.cmd.touches && downAt == nil && flies { $0.cmd.moves }
     }
 
     /// Call it at the write itself, for as many frames as the radio takes now: the ages and limits are of that moment.
@@ -814,7 +821,7 @@ struct HidSink {
         case 1:
             note = "The watch does not take phone control now"
             fail(f.out, .refused)
-        case 4: waiting.insert(f, at: 0)
+        case 4: fail(f.out, .busy)
         case 2: fail(f.out, .late)
         default:
             note = "The watch could not read a command"
