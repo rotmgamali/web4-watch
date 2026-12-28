@@ -76,6 +76,7 @@ static void link(uint8_t who, const S &nonce)  // connects; the watch's nonce fo
     rngNext = nonce;
     phone.h = ++links;
     phone.who = NimBLEAddress(who);
+    phone.enc = phone.auth = phone.bond = false;
     serverFake->cb->onConnect(serverFake, phone);
 }
 static void secured(bool good, bool bonded = true)  // the pairing or the encryption ended
@@ -316,6 +317,18 @@ int main()
     CHECK(blePairPending());
     run(1100);
     CHECK(!blePairPending());
+
+    // ---- a phone with a bond comes back so fast that NimBLE tells of the encryption before the link (update 30) ----
+    // NimBLE's connect event waits for the answer about the phone's features; the encryption does not wait for it.
+    give({1});
+    rngNext = nonce;
+    phone.h = ++links;
+    phone.who = NimBLEAddress(1);
+    secured(true);
+    CHECK(!bleLinkHeld());
+    serverFake->cb->onConnect(serverFake, phone);
+    run(100);
+    CHECK(bleLinkHeld());
 
     // ---- "Phone control" off: 5, whatever he opened ----
     bleHidSetOn(false);
