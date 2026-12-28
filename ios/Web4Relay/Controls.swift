@@ -735,7 +735,7 @@ struct ControlEngine {
 /// The watch's side of frame 14: numbering, age, the time limits, and its answers (PIPE.md "Update 21" items 3 and 4). Nothing is
 /// ever sent twice. What fails takes the rest of its event with it, and any tap that waited for that move.
 struct HidSink {
-    struct Pending { var out: HidOut; var since: Int64 }
+    struct Pending { var out: HidOut; var since: Int64; var down: UInt16? = nil }   // down: the finger-down this frame holds or lets go
     static let room = 8   // the watch holds 8 behind the one playing
     static let answerMs: Int64 = 10_000   // how long a frame's number is remembered as ours
 
@@ -750,6 +750,7 @@ struct HidSink {
     private var owed: [Int64: (left: Int, got: Got)] = [:]
     private var downAt: Int64?     // when a frame with a button down was last written; nil after a release
     private var downSeq: UInt16?   // the one that pressed it
+    private var taken: UInt16?     // the last finger-down the watch answered 0
 
     mutating func push(_ outs: [HidOut], now: Int64) {
         waiting += outs.map { Pending(out: $0, since: now) }
@@ -766,13 +767,14 @@ struct HidSink {
     }
 
     /// `o` did not reach the phone: neither does what leaned on it. A release always goes.
-    private mutating func fail(_ o: HidOut, _ got: Got) {
+    private mutating func fail(_ o: HidOut, _ got: Got, written: Bool = false) {
         settle(o, got)
         let up = downAt == nil, aimed = up && o.cmd.moves
         func leans(_ w: Pending) -> Bool { w.out.cmd != .release && ((o.n > 0 && w.out.n == o.n) || (aimed && w.out.cmd.touches)) }
         let with = waiting.filter(leans)
         waiting.removeAll(where: leans)
-        if up, o.cmd.touches || with.contains(where: { $0.out.cmd.touches }) { gone = true }   // a grab's later moves would be that press, late
+        // a grab's later moves would be that press, late. Written, and the button up: its let-go went after it, so the next press is a new one
+        if up, (!written && o.cmd.touches) || with.contains(where: { $0.out.cmd.touches }) { gone = true }
         with.forEach { settle($0.out, got) }
     }
 
@@ -808,6 +810,7 @@ struct HidSink {
             let age = now - w.out.at
             if w.out.cmd != .release, age > tuning.pressMaxAgeMs || (w.out.cmd.moves && age > tuning.moveMaxAgeMs) { fail(w.out, .late); continue }
             guard let p = w.out.cmd.payload(age: age) else { note = "Not a valid command"; fail(w.out, .refused); continue }
+            let down = downSeq
             if case .point(let buttons, _, _, _) = w.out.cmd {
                 if let d = downAt, now - d > tuning.holdGoneMs { gone = true }
                 if buttons == 0 { downAt = nil; downSeq = nil; gone = false } else if gone { settle(w.out, .late); continue }
@@ -815,7 +818,7 @@ struct HidSink {
             busy += 1
             let seq = nextSeq()
             if w.out.cmd.touches { if downAt == nil { downSeq = seq }; downAt = now }
-            flying[seq] = Pending(out: w.out, since: now)
+            flying[seq] = Pending(out: w.out, since: now, down: down)
             frames.append(Frame(stream: Frame.linkStream, type: .hid, seq: seq, payload: p))
         }
         return frames
@@ -824,19 +827,26 @@ struct HidSink {
     /// The watch's ACK; nil when the seq is not one of ours (a SYNC's ACK), else the frame it answers and when that was written.
     mutating func answer(seq: UInt16, code: UInt8) -> Pending? {
         guard let f = flying.removeValue(forKey: seq) else { return nil }
-        guard code != 0 else { settle(f.out, .done); return f }
+        guard code != 0 else {
+            if f.out.cmd.touches, f.down == nil { taken = seq }
+            settle(f.out, .done)
+            return f
+        }
+        // the watch plays a let-go also when it answers it 4 or 2 (web4_pipe.h, web4HidAdmit): with its finger-down taken all is done, else nobody knows
+        let letGo = f.out.cmd == .release && (code == 4 || code == 2)
+        if letGo, let d = f.down, d == taken { settle(f.out, .done); return f }
         // refused while pressing: the watch plays it as a release, so what follows with the button down would be the press, late.
         // Refused in the middle of a hold it changes nothing but the movement, which goes with the next (PIPE.md "Update 21" item 2).
         if seq == downSeq { gone = true }
         switch code {
         case 1:
             note = "The watch does not take phone control now"
-            fail(f.out, .refused)
-        case 4: fail(f.out, .busy)
-        case 2: fail(f.out, .late)
+            fail(f.out, .refused, written: true)
+        case 4: fail(f.out, letGo ? .late : .busy, written: true)
+        case 2: fail(f.out, .late, written: true)
         default:
             note = "The watch could not read a command"
-            fail(f.out, .refused)
+            fail(f.out, .refused, written: true)
         }
         return f
     }
