@@ -450,7 +450,7 @@ int main()
         assert(parse("{\"line\":{\"n\":4,\"text\":\"b\"}}", st, m) && web4SyncBuzz(k, st, m, false, lineNew) == WEB4_BUZZ_KNOW && lineNew);
     }
 
-    // the clock's zone: UTC, Denver with daylight time (US rule), Makassar; anything else is UTC and says so
+    // the clock's zone: UTC, Denver with daylight time (US rule), Makassar; anything else is UTC and says so (none yet: test/u30_test.cpp)
     {
         char ck[8], dt[32];
         int off = 0;
@@ -463,8 +463,6 @@ int main()
         assert(std::string(ck) == "16:41" && std::string(dt) == "Friday 18 December UTC");
         web4ClockText(dec18, "Europe/Nowhere", ck, sizeof(ck), dt, sizeof(dt));
         assert(std::string(ck) == "16:41" && std::string(dt) == "Friday 18 December UTC");
-        web4ClockText(dec18, "", ck, sizeof(ck), dt, sizeof(dt));
-        assert(std::string(dt) == "Friday 18 December UTC");
         web4ClockText(1000, "America/Denver", ck, sizeof(ck), dt, sizeof(dt));
         assert(std::string(ck) == "--:--" && std::string(dt) == "Clock not set");
         // 2026: daylight from 8 March 09:00 UTC (2 am MST) to 1 November 08:00 UTC (2 am MDT)

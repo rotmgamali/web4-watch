@@ -308,6 +308,15 @@ int main()
     run();
     CHECK(!asking && !keyHeld && !inFlash() && bonds.empty());
 
+    // ---- the pairing question stands 30 s and no longer: main.cpp holds the screen on for as long ----
+    give({});
+    link(1, nonce);
+    serverFake->cb->onConfirmPassKey(phone, 123456);
+    run(29000);
+    CHECK(blePairPending());
+    run(1100);
+    CHECK(!blePairPending());
+
     // ---- "Phone control" off: 5, whatever he opened ----
     bleHidSetOn(false);
     give({1});
