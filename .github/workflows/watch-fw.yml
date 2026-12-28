@@ -14,8 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # u28 is u26's code under the next number (26 -> 27 -> 28 over the air)
-          - { name: back29, seq: 29, ref: 076fa68a1052a885c02deaf5fa1762df169ce793 }  # update 23's code, numbered 29: the way back once he wears 28
+          # u32 is u30's code under the next number but one (30 -> 31 -> 32 over the air)
+          - { name: u30, seq: 30, ref: f63676faec759bc08ea9ecf49fffd9be687d9dcd }
+          - { name: u32, seq: 32, ref: f63676faec759bc08ea9ecf49fffd9be687d9dcd }
+          - { name: back31, seq: 31, ref: 076fa68a1052a885c02deaf5fa1762df169ce793 }  # update 23's code, numbered 31: the way back once he wears 30
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
@@ -39,22 +41,25 @@ jobs:
           d = json.load(open(f)); t = d['packages']['tool-scons']; assert t['package-version'] == '4.40801.0', t
           t['version'] = sys.argv[1]; t['package-version'] = '4.41101.0'; json.dump(d, open(f, 'w'), indent=2); print('SCons set in', f)
           EOF
-          sed -i 's/-D WEB4_FW_SEQ=27$/-D WEB4_FW_SEQ=${{ matrix.seq }}/' platformio.ini; grep -x '    -D WEB4_FW_SEQ=${{ matrix.seq }}' platformio.ini
+          sed -i '0,/-D WEB4_FW_SEQ=[0-9]*$/s//-D WEB4_FW_SEQ=${{ matrix.seq }}/' platformio.ini; grep -x '    -D WEB4_FW_SEQ=${{ matrix.seq }}' platformio.ini
           git diff --stat
           WEB4_GIT_SHA=$(git rev-parse --short=8 HEAD) sh scripts/box_build.sh 2>&1 | tee build-log.txt
       - name: If it failed, where the tools are
         if: failure()
         run: ls -la $WEB4_BOX_DIR/pio/packages $WEB4_BOX_DIR/pio/tools; find $WEB4_BOX_DIR/pio -name FortranCommon.py
       - name: Pictures
-        if: ${{ !cancelled() && matrix.name != 'u28' }}
+        if: ${{ !cancelled() && matrix.name != 'u32' }}
         run: |
           sh host/render.sh /tmp/shots > pictures-log.txt 2>&1 || { rc=$?; tail -40 pictures-log.txt; grep 'ASK wrong' pictures-log.txt; exit $rc; }
           tail -5 pictures-log.txt
       - name: Gather
         if: always()
         run: |
+          # the maker's serial write as it is in the image: update 30 changes it (scripts/web4_hwcdc.py)
+          OD=$(find -L $WEB4_BOX_DIR/pio -name 'xtensa-esp32s3-elf-objdump' | head -1)
+          $OD -d --no-show-raw-insn --disassemble=_ZN5HWCDC5writeEPKhj .pio/build/twatchs3_sx1262/firmware.elf > hwcdc-write.txt || true
           O=out/${{ matrix.name }}; mkdir -p $O; B=.pio/build/twatchs3_sx1262
-          cp build-log*.txt pictures-log.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
+          cp build-log*.txt pictures-log.txt hwcdc-write.txt $O/ || true; git rev-parse HEAD > $O/COMMIT
           cp $B/firmware.bin $O/web4-watch-${{ matrix.name }}-app.bin || true
           cp $B/firmware.factory.bin $O/web4-watch-${{ matrix.name }}-merged-0x0.bin || true
           gzip -c $B/firmware.elf > $O/web4-watch-${{ matrix.name }}.elf.gz || true
