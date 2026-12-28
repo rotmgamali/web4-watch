@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [5c1fe789e1f91f97c263aa3662589129ab8d1af9]
+        ref: [e69c33784c63b6f2c67a397829fba445c09293ac, f63676faec759bc08ea9ecf49fffd9be687d9dcd]
     steps:
       - uses: actions/checkout@v4
         with: { ref: '${{ matrix.ref }}' }
