@@ -686,6 +686,7 @@ final class HidSinkTests: XCTestCase {
         let press = pt(1), drag = pt(1, 5)
         var s = HidSink()
         XCTAssertEqual(send(&s, press, 1000), 1)
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
         XCTAssertEqual(send(&s, press, 2200), 1)            // 1,200 ms: still held
         XCTAssertEqual(send(&s, press, 3401), 0)            // 1,201 ms: it would be a new press
         XCTAssertTrue(s.gone)
@@ -693,12 +694,15 @@ final class HidSinkTests: XCTestCase {
         XCTAssertEqual(send(&s, .release, 3500), 1)
         XCTAssertFalse(s.gone)
         XCTAssertEqual(send(&s, press, 3600), 1)            // his next press
-        let down = seq
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
         XCTAssertEqual(send(&s, drag, 3610), 1)
         XCTAssertNotNil(s.answer(seq: seq, code: 4))        // a move in the middle of it: the button stays, PIPE.md "Update 21"
         XCTAssertFalse(s.gone)
         XCTAssertEqual(send(&s, drag, 3620), 1)
-        XCTAssertNotNil(s.answer(seq: down, code: 2))       // the press itself: played as a release
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
+        XCTAssertEqual(send(&s, .release, 3622), 1)
+        XCTAssertEqual(send(&s, press, 3625), 1)
+        XCTAssertNotNil(s.answer(seq: seq, code: 2))        // the press itself: played as a release
         XCTAssertTrue(s.gone)
         XCTAssertEqual(send(&s, drag, 3630), 0)
         XCTAssertEqual(send(&s, .release, 3640), 1)
@@ -709,12 +713,24 @@ final class HidSinkTests: XCTestCase {
         XCTAssertEqual(send(&s, press, 5500), 1)
         XCTAssertEqual(send(&s, pt(0, 5), 5600), 1)         // a finger-up move refused before a press never touches it
         XCTAssertEqual(send(&s, press, 7000), 1)
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
         XCTAssertEqual(send(&s, press, 7500), 1)            // the hold's report
         let report = seq
         XCTAssertEqual(send(&s, .release, 7510), 1)
         XCTAssertNotNil(s.answer(seq: report, code: 4))     // refused after its let-go went: the button is up, and nothing is owed
         XCTAssertFalse(s.gone)
         XCTAssertEqual(send(&s, press, 7600), 1)            // so his next press goes
+    }
+
+    func testMovesTooFarForOneFrameWaitAsTwoAndLoseNothing() {
+        var s = HidSink()
+        s.push([out(pt(1), 1000, 1), out(pt(1, 30_000), 1000, carry: true)], now: 1000)
+        s.push([out(pt(1, 30_000), 1010, carry: true)], now: 1010)
+        s.push([out(pt(1, -9, 4), 1020, 2, carry: true), out(.release, 1020, 2)], now: 1020)
+        XCTAssertEqual(pump(&s, 1020), [3])                 // the finger-down alone
+        XCTAssertNotNil(s.answer(seq: seq, code: 0))
+        XCTAssertEqual(s.pump(now: 1030, linkUp: true, nextSeq: next).map { [UInt8]($0.payload.dropFirst(3)) },
+                       [pt(1, 30_000), pt(1, 29_991, 4), .release].map { [UInt8]($0.payload(age: 0)!.dropFirst(3)) })
     }
 
     func testTheAgeAndTheLimitsAreOfTheWriteItself() {
@@ -805,6 +821,7 @@ final class ControlHostTests: XCTestCase {
     private var h: ControlHost!
     private var now: Int64 = 1_000_000, up = true, seq: UInt16 = 0, s = 0, answersAfter: Int64 = 20
     private var told: [[String: Any]] = [], played: [[UInt8]] = [], owing: [(at: Int64, seq: UInt16)] = [], posted: [Frame] = []
+    private var slow: (at: Int64, seq: UInt16, code: UInt8)?
     private var code: UInt8 = 0, mute = false, lines: [(at: Int64, line: String)] = []
     private var kept: [String: Any?] = [:]
 
@@ -1210,6 +1227,89 @@ final class ControlHostTests: XCTestCase {
         mute = false; played = []; run(300); XCTAssertEqual(buttons, [])
         press(now - 5, x: 9, as: "tap"); run(100)
         XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(buttons, [0, 1, 0]); XCTAssertEqual(played.first.map { Array($0[3...5]) }, [0, 0, 10], "the lost move first, with the finger up")
+    }
+
+    /// How far the pointer went with the finger down since `played` was emptied.
+    private var dragged: Int {
+        played.filter { $0[0] == 3 && $0[3] != 0 }.reduce(0) { (sum: Int, p: [UInt8]) -> Int in sum + Int(Int16(bitPattern: UInt16(p[4]) << 8 | UInt16(p[5]))) }
+    }
+    /// He closes his fingers at 4; the watch answers that frame `code` after `ms`, or never.
+    private func close(_ g: Int, code c: UInt8 = 0, after ms: Int64? = nil) {
+        code = 0; aim(); played = []; mute = true; grab("down", g); mute = false
+        if let ms { slow = (now + ms, seq, c) }
+    }
+    /// `run`, with the slow answer in it.
+    private func pass(_ ms: Int64) {
+        for _ in 0..<(ms / 10) {
+            run(10)
+            if let a = slow, a.at <= now { slow = nil; XCTAssertTrue(h.answer(ack(a.seq, a.code))) }
+        }
+    }
+
+    /// The watch plays any frame with the button down as a press, so none goes before it has said yes to the finger-down.
+    func testAMoveBehindARefusedFingerDownIsNeverAPress() {
+        begin()
+        for (g, (c, r)) in [(UInt8(4), "busy"), (2, "late")].enumerated() {
+            close(g + 1, code: c, after: 40); let down = s
+            for x in 5...9 { pass(20); grab("move", g + 1, x: x) }
+            pass(700)
+            XCTAssertEqual(buttons, [1, 0], "the refused one and the let-go, \(c)"); XCTAssertEqual(got(down), [r]); XCTAssertEqual(state["held"] as? Bool, false)
+            played = []; press(now - 5, x: 9, as: "tap"); run(100)
+            XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(buttons, [0, 1, 0]); XCTAssertEqual(played.first.map { Array($0[3...5]) }, [0, 0, 10], "the way his hand went, finger up")
+        }
+    }
+
+    func testAHoldWhoseFingerDownHasNoAnswerIsNeverPressedLate() {
+        begin()
+        for (g, moving) in [false, true].enumerated() {
+            close(g + 1); let down = s
+            for i in 1...45 { pass(30); if moving || i % 8 == 0 { grab("move", g + 1, x: moving ? 4 + i : 4) } }   // still, he is reported at 500 ms
+            XCTAssertEqual(buttons, [1, 0], moving ? "moving" : "still"); XCTAssertEqual(state["held"] as? Bool, false, "let go once the watch has")
+            pass(10_000); XCTAssertEqual(buttons, [1, 0]); XCTAssertEqual(got(down), ["late"]); XCTAssertTrue(h.on)
+            aim(); played = []; tap(); run(60); XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(buttons, [1, 0], "and his next pinch is whole")
+        }
+    }
+
+    func testADragWaitsForItsFingerDownAndArrivesWhole() {
+        begin()
+        for (g, ms) in [Int64(20), 60, 280, 900].enumerated() {
+            close(g + 1, after: ms); let down = s
+            var x = 4, first: Int64?
+            let from = now + 10
+            while now < from + 1000 {
+                pass(10)
+                if first == nil, buttons.count > 1 { first = now - from; XCTAssertEqual(buttons, [1, 1], "one frame, not a replay"); XCTAssertEqual(dragged, (x - 4) * 2, "the newest place") }
+                if (now - from) % 30 == 0 { x += 1; grab("move", g + 1, x: x) }
+            }
+            print("DRAG answer after \(ms) ms: the first move, made 10 ms after the finger-down, went \(first ?? -1) ms later")
+            XCTAssertEqual(first, ms - 10); XCTAssertEqual(got(down), ["done"])
+            grab("up", g + 1, x: x + 3); run(60)
+            XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(dragged, (x - 1) * 2); XCTAssertEqual(buttons.last, 0); XCTAssertEqual(buttons.filter { $0 == 0 }.count, 1)
+        }
+        // one short move, then a still hand: too old when the answer comes, it goes with his let-go
+        close(9, after: 400); pass(10); grab("move", 9, x: 9); pass(450); grab("up", 9, x: 9); run(60)
+        XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(dragged, 10); XCTAssertEqual(buttons, [1, 1, 0])
+    }
+
+    func testFingersOpenedBeforeTheAnswerAreACleanPressOrNone() {
+        begin()
+        // taken: the drag is whole, also when his hand was still before he opened it
+        for (g, x) in [(1, 9), (2, 12)] {
+            close(g, after: 280); pass(10); grab("move", g, x: 9); pass(230); grab("up", g, x: x); let up = s
+            XCTAssertEqual(got(up), []); pass(100)
+            XCTAssertEqual(buttons, [1, 1, 0]); XCTAssertEqual(dragged, (x - 4) * 2); XCTAssertEqual(got(up), ["done"])
+        }
+        // no move: the let-go waits for nothing
+        close(3, after: 280); pass(20); grab("up", 3); XCTAssertEqual(buttons, [1, 0]); pass(300); XCTAssertEqual(got(s), ["done"])
+        // refused, or never answered: the finger comes up, and nobody says done
+        for (g, c) in [(4, UInt8(4)), (5, 2), (6, 9)] {
+            close(g, code: c, after: c == 9 ? nil : 60); let down = s
+            pass(10); grab("move", g, x: 9); pass(10); grab("up", g, x: 9); let up = s
+            pass(400); XCTAssertEqual(buttons, [1, 0], "\(c)"); XCTAssertEqual(got(up), ["late"], "\(c)"); XCTAssertEqual(state["held"] as? Bool, false)
+            pass(10_000); XCTAssertEqual(buttons, [1, 0]); XCTAssertEqual(got(down), [c == 4 ? "busy" : "late"])
+        }
+        // the permission taken back in that moment: the let-go goes while there is a key
+        close(7); pass(10); grab("move", 7, x: 9); h.forget(); XCTAssertEqual(buttons, [1, 0]); XCTAssertFalse(h.on)
     }
 
     func testARefusedTapThenTheLinkLostLeavesNothingBehind() {
