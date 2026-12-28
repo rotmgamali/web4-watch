@@ -16,10 +16,12 @@
 #include <esp_task_wdt.h>
 #include <time.h>
 #include <driver/gpio.h>
+#include <esp_core_dump.h>
 #include <esp_partition.h>
 #include <esp_pm.h>
 #include <esp_sleep.h>
 #include "web4_logic.h"
+#include "web4_pins.h"
 #include "web4_batt.h"
 #include "web4_roots.h"
 #include "web4_ble.h"
@@ -107,6 +109,19 @@ static void loopStep(LoopStep next)
 // The last boot's record, then a fresh one. reason: esp_reset_reason (1 power-on, 3 software, 4 panic, 5 interrupt
 // watchdog, 6 task watchdog, 7 other watchdog, 9 brownout, 11 USB). boots counts restarts since the last power-on.
 // A crash's step is kept until the next crash: the reset that opening the serial port makes (FAULTS 428) still shows it.
+// The last crash's core dump stays in flash until the next crash: said at every start, so a log opened later still has
+// it. Code addresses only, for addr2line with the ELF whose sha256 begins with `app`; never what memory held.
+static void crashDump()
+{
+    esp_core_dump_summary_t s;
+    if (esp_core_dump_image_check() != ESP_OK || esp_core_dump_get_summary(&s) != ESP_OK) return;
+    char bt[16 * 11 + 1] = "";
+    for (uint32_t i = 0, at = 0; i < s.exc_bt_info.depth && i < 16; i++)
+        at += snprintf(bt + at, sizeof(bt) - at, " 0x%08x", (unsigned)s.exc_bt_info.bt[i]);
+    Serial.printf("CRASH dump app=%.9s task=%.16s pc=0x%08x cause=%u corrupted=%s bt=%s\n", (const char *)s.app_elf_sha256, s.exc_task,
+                  (unsigned)s.exc_pc, (unsigned)s.ex_info.exc_cause, s.exc_bt_info.corrupted ? "yes" : "no", bt);
+}
+
 static void bootRecord()
 {
     bool kept = stepMagic == STEP_MAGIC;
@@ -128,6 +143,7 @@ static void bootRecord()
     Serial.printf("BOOT reason=%d boots=%u last_step=%s worst_stall_ms=%u worst_step=%s crashes=%u last_crash_reason=%u last_crash_step=%s doze_crashes=%u\n",
                   (int)r, (unsigned)stepBoots, kept ? stepName(stepNow) : "none", kept ? (unsigned)stallMaxMs : 0u,
                   kept ? stepName(stallStep) : "none", (unsigned)crashes, (unsigned)crashReason, stepName(crashStep), (unsigned)dozeCrashes);
+    crashDump();
     dozeWas = 0;
     stepMagic = STEP_MAGIC;
     stepNow = stallStep = ST_N;
@@ -1255,6 +1271,8 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 
 void setup()
 {
+    const uint8_t wake[] = {PMU_INT, TP_INT, SENSOR_INT};
+    web4PinsQuiet(wake, 3);  // before anything else: a crash restart with one of them held restarted for ever (update 30)
     otaTlsToPsram();  // before any secure connection; never changed afterwards
     // first, before the drivers, Bluetooth and Wi-Fi split the internal heap
     for (uint32_t rows : {STRIP_ROWS, STRIP_ROWS_SMALL}) {

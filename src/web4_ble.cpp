@@ -153,7 +153,10 @@ class ServerCb : public NimBLEServerCallbacks {
         upReady = false;
         esp_fill_random(linkNonce, sizeof(linkNonce));
         conn = ci.getConnHandle();
-        NimBLEDevice::startSecurity(conn);  // encryption first: the pipe and ANCS both need it
+        // A phone with a bond encrypts at once, and NimBLE may tell of that before the link itself (it first waits for the
+        // phone's features): take it now. Asked again instead, the phone says nothing and a 30 s timer has to end it.
+        if (ci.isEncrypted()) onAuthenticationComplete(ci);
+        else NimBLEDevice::startSecurity(conn);  // encryption first: the pipe and ANCS both need it
         s->setDataLen(conn, 251);
         s->updatePhy(conn, BLE_GAP_LE_PHY_2M_MASK, BLE_GAP_LE_PHY_2M_MASK, 0);
     }

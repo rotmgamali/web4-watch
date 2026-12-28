@@ -8,6 +8,9 @@
 
 static inline void web4PinsQuiet(const uint8_t *pins, int n)
 {
-    (void)pins;
-    (void)n;
+    for (int i = 0; i < n; i++) {
+        gpio_intr_disable((gpio_num_t)pins[i]);
+        gpio_set_intr_type((gpio_num_t)pins[i], GPIO_INTR_DISABLE);
+        gpio_wakeup_disable((gpio_num_t)pins[i]);
+    }
 }
