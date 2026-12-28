@@ -61,10 +61,10 @@ jobs:
           import json, sys
           d = json.load(sys.stdin)["devices"]
           print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
-          echo "UDID=$UDID" >> "$GITHUB_ENV"
           mkdir replay
           python3 -W ignore ../test/host_clock.py > replay/host-clock.txt &
-          TEST_RUNNER_REPLAY_DIR="$PWD/replay" xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
+          # without Apple's log lines in the test program's output: when this busy Mac does not read them, every connection in the program waits (HandTests.swift, Clocks)
+          TEST_RUNNER_OS_ACTIVITY_MODE=disable TEST_RUNNER_REPLAY_DIR="$PWD/replay" xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build test
       - name: The presser's own pictures of made-up screens, and the app's lines to the page, to be replayed to a real decoder and page
         if: success() || failure()
         uses: actions/upload-artifact@v4
@@ -72,35 +72,3 @@ jobs:
           name: replay
           path: ios/replay/*
           retention-days: 30
-  standstill:   # this round only: nobody reads the test program's error output for four seconds, with Apple's own log lines and without
-    runs-on: macos-15
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        mac: [1]
-    defaults:
-      run:
-        working-directory: ios
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        with:
-          path: ios/Vendor
-          key: rtc-${{ hashFiles('ios/build_rtc.sh') }}
-      - run: |
-          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -viE 'beta|release_candidate' | sort -V | tail -1)"
-          command -v xcodegen || HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
-          xcodegen generate
-          UDID=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          d = json.load(sys.stdin)["devices"]
-          print(next(x["udid"] for k, v in sorted(d.items(), reverse=True) if ".iOS-" in k for x in v if x["name"].startswith("iPhone")))')
-          xcodebuild -quiet -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build build-for-testing
-          python3 -u -W ignore ../test/host_clock.py &
-          for arm in default disable default disable default disable; do
-            echo "ARM $arm"
-            TEST_RUNNER_OS_ACTIVITY_MODE=$arm xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build \
-              -only-testing:Web4RelayTests/AppRoadTests/testExperimentNobodyReadsTheErrorOutput test-without-building 2>&1 | tee -a all.txt | grep --line-buffered -E "EXPERIMENT|error:|Executed" || true
-          done
-          grep -c "\[connection\]" all.txt || true

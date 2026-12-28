@@ -236,28 +236,6 @@ final class AppRoadTests: XCTestCase {
         XCTAssertGreaterThan(knocks.count, 1, "the first is given up, so a dead road is still found out soon")
     }
 
-    /// EXPERIMENT, this round only: for four seconds nobody reads this program's error output. Does his road stand still, and does Apple's Network without us?
-    func testExperimentNobodyReadsTheErrorOutput() {
-        var ends: [Int32] = [0, 0]
-        pipe(&ends)
-        let real = dup(2), junk = [UInt8](repeating: 10, count: 4096), out = ends[1], reader = ends[0]
-        _ = fcntl(out, F_SETFL, O_NONBLOCK)
-        while write(out, junk, 4096) > 0 {}
-        while write(out, junk, 1) > 0 {}
-        _ = fcntl(out, F_SETFL, 0)
-        dup2(out, 2)
-        let mine = Clocks(), t = phoneMonoMs()
-        Thread.detachNewThread { sleep(4); var b = [UInt8](repeating: 0, count: 65536); while read(reader, &b, 65536) > 0 {} }
-        let stranger = NWConnection(host: .ipv4(.loopback), port: .init(rawValue: pass!.port)!, using: .tcp)
-        stranger.start(queue: .main); stranger.send(content: Data(count: 400), completion: .idempotent)   // turned away: Apple's Network writes a line about it
-        until(0.5) { false }
-        _ = screen(pass)
-        let up = until(30) { self.changes == [true] }, took = phoneMonoMs() - t
-        dup2(real, 2); close(out)
-        print("EXPERIMENT mode \(ProcessInfo.processInfo.environment["OS_ACTIVITY_MODE"] ?? "-"): up \(up) \(took) ms after the output stopped being read; it was read again at 4000; \(mine.stop())")
-        stranger.cancel()
-    }
-
     /// One that knows the secret (it stands in for a listener on the wire): a message kept and sent again, or its own answer sent back, ends the road.
     func testAMessageIsGoodOnceAndOnlyInItsDirection() {
         let half = Data(repeating: 5, count: 16), pass = pass!
@@ -310,10 +288,12 @@ final class AppRoadTests: XCTestCase {
     }
 }
 
-/// Who stood still, when one of the tests above did: each clock's longest gap in ms. None of the first four runs a line of ours.
-/// `thread` a plain thread that only sleeps (the machine, or this whole program), `sockets` a byte over bare loopback sockets and
-/// back (the system's network), `Network` the same through Apple's Network on a queue of its own, `print` how long this program's
-/// error output took nothing more (Apple's network writes its log lines there, and waits), `main` the main thread's turns, where the door lives.
+/// Who stood still, when one of the tests above did: each clock's longest gap in ms. None but `main` runs a line of ours. `thread` only
+/// sleeps (the machine, or this whole program), `sockets` sends a byte over bare loopback sockets and back, `Network` the same through
+/// Apple's Network on a queue of its own, `print` is how long this program's error output took nothing more, `main` one turn of the main thread.
+/// Found with them (28 Dec 2026): Apple's Network writes its log lines to the error output and waits when the hosted Mac is too busy to
+/// read it, and every connection in the program waits with it: `print` and `Network` are then long together, and the others are not.
+/// So the workflow runs these tests without those lines (OS_ACTIVITY_MODE=disable). An installed app has nobody on its output to wait for.
 private final class Clocks {
     private let lock = NSLock(), began = phoneMonoMs()
     private var over = false, worst: [String: (ms: Int64, at: Int64)] = [:]
@@ -339,7 +319,7 @@ private final class Clocks {
             while going {
                 let t = phoneMonoMs()
                 var p = pollfd(fd: 2, events: Int16(POLLOUT), revents: 0)
-                while going, poll(&p, 1, 10) == 0 {}
+                while going, poll(&p, 1, 10) == 0 { saw("print", from: t) }
                 saw("print", from: t); usleep(10_000)
             }
         }
