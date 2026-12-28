@@ -1,0 +1,39 @@
+# The host tests that need no firmware build, in a minute: update 30's, red on the tests alone, green with the fixes.
+name: watch-tests
+on:
+  push:
+    branches: ['ci/watch-*']
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [5c1fe789e1f91f97c263aa3662589129ab8d1af9]
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ matrix.ref }}' }
+      - name: Fetch the pinned framework file, ArduinoJson and Mbed TLS
+        run: |
+          mkdir -p /tmp/core
+          for f in HWCDC.cpp HWCDC.h; do curl -sSfL https://raw.githubusercontent.com/espressif/arduino-esp32/3.3.11/cores/esp32/$f -o /tmp/core/$f; done
+          git clone -q --depth 1 -b v7.4.2 https://github.com/bblanchon/ArduinoJson /tmp/aj
+          git clone -q --depth 1 -b v3.6.4 --recurse-submodules --shallow-submodules https://github.com/Mbed-TLS/mbedtls /tmp/mbedtls
+      - name: usb_test on the maker's file
+        if: always()
+        run: sh host/usb_test.sh /tmp/core
+      - name: usb_test on the changed file
+        if: always()
+        run: python3 scripts/web4_hwcdc.py /tmp/core/HWCDC.cpp && python3 scripts/web4_hwcdc.py /tmp/core/HWCDC.cpp && sh host/usb_test.sh /tmp/core
+      - name: u30_test
+        if: always()
+        run: g++ -std=c++17 -I src -I /tmp/aj/src test/u30_test.cpp src/web4_fake.cpp -o /tmp/u30_test && /tmp/u30_test
+      - name: logic_test, u20, u21, u23
+        if: always()
+        run: for t in logic u20 u21 u23; do g++ -std=c++17 -I src -I /tmp/aj/src test/${t}_test.cpp -o /tmp/${t}_test && /tmp/${t}_test || exit 1; done
+      - name: u25_test and ble_test
+        if: always()
+        run: sh test/u25_test.sh /tmp/mbedtls /tmp/u25 && sh host/ble_test.sh /tmp/mbedtls /tmp/u25
