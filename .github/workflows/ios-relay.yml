@@ -72,13 +72,13 @@ jobs:
           name: replay
           path: ios/replay/*
           retention-days: 30
-  standstill:   # this round only: the road's tests right after the Simulator starts, 24 times, with Apple's own log lines and without
+  standstill:   # this round only: nobody reads the test program's error output for four seconds, with Apple's own log lines and without
     runs-on: macos-15
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        mac: [1, 2, 3, 4]
+        mac: [1]
     defaults:
       run:
         working-directory: ios
@@ -99,9 +99,8 @@ jobs:
           xcodebuild -quiet -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build build-for-testing
           python3 -u -W ignore ../test/host_clock.py &
           for arm in default disable default disable default disable; do
-            xcrun simctl shutdown "$UDID" || true
             echo "ARM $arm"
             TEST_RUNNER_OS_ACTIVITY_MODE=$arm xcodebuild -project Web4Relay.xcodeproj -scheme Web4Relay -destination "id=$UDID" -derivedDataPath build \
-              -only-testing:Web4RelayTests/AppRoadTests test-without-building 2>&1 | tee -a all.txt | grep --line-buffered -E "STANDSTILL|STRANGERS|error:|Executed" || true
+              -only-testing:Web4RelayTests/AppRoadTests/testExperimentNobodyReadsTheErrorOutput test-without-building 2>&1 | tee -a all.txt | grep --line-buffered -E "EXPERIMENT|error:|Executed" || true
           done
           grep -c "\[connection\]" all.txt || true

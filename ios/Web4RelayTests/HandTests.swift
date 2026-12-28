@@ -236,6 +236,28 @@ final class AppRoadTests: XCTestCase {
         XCTAssertGreaterThan(knocks.count, 1, "the first is given up, so a dead road is still found out soon")
     }
 
+    /// EXPERIMENT, this round only: for four seconds nobody reads this program's error output. Does his road stand still, and does Apple's Network without us?
+    func testExperimentNobodyReadsTheErrorOutput() {
+        var ends: [Int32] = [0, 0]
+        pipe(&ends)
+        let real = dup(2), junk = [UInt8](repeating: 10, count: 4096), out = ends[1], reader = ends[0]
+        _ = fcntl(out, F_SETFL, O_NONBLOCK)
+        while write(out, junk, 4096) > 0 {}
+        while write(out, junk, 1) > 0 {}
+        _ = fcntl(out, F_SETFL, 0)
+        dup2(out, 2)
+        let mine = Clocks(), t = phoneMonoMs()
+        Thread.detachNewThread { sleep(4); var b = [UInt8](repeating: 0, count: 65536); while read(reader, &b, 65536) > 0 {} }
+        let stranger = NWConnection(host: .ipv4(.loopback), port: .init(rawValue: pass!.port)!, using: .tcp)
+        stranger.start(queue: .main); stranger.send(content: Data(count: 400), completion: .idempotent)   // turned away: Apple's Network writes a line about it
+        until(0.5) { false }
+        _ = screen(pass)
+        let up = until(30) { self.changes == [true] }, took = phoneMonoMs() - t
+        dup2(real, 2); close(out)
+        print("EXPERIMENT mode \(ProcessInfo.processInfo.environment["OS_ACTIVITY_MODE"] ?? "-"): up \(up) \(took) ms after the output stopped being read; it was read again at 4000; \(mine.stop())")
+        stranger.cancel()
+    }
+
     /// One that knows the secret (it stands in for a listener on the wire): a message kept and sent again, or its own answer sent back, ends the road.
     func testAMessageIsGoodOnceAndOnlyInItsDirection() {
         let half = Data(repeating: 5, count: 16), pass = pass!
