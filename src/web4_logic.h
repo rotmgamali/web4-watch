@@ -242,7 +242,7 @@ inline void web4Ascii(char *out, size_t cap, const char *in)
 }
 
 // ---------- the clock's zone (watch_sync zone, an IANA name) ----------
-// Only the few zones Web4's people use; any other name is shown as UTC and says so.
+// Only the few zones Web4's people use; any other name is shown as UTC and says so. None yet is Utah (update 30).
 // shortcut: a table, not the tz database; add a row (and its daylight rule) when a new account's zone appears.
 inline int64_t web4DaysFromCivil(int y, int m, int d)  // days since 1970-01-01 (H. Hinnant's algorithm)
 {
@@ -262,7 +262,7 @@ inline int64_t web4UsDstEdge(int y, bool start, int stdMin)
     return sunday * 86400 + 2 * 3600 - (int64_t)(stdMin + (start ? 0 : 60)) * 60;
 }
 
-// Minutes from UTC at utc for zone; false (and 0) for a zone the watch does not know, or none.
+// Minutes from UTC at utc for zone (none yet: Utah); false (and 0) for a zone the watch does not know.
 inline bool web4ZoneOffset(const char *zone, int64_t utc, int &offMin)
 {
     static const struct { const char *name; int16_t stdMin; bool usDst; } Z[] = {
@@ -271,8 +271,9 @@ inline bool web4ZoneOffset(const char *zone, int64_t utc, int &offMin)
         {"America/New_York", -300, true}, {"Asia/Makassar", 480, false},
     };
     offMin = 0;
+    if (!zone || !zone[0]) zone = "America/Denver";
     for (const auto &z : Z) {
-        if (!zone || strcmp(zone, z.name) != 0) continue;
+        if (strcmp(zone, z.name) != 0) continue;
         offMin = z.stdMin;
         if (z.usDst) {
             int64_t days = utc >= 0 ? utc / 86400 : (utc - 86399) / 86400;
@@ -287,7 +288,7 @@ inline bool web4ZoneOffset(const char *zone, int64_t utc, int &offMin)
 }
 
 // Home's clock and date for utc in zone: "9:41" and "Friday 18 December", with " UTC" after the date when the
-// time shown is UTC (zone "UTC", none, or one the watch does not know). Before 2025 the clock is not set.
+// time shown is UTC (zone "UTC", or one the watch does not know). Before 2025 the clock is not set.
 inline void web4ClockText(int64_t utc, const char *zone, char *clock, size_t clockCap, char *date, size_t dateCap)
 {
     static const char *DAYS[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};

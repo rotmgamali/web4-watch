@@ -55,6 +55,8 @@ void web4HwSaveSeen(const void *b, size_t n)
     memcpy(seenNvs, b, n);
     seenLen = n;
 }
+void web4HwLoadZone(char *z, size_t) { z[0] = 0; }
+void web4HwSaveZone(const char *) {}
 
 // As the phone sends a SYNC: pieces of 239 bytes after the part byte (MTU 247), bit 7 on the last. Returns the ACK.
 static int sendSync(uint16_t seq, const char *json)

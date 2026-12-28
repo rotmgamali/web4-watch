@@ -31,6 +31,9 @@ $CXX -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/u20_
 $CXX -std=c++17 -I src test/u21_test.cpp -o "$W/u21_test" && "$W/u21_test"
 # update 23's battery rules and its record in flash
 $CXX -std=c++17 -I src test/u23_test.cpp -o "$W/u23_test" && "$W/u23_test"
+# update 30: Utah time before the first SYNC and after a restart; the framework's USB serial, as changed, with nobody reading
+$CXX -std=c++17 -I src -I .pio/libdeps/twatchs3_sx1262/ArduinoJson/src test/u30_test.cpp src/web4_fake.cpp -o "$W/u30_test" && "$W/u30_test"
+sh host/usb_test.sh "$W/pio/packages/framework-arduinoespressif32/cores/esp32" "$W/usb"
 # update 25's key, seal and beat, against the app's vectors and the Mbed TLS that is in the image
 MB=$(ls -d "$W"/pio/packages/framework-espidf*/components/mbedtls/mbedtls | head -1)
 sh test/u25_test.sh "$MB" "$W/u25"

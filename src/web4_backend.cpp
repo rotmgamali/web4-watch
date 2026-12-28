@@ -111,7 +111,10 @@ static void applyLast()
     web4Store.nNow = last->nNow;
     memcpy(web4Store.prompts, last->prompts, sizeof(web4Store.prompts));
     web4Store.nPrompts = last->nPrompts;
-    web4Copy(web4Store.zone, last->zone);
+    if (last->zone[0] && strcmp(web4Store.zone, last->zone) != 0) {  // an answer without a zone leaves the one it has
+        web4Copy(web4Store.zone, last->zone);
+        web4HwSaveZone(web4Store.zone);
+    }
     web4Copy(web4Store.asOf, lastAsOf);
     web4Store.synced = true;
     web4HiddenPrune(web4Store, lastMs);  // a pressed card the server no longer lists is gone for good
@@ -133,6 +136,7 @@ void web4BackendBegin()
     last = (Web4Store *)bigAlloc(sizeof(Web4Store));
     syncAsm.buf = (char *)bigAlloc(PIPE_SYNC_MAX + 1);
     if (!web4HwLoadSeen(&seen, sizeof(seen))) memset(&seen, 0, sizeof(seen));
+    web4HwLoadZone(web4Store.zone, sizeof(web4Store.zone));
     web4Store.conn = web4LinkConn();
     web4Touch();
 }

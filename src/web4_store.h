@@ -138,7 +138,7 @@ struct Web4Store {
     uint8_t nPrompts;
     Web4Line line;
     uint32_t waiting;      // "N need you" (watch_sync waiting: may be more than nCards)
-    char zone[41];         // the account's zone, IANA ("America/Denver"); "" = none yet (main.cpp's clock)
+    char zone[41];         // the account's zone, IANA ("America/Denver"); "" = none yet: Utah; kept through a restart (main.cpp's clock)
     bool synced;           // a SYNC has been taken since start
     bool stale;            // the link is gone or SYNC is overdue: the lists show "as of <asOf>"
     bool overdue;          // linked, but no SYNC for 3 x nextPollSec: Home says "Open the phone app"
@@ -192,6 +192,9 @@ void web4HwLog(const char *line);
 // ... and the saved buzz memory (NVS on the watch), so a restart does not buzz again for what was seen.
 bool web4HwLoadSeen(void *buf, size_t len);  // false: nothing saved (or another size)
 void web4HwSaveSeen(const void *buf, size_t len);
+// ... and the last zone a SYNC gave, so the clock is right from the start ("": none yet).
+void web4HwLoadZone(char *zone, size_t cap);
+void web4HwSaveZone(const char *zone);
 
 // The backend: these three, in one file.
 void web4BackendBegin();                  // fill the store once

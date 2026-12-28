@@ -237,6 +237,23 @@ void web4HwSaveSeen(const void *buf, size_t len)
     p.end();
 }
 
+void web4HwLoadZone(char *zone, size_t cap)
+{
+    zone[0] = 0;
+    Preferences p;
+    if (!p.begin("web4sync", true)) return;
+    if (p.isKey("zone")) p.getString("zone", zone, cap);
+    p.end();
+}
+
+void web4HwSaveZone(const char *zone)
+{
+    Preferences p;
+    if (!p.begin("web4sync", false)) return;
+    p.putString("zone", zone);
+    p.end();
+}
+
 // The power chip answered at start; if not (pmu_absent), every power-chip call is skipped and the watch is taken to
 // be on USB: no battery saver, no sleep, no soft power-off (v1c read, should 8).
 static bool pmuOk = false;
@@ -779,7 +796,7 @@ static void deviceToStore()
     static int lastPct = -2;
     static bool lastCharging = false, lastCable = false;
     static char lastClock[sizeof(web4Store.clock)], lastDate[sizeof(web4Store.date)];
-    // the account's zone from the last SYNC (web4_logic.h knows a few; any other is UTC and says so)
+    // the account's zone from the last SYNC (web4_logic.h knows a few; none yet is Utah, any other is UTC and says so)
     char clock[sizeof(web4Store.clock)], date[sizeof(web4Store.date)];
     web4ClockText((int64_t)time(nullptr), web4Store.zone, clock, sizeof(clock), date, sizeof(date));
     int pct = hasBattery() ? battPct() : -1;
@@ -1122,7 +1139,8 @@ static void saveBattery(bool on)
 
 static void sleepCheck()
 {
-    if (!screenOff && web4UiCurrent() == WEB4_SCR_ASK) lv_display_trigger_activity(NULL);  // lit for its minute at most
+    // A question stands: lit for the key's minute at most, the pairing digits' 30 s
+    if (!screenOff && (web4UiCurrent() == WEB4_SCR_ASK || blePairPending())) lv_display_trigger_activity(NULL);
     uint32_t idle = lv_display_get_inactive_time(NULL);
     if (web4TalkLive()) {  // never dark and no sleep during a talk: dimmed after 20 s untouched, bright again on a touch
         if (screenOff) wakeScreen("talk");

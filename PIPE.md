@@ -128,7 +128,7 @@ One frame type on the link stream `0xFF`, numbered after v1c's three.
 | `now` | first 10 objects; `title` 120, `state` one of `working` / `waiting` / `needs you`, `card` a handle | state "" (grey) |
 | `prompts` | first 8 objects; `label` 28, `hint` 60, `text` 300 | a prompt without label or text is left out |
 | `line` | object with integer `n` (0 to 4294967295); `text` 400, `more` | no line |
-| `zone` | 40 | "" (the clock shows UTC and says so) |
+| `zone` | 40 | the zone it had, kept through a restart; none yet: America/Denver (update 30). A name the watch does not know: UTC, and says so |
 | `nextPollSec` | 60 to 3600 | 300 |
 
 - **Buzz** (the watch's): two short when a card `handle` it has not seen arrives (`answer` either value); one short when
