@@ -15,9 +15,9 @@ jobs:
       matrix:
         include:
           # u32 is u30's code under the next number but one (30 -> 31 -> 32 over the air)
-          - { name: u30, seq: 30, ref: f63676faec759bc08ea9ecf49fffd9be687d9dcd }
-          - { name: u32, seq: 32, ref: f63676faec759bc08ea9ecf49fffd9be687d9dcd }
-          - { name: back31, seq: 31, ref: 076fa68a1052a885c02deaf5fa1762df169ce793 }  # update 23's code, numbered 31: the way back once he wears 30
+          - { name: u30, seq: 30, ref: 2b943040c6857e332ff29f18fbb77dd0c3d5ae2a }
+          - { name: u32, seq: 32, ref: 2b943040c6857e332ff29f18fbb77dd0c3d5ae2a }
+          # back31 (update 23's code at 076fa68a, numbered 31: the way back once he wears 30) was built by run 52351655733
     env:
       WEB4_BOX_DIR: /tmp/web4-watch
     steps:
