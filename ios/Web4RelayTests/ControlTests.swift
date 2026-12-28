@@ -708,6 +708,13 @@ final class HidSinkTests: XCTestCase {
         XCTAssertEqual(send(&s, .release, 5400), 1)
         XCTAssertEqual(send(&s, press, 5500), 1)
         XCTAssertEqual(send(&s, pt(0, 5), 5600), 1)         // a finger-up move refused before a press never touches it
+        XCTAssertEqual(send(&s, press, 7000), 1)
+        XCTAssertEqual(send(&s, press, 7500), 1)            // the hold's report
+        let report = seq
+        XCTAssertEqual(send(&s, .release, 7510), 1)
+        XCTAssertNotNil(s.answer(seq: report, code: 4))     // refused after its let-go went: the button is up, and nothing is owed
+        XCTAssertFalse(s.gone)
+        XCTAssertEqual(send(&s, press, 7600), 1)            // so his next press goes
     }
 
     func testTheAgeAndTheLimitsAreOfTheWriteItself() {
@@ -1050,9 +1057,6 @@ final class ControlHostTests: XCTestCase {
         let number = try XCTUnwrap(h.number), note = h.keyNote
         h.keyFrame(said(seq, 4))
         XCTAssertEqual(h.number, number); XCTAssertEqual(h.keyNote, note); XCTAssertTrue(h.asking)
-        h.keyFrame(said(seq, 1))   // his own No, or not: he is told, may ask again, and his Allow still counts
-        XCTAssertEqual(h.number, number); XCTAssertTrue(h.keyNote?.contains("The watch said no") == true); XCTAssertFalse(h.asking)
-        h.keyFrame(said(seq, 4)); XCTAssertFalse(h.asking)
         h.keyFrame(allowed(seq, k))
         XCTAssertNil(h.number); XCTAssertEqual(WatchKey.load(keys), k); XCTAssertTrue(h.hasKey)
         h.forget(); h.allow()
@@ -1062,6 +1066,17 @@ final class ControlHostTests: XCTestCase {
         h.keyFrame(allowed(seq, k)); XCTAssertNil(WatchKey.load(keys), "the old question's answer, after he asked anew")
         let new = try offered().0
         h.keyFrame(said(new, 2)); XCTAssertNil(h.number); XCTAssertFalse(h.asking, "every other answer still ends it")
+    }
+
+    /// An `ASK` during an open question is answered 4 or 5, never 1 (web4_key.h), so a 1 is his own No or a question already over: no Allow can follow.
+    func testAnAnswerOfNoEndsTheQuestion() throws {
+        keys.delete(); make(); h.lilyOn = true; h.ping(hello(nil)); h.lens(true); h.allow()
+        let (seq, k) = try offered()
+        XCTAssertNotNil(h.number)
+        h.keyFrame(said(seq, 1))
+        XCTAssertNil(h.number, "no digits stand after a No"); XCTAssertFalse(h.asking); XCTAssertEqual(h.keyNote, KeyExchange.watchSays[1])
+        h.keyFrame(allowed(seq, k)); XCTAssertNil(WatchKey.load(keys)); XCTAssertFalse(h.hasKey)
+        h.allow(); XCTAssertTrue(h.asking, "he may ask again at once"); XCTAssertNotEqual(posted.last?.seq, seq)
     }
 
     func testAWatchThatDoesNotAnswerIsSaidWithWhatToDo() {
@@ -1133,7 +1148,7 @@ final class ControlHostTests: XCTestCase {
                 XCTAssertEqual(got(s), [r], word); XCTAssertEqual(state["note"] as? String, says, word); XCTAssertEqual(h.note, says, word)
                 XCTAssertFalse(lines.contains { $0.line.contains(#""state""#) && $0.line.contains(word) }, "\(word), \(r)")
             }
-            code = 0; press(now - 5, x: x, as: "tap"); run(30)       // after a refused tap the sink lets the next finger down pass by too, until a let-go
+            code = 0; press(now - 5, x: x, as: "tap"); run(30); XCTAssertEqual(got(s), ["done"], "the tap after a refused one, \(r)")
             page(#""k":"nav","d":"up""#); run(1200)   // the highlight again: the next pinch is a press
         }
         // two on their way: the newer one's word is not wiped by the older one's refusal
@@ -1143,6 +1158,66 @@ final class ControlHostTests: XCTestCase {
         XCTAssertTrue(h.answer(ack(newer, 0))); XCTAssertTrue(h.answer(ack(older, 4)))
         XCTAssertEqual(got(s - 1), ["busy"]); XCTAssertEqual(got(s).last, "done"); XCTAssertEqual(state["note"] as? String, "Down")
         mute = false; page(#""k":"say","text":"play""#); XCTAssertEqual(state["note"] as? String, "PLAY", "what needs no watch is said at once")
+    }
+
+    private func tap(_ sid: String = "a") { press(now - 5, x: 4, as: "tap", sid: sid) }
+    private func grab(_ ph: String, _ g: Int, x: Int = 4) { page("\"k\":\"grab\",\"ph\":\"\(ph)\",\"g\":\(g),\"x\":\(x),\"y\":0") }
+    private func aim(_ sid: String = "a") { page(#""k":"ptr","x":4,"y":0"#, sid: sid); run(30) }
+    private var buttons: [UInt8] { played.filter { $0[0] == 3 }.map { $0[3] } }
+
+    /// The watch plays a let-go also when it answers it 4 or 2 (web4_pipe.h, web4HidAdmit): with the finger-down taken, the tap was made.
+    func testALetGoTheWatchPlayedIsDoneWhenItsFingerDownWasTaken() {
+        let look = "Your watch did not say yes in time. Look before you pinch"
+        begin(); aim()
+        for c in [UInt8(2), 4] {   // rising: each grab needs a newer id
+            mute = true; tap(); var up = seq
+            XCTAssertTrue(h.answer(ack(up - 1, 0))); XCTAssertTrue(h.answer(.ack(up, c))); XCTAssertEqual(got(s), [], "an unsealed word")
+            XCTAssertTrue(h.answer(ack(up, c))); XCTAssertEqual(got(s), ["done"], "\(c)"); XCTAssertEqual(state["note"] as? String, "Tapped", "\(c)")
+            run(50); grab("down", Int(c)); XCTAssertTrue(h.answer(ack(seq, 0)))
+            run(50); grab("up", Int(c)); XCTAssertTrue(h.answer(ack(seq, c)))
+            XCTAssertEqual(got(s), ["done"], "a hold's let-go, \(c)"); XCTAssertEqual(state["note"] as? String, "Let go")
+            // the finger-down was refused: not done, whatever the let-go says
+            run(50); tap(); up = seq
+            XCTAssertTrue(h.answer(ack(up - 1, 4))); XCTAssertTrue(h.answer(ack(up, c))); XCTAssertEqual(got(s), ["busy"])
+            // no word on the finger-down, or none on the let-go, or an unsealed one: nobody knows
+            run(50); tap(); up = seq; mute = false
+            XCTAssertTrue(h.answer(ack(up, c))); run(10_100); XCTAssertEqual(got(s), ["late"]); XCTAssertEqual(state["note"] as? String, look)
+            mute = true; tap(); up = seq; mute = false
+            XCTAssertTrue(h.answer(ack(up - 1, 0))); XCTAssertTrue(h.answer(.ack(up, c))); run(10_100)
+            XCTAssertEqual(got(s), ["late"]); XCTAssertEqual(state["note"] as? String, look)
+        }
+    }
+
+    /// His hand stays still, so no move of the pointer comes between.
+    func testAPinchAfterARefusedOneIsTaken() {
+        begin(); aim()
+        for (c, r) in [(UInt8(2), "late"), (3, "refused"), (4, "busy")] {
+            code = c; tap(); run(60); XCTAssertEqual(got(s), [r])
+            code = 0; played = []; run(300); XCTAssertEqual(buttons, [], "nothing goes again by itself")
+            tap(); run(60); XCTAssertEqual(got(s), ["done"], "a tap after \(r)"); XCTAssertEqual(buttons, [1, 0])
+            code = c; tap(); run(60); code = 0; played = []
+            grab("down", Int(c)); run(60); XCTAssertEqual(got(s), ["done"], "a grab after \(r)"); XCTAssertEqual(state["held"] as? Bool, true)
+            grab("up", Int(c)); run(60); XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(buttons, [1, 0]); XCTAssertEqual(state["held"] as? Bool, false)
+        }
+    }
+
+    func testADragWhoseLastMoveIsRefusedIsNotDoneAndTheNextPinchIsWhole() {
+        begin(); aim(); grab("down", 1); run(60)
+        mute = true; played = []; grab("up", 1, x: 9)
+        XCTAssertEqual(buttons, [1, 0])
+        XCTAssertTrue(h.answer(ack(seq - 1, 4))); XCTAssertTrue(h.answer(ack(seq, 4)))
+        XCTAssertEqual(got(s), ["busy"], "it was let go short of where he let go"); XCTAssertEqual(state["held"] as? Bool, false)
+        mute = false; played = []; run(300); XCTAssertEqual(buttons, [])
+        press(now - 5, x: 9, as: "tap"); run(100)
+        XCTAssertEqual(got(s), ["done"]); XCTAssertEqual(buttons, [0, 1, 0]); XCTAssertEqual(played.first.map { Array($0[3...5]) }, [0, 0, 10], "the lost move first, with the finger up")
+    }
+
+    func testARefusedTapThenTheLinkLostLeavesNothingBehind() {
+        begin(); aim(); code = 4; tap(); run(60); XCTAssertEqual(got(s), ["busy"])
+        code = 0; played = []; up = false; h.linkDropped(); run(300); XCTAssertFalse(h.on)
+        up = true; h.ping(hello(key)); run(300); XCTAssertEqual(buttons, [], "nothing of before the break")
+        begin("b"); XCTAssertTrue(h.on); aim("b"); played = []
+        tap("b"); run(60); XCTAssertEqual(got(s).last, "done"); XCTAssertEqual(buttons, [1, 0])
     }
 
     func testALineTooLongForTheRoadLosesItsNoteAndNotItself() {
