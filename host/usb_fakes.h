@@ -55,7 +55,7 @@ inline void usb_serial_jtag_ll_disable_intr_mask(uint32_t m) { intEna &= ~m; }
 inline uint32_t usb_serial_jtag_ll_get_intsts_mask() { return intRaw & intEna; }
 inline void usb_serial_jtag_ll_clr_intsts_mask(uint32_t m) { intRaw &= ~m; }
 inline int usb_serial_jtag_ll_txfifo_writable() { return !packetWaits; }
-inline void usb_serial_jtag_ll_txfifo_flush() { if (!fifo.empty()) packetWaits = true; }
+inline void usb_serial_jtag_ll_txfifo_flush() { packetWaits = true; }  // with nothing in it: an empty packet, which the Mac takes too
 inline uint32_t usb_serial_jtag_ll_write_txfifo(const uint8_t *p, uint32_t n)
 {
     if (packetWaits) return 0;
