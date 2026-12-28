@@ -753,8 +753,24 @@ struct HidSink {
     private var taken: UInt16?     // the last finger-down the watch answered 0
 
     mutating func push(_ outs: [HidOut], now: Int64) {
-        waiting += outs.map { Pending(out: $0, since: now) }
-        for o in outs where o.n > 0 { owed[o.n, default: (0, .done)].left += 1 }
+        for o in outs {
+            if o.n > 0 { owed[o.n, default: (0, .done)].left += 1 }
+            if !joined(o, now) { waiting.append(Pending(out: o, since: now)) }
+        }
+    }
+
+    /// Moves of one hold that wait together are one, to the newest place. His let-go takes the one before it into its own event: if
+    /// that move never goes, the drag fell short and is not done. True: `o` needs no frame of its own.
+    private mutating func joined(_ o: HidOut, _ now: Int64) -> Bool {
+        let up = o.cmd == .release && o.n > 0
+        guard up || (o.carry && o.cmd.touches), let i = waiting.lastIndex(where: { $0.out.cmd != .beat }),
+              waiting[i].out.carry, waiting[i].out.n == 0, case .point(let b, let x, let y, 0) = waiting[i].out.cmd, b != 0,
+              case .point(_, let dx, let dy, 0) = o.cmd else { return false }
+        let far = Int(Int16.max), nx = Int(x) + Int(dx), ny = Int(y) + Int(dy)
+        guard abs(nx) <= far, abs(ny) <= far else { return false }
+        waiting[i] = Pending(out: HidOut(cmd: .point(buttons: b, dx: Int16(nx), dy: Int16(ny), wheel: 0), at: o.at, n: o.n, carry: true), since: now)
+        if up { owed[o.n]?.left += 1 }
+        return !up
     }
 
     private mutating func settle(_ o: HidOut, _ got: Got) {
@@ -778,10 +794,12 @@ struct HidSink {
         with.forEach { settle($0.out, got) }
     }
 
-    /// Words go only behind a key that landed, and a finger goes down only when every move before it has.
+    /// Words go only behind a key that landed, a finger goes down only when every move before it has, and a held one moves only once
+    /// the watch has taken it: the watch plays any frame with the button down as a press. After 1,200 ms `pump` lets go instead.
     private func mustWait(_ o: HidOut, _ now: Int64) -> Bool {
         func flies(_ which: (HidOut) -> Bool) -> Bool { flying.values.contains { now - $0.since < tuning.pressMaxAgeMs && which($0.out) } }
         if case .type = o.cmd { return flies { $0.n == o.n } }
+        if o.cmd.touches, let d = downSeq, let f = flying[d] { return now - f.since <= tuning.holdGoneMs }
         return o.cmd.touches && downAt == nil && flies { $0.cmd.moves }
     }
 
@@ -805,7 +823,13 @@ struct HidSink {
         var busy = flying.values.filter { now - $0.since < tuning.pressMaxAgeMs }.count   // no answer in a second: not counted
         // a release is never dropped for its age or kept behind a full watch: the watch keeps a place for it
         while frames.count < max, let w = waiting.first, busy < Self.room || w.out.cmd == .release {
-            if mustWait(w.out, now) { break }
+            if mustWait(w.out, now) {
+                // a let-go he did not make himself (the session ended, his hand went quiet) waits for no move
+                guard w.out.cmd.touches, downAt != nil, let up = waiting.first(where: { $0.out.cmd == .release }), up.out.n == 0 else { break }
+                waiting.removeFirst()
+                settle(w.out, .late)
+                continue
+            }
             waiting.removeFirst()
             let age = now - w.out.at
             if w.out.cmd != .release, age > tuning.pressMaxAgeMs || (w.out.cmd.moves && age > tuning.moveMaxAgeMs) { fail(w.out, .late); continue }
