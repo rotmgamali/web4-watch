@@ -106,9 +106,6 @@ static void loopStep(LoopStep next)
     stepAt = now;
 }
 
-// The last boot's record, then a fresh one. reason: esp_reset_reason (1 power-on, 3 software, 4 panic, 5 interrupt
-// watchdog, 6 task watchdog, 7 other watchdog, 9 brownout, 11 USB). boots counts restarts since the last power-on.
-// A crash's step is kept until the next crash: the reset that opening the serial port makes (FAULTS 428) still shows it.
 // The last crash's core dump stays in flash until the next crash: said at every start, so a log opened later still has
 // it. Code addresses only, for addr2line with the ELF whose sha256 begins with `app`; never what memory held.
 static void crashDump()
@@ -122,6 +119,9 @@ static void crashDump()
                   (unsigned)s.exc_pc, (unsigned)s.ex_info.exc_cause, s.exc_bt_info.corrupted ? "yes" : "no", bt);
 }
 
+// The last boot's record, then a fresh one. reason: esp_reset_reason (1 power-on, 3 software, 4 panic, 5 interrupt
+// watchdog, 6 task watchdog, 7 other watchdog, 9 brownout, 11 USB). boots counts restarts since the last power-on.
+// A crash's step is kept until the next crash: the reset that opening the serial port makes (FAULTS 428) still shows it.
 static void bootRecord()
 {
     bool kept = stepMagic == STEP_MAGIC;
