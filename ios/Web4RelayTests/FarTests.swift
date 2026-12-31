@@ -201,9 +201,9 @@ final class FarRoadTests: XCTestCase {
 
         glasses.broken()
         XCTAssertTrue(until(3) { glasses.gone }, "a message that does not open ends the road")
+        let from = glasses.got.count   // now: the new road's first picture is there as soon as the road is
         lily.give(glasses.offer())
         XCTAssertTrue(until(10) { glasses.met }, "the next offer")
-        let from = glasses.got.count
         move(share, 1)
         XCTAssertGreaterThan(glasses.got.count - from, 5); XCTAssertEqual(glasses.got[from].key, true, "a new road starts with a whole picture")
 
