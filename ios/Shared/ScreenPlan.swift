@@ -101,6 +101,8 @@ struct RoadMeter {
     private var keyCame = false
     private let far: Bool                                               // through Lily's address: a longer trip, and an uneven one
     private var trips: [(at: Double, ms: Double)] = []                  // far: the ones of ten seconds that a later one has not beaten
+    private var first = Double.infinity                                 // far: when the first answer came
+    private var guessing: Bool { far && (trips.first?.at ?? -.infinity) < first }   // best is still the guess: what is over it is no queue
     private var shortest = Double.infinity, eased = 0                   // far: this second's shortest trip; seconds until a standing queue is eased again
 
     init(far: Bool = false) {
@@ -153,7 +155,7 @@ struct RoadMeter {
             let bits = Double(out[i].bytes) * 8
             kbps = max(kbps, min(top, Int(bits / max(trip, 1) * 0.8)))   // at least this fast
             if trip > best + RoadMeter.slack {                           // and no faster than this
-                wall = bits / (trip - best)
+                wall = guessing ? nil : bits / (trip - best)
                 kbps = max(RoadMeter.least, min(kbps, Int(bits / (trip - best) * 0.8)))
                 let was = step
                 shrinkToFit()
@@ -168,7 +170,7 @@ struct RoadMeter {
     /// The far road's best is the shortest trip of ten seconds; the first guess gives way two seconds after the first answer.
     private mutating func learn(_ trip: Double, key: Bool, at now: Double) {
         shortest = min(shortest, trip)
-        if trips.isEmpty { trips = [(now - 8000, best)] }
+        if trips.isEmpty { trips = [(now - 8000, best)]; first = now }
         if !key || trip < best {
             while let last = trips.last, last.ms >= trip { trips.removeLast() }
             trips.append((now, trip))
@@ -187,7 +189,7 @@ struct RoadMeter {
         let due = made + held
         let queued = far && shortest > best + 50
         if due >= 15, held * 10 > due || queued && eased == 0 {   // fewer is a screen that hardly moved: it says nothing about the road
-            if answered == 0 { bad = 0 } else if pardons > 0, quiet > best + 150 { pardons -= 1; bad = 0 } else if !keyCame {
+            if answered == 0 || guessing { bad = 0 } else if pardons > 0, quiet > best + 150 { pardons -= 1; bad = 0 } else if !keyCame {
                 wall = bad > 0 ? max(wall ?? 0, Double(kbps)) : Double(kbps)
                 kbps = max(RoadMeter.least, min(kbps, answered * 8 / 1250))
                 good = 0; eased = 3

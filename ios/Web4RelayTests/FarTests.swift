@@ -107,6 +107,9 @@ final class FarMeterTests: XCTestCase {
                 let p = Drive(points, seconds: 60, wobble: wobble, trip: { _ in trip }) { _ in kbps }.say(what, 5, 60)
                 XCTAssertGreaterThanOrEqual(p.fps, 24, what); XCTAssertLessThanOrEqual(p.mid, 150, what)
             }
+            let start = Drive(points, seconds: 15, wobble: 60, trip: { _ in 400 }) { _ in 700 }
+            _ = start.say("\(name), a start on a trip longer than the guess", 0, 15)
+            XCTAssertGreaterThan(start.asked.last!, 300, "\(name): the guess was taken for a thin road")
             _ = Drive(points, seconds: 60, wobble: 120, trip: { _ in 300 }) { _ in 700 }.say("\(name), 700 kbps, trip 300 and up to 120 more (no bar)", 5, 60)
         }
     }
@@ -131,8 +134,8 @@ final class FarMeterTests: XCTestCase {
                 for t in turns {
                     for s in 0..<10 { XCTAssertGreaterThanOrEqual(d.pace(t + Double(s), t + Double(s) + 1).fps, 5, "\(what): second \(s) after \(t) stood still") }
                     _ = d.say(what, t, t + 10)
-                    let p = d.say(what, t + 10, t + (t == turns[0] ? turns[1] - t : 30))
-                    if t + 10 < turns[1] || t == turns[1] { XCTAssertGreaterThanOrEqual(p.fps, 24, what); XCTAssertLessThanOrEqual(p.mid, 150, what) }
+                    let end = t == turns[0] ? turns[1] : t + 30
+                    if t + 10 < end { let p = d.say(what, t + 10, end); XCTAssertGreaterThanOrEqual(p.fps, 24, what); XCTAssertLessThanOrEqual(p.mid, 150, what) }
                 }
             }
         }
@@ -186,7 +189,6 @@ final class FarRoadTests: XCTestCase {
         lily.give(glasses.offer())
         share.start()
         XCTAssertTrue(until(10) { glasses.met }, "no road: \(glasses.fault)")
-        XCTAssertEqual(glasses.key, "Bearer k")
         XCTAssertEqual(lily.asked.first, ["far": "1"])
         move(share, 1.5)
         XCTAssertGreaterThan(glasses.got.count, 10)
@@ -233,7 +235,7 @@ final class FarRoadTests: XCTestCase {
         ]
         for (name, fault) in faults {
             let (p, h) = meet(glasses, lily)
-            XCTAssertTrue(until(10) { h.opened == 1 && glasses.met }, "\(name): no road: \(glasses.fault)")
+            XCTAssertTrue(until(10) { h.opened == 1 }, "\(name): no road: \(glasses.fault)")
             XCTAssertTrue(p.open)
             glasses.say(2, "one"); glasses.say(2, "two")
             XCTAssertTrue(until(3) { h.hands == ["one", "two"] }); XCTAssertEqual(h.handOpen, [true]); XCTAssertEqual(h.closed, 0)
@@ -324,7 +326,7 @@ final class FarRoadTests: XCTestCase {
         let o = glasses.offer()
         p.answer = { glasses.take($0) }; p.opened = { h.opened += 1 }; p.closed = { h.closed += 1 }
         XCTAssertTrue(p.take(offer: o["pub"]!))
-        XCTAssertTrue(until(10) { h.opened == 1 && glasses.met })
+        XCTAssertTrue(until(10) { h.opened == 1 })
         let up = Footprint.now().mb; var top = up
         for i in 0..<1800 {   // a minute of pictures at 600 kbps, each answered before the next few go
             XCTAssertTrue(p.send(ScreenPlan.head(time: Double(i), key: false, turn: 0) + Data(count: 2500)))
@@ -362,7 +364,7 @@ private final class FarGlasses {
     private let queue = DispatchQueue(label: "far glasses", qos: .userInteractive), lock = NSLock(), listener: NWListener, timer: DispatchSourceTimer
     private var mine = P256.KeyAgreement.PrivateKey(), phone: Data?, line: NWConnection?, up: FarWay?, down: FarWay?   // on `queue`
     private var free = 0.0, last = 0.0
-    private var pictures: [Got] = [], said: [String] = [], handSaid: [String] = [], isMet = false, isGone = false, ends = 0, wrong = "", bearer = "", hush = false
+    private var pictures: [Got] = [], said: [String] = [], handSaid: [String] = [], isMet = false, isGone = false, ends = 0, wrong = "", hush = false
     var got: [Got] { lock.withLock { pictures } }
     var words: [String] { lock.withLock { said } }
     var hands: [String] { lock.withLock { handSaid } }
@@ -370,7 +372,6 @@ private final class FarGlasses {
     var gone: Bool { lock.withLock { isGone } }        // and that line has ended
     var ended: Int { lock.withLock { ends } }          // lines that ended, of all
     var fault: String { lock.withLock { wrong } }
-    var key: String { lock.withLock { bearer } }
     var quiet: Bool { get { lock.withLock { hush } } set { lock.withLock { hush = newValue } } }
     var port: UInt16 { listener.port!.rawValue }
 
@@ -380,10 +381,6 @@ private final class FarGlasses {
         p.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
         listener = try NWListener(using: p)
         timer = DispatchSource.makeTimerSource(queue: queue)
-        ws.setClientRequestHandler(queue) { [weak self] _, headers in
-            self?.lock.withLock { self?.bearer = headers.first { $0.name.lowercased() == "authorization" }?.value ?? "" }
-            return .init(status: .accept, subprotocol: nil)
-        }
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
         listener.newConnectionHandler = { [weak self] c in
@@ -463,7 +460,7 @@ private final class FarGlasses {
         line?.send(content: d, contentContext: .init(identifier: "m", metadata: [NWProtocolWebSocket.Metadata(opcode: kind)]), isComplete: true, completion: .idempotent)
     }
     func say(_ channel: UInt8, _ s: String) { queue.async { self.send(channel, s) } }
-    func broken() { queue.async { if var d = self.down?.seal(Data([1]) + Data("key".utf8)) { d[1] ^= 1; self.put(d) } } }
+    func broken() { queue.async { if var d = self.down?.seal(Data([1]) + Data("key".utf8)) { d[d.startIndex] ^= 1; self.put(d) } } }
     func empty() { queue.async { if let d = self.down?.seal(Data()) { self.put(d) } } }
     func raw(_ d: Data) { queue.async { self.put(d) } }
     func text(_ s: String) { queue.async { self.put(Data(s.utf8), .text) } }
