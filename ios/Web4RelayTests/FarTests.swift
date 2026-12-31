@@ -55,6 +55,10 @@ final class FarSealTests: XCTestCase {
         defer { line.close() }
         XCTAssertEqual(t.originalRequest?.url?.absoluteString, "wss://lily.invalid:8443/phone/road?id=a-b_c")
         XCTAssertEqual(t.originalRequest?.value(forHTTPHeaderField: "Authorization"), "Bearer k")
+        for no in ["http://lily.invalid", "ws://lily.invalid", "wss://lily.invalid", "https:lily.invalid", "lily.invalid", ""] {
+            let bare = LilyLine(address: no, key: "k"); defer { bare.close() }
+            XCTAssertNil(bare.road("1"), "the key goes nowhere but by https: \(no)")
+        }
     }
 }
 
@@ -63,8 +67,8 @@ final class FarMeterTests: XCTestCase {
     /// ScreenTests' Drive on a far road: the trip may change too, and `late` is how much later than half the trip a picture came.
     private struct Drive {
         var late: [(at: Double, ms: Double)] = [], sizes: [Double] = [], keys = 0, asked: [Int] = [], best: [Double] = []
-        init(_ points: Double, seconds: Int, wobble: Double, trip: (Double) -> Double, road: (Double) -> Double) {
-            var meter = RoadMeter(far: true), beat = ScreenBeat(), free = 0.0, dice: UInt32 = 7, size = 0.0, lastAnswer = 0.0
+        init(_ points: Double, seconds: Int, wobble: Double, dice first: UInt32 = 7, trip: (Double) -> Double, road: (Double) -> Double) {
+            var meter = RoadMeter(far: true), beat = ScreenBeat(), free = 0.0, dice = first, size = 0.0, lastAnswer = 0.0
             var answers: [(at: Double, time: Double)] = []
             func roll() -> Double { dice = dice &* 1_664_525 &+ 1_013_904_223; return Double(dice >> 8) / Double(1 << 24) }
             for i in 0..<seconds * 60 {
@@ -138,6 +142,66 @@ final class FarMeterTests: XCTestCase {
                     if t + 10 < end { let p = d.say(what, t + 10, end); XCTAssertGreaterThanOrEqual(p.fps, 24, what); XCTAssertLessThanOrEqual(p.mid, 150, what) }
                 }
             }
+        }
+    }
+
+    /// Late is not thin: on roads that carry 1500 kbps, answers that come late only because the road is uneven, or stands still for a
+    /// moment, cost neither the rate nor the size. Five minutes each, from second 10 on, on three throws of the dice.
+    func testAnUnevenRoadKeepsItsPicture() {
+        let still = { (every: Double) in { (t: Double) in t.truncatingRemainder(dividingBy: every) < 300 ? 0.0 : 1500 } }
+        let roads: [(what: String, trip: Double, wobble: Double, road: (Double) -> Double, fps: Double, asked: Int, full: Double)] = [
+            ("trip 200 and up to 150 more", 200, 150, { _ in 1500 }, 24, 400, 0.9),
+            ("trip 200 and up to 40 more, still for 300 ms every second", 200, 40, still(1000), 18, 350, 0.8),
+            ("trip 200 and up to 40 more, still for 300 ms every 2 s", 200, 40, still(2000), 18, 350, 0.8),
+            ("trip 150 and up to 250 more", 150, 250, { _ in 1500 }, 20, 250, 0.8),
+        ]
+        for r in roads {
+            for (name, points) in sizes {
+                for dice: UInt32 in [7, 11, 99] {
+                    let what = "\(name), \(r.what), dice \(dice)", d = Drive(points, seconds: 300, wobble: r.wobble, dice: dice, trip: { _ in r.trip }, road: r.road)
+                    let p = d.say(what, 10, 300), full = Double(d.sizes[10...].filter { $0 == 1 }.count) / Double(d.sizes.count - 10)
+                    print(String(format: "FAR: full size %.0f%% of the time", full * 100))
+                    XCTAssertGreaterThanOrEqual(p.fps, r.fps, what); XCTAssertGreaterThanOrEqual(d.asked.last!, r.asked, what); XCTAssertGreaterThanOrEqual(full, r.full, what)
+                    XCTAssertLessThanOrEqual(p.mid, 250, what)
+                    XCTAssertLessThanOrEqual(d.pace(240, 300).mid, d.pace(10, 70).mid + 30, "\(what): a queue that grows")
+                }
+            }
+        }
+    }
+
+    /// The same patience may not hide a road that really thins: 700 to 300 kbps after a minute, followed within three seconds.
+    func testAnUnevenRoadThatThinsIsFollowed() {
+        let still = { (t: Double) in t.truncatingRemainder(dividingBy: 2000) < 300 }
+        for (what, trip, wobble, stills) in [("trip 300 and up to 60 more", 300.0, 60.0, false), ("trip 200 and up to 150 more", 200, 150, false), ("trip 150 and up to 250 more", 150, 250, false), ("trip 200 and up to 40 more, still for 300 ms every 2 s", 200, 40, true)] {
+            for (name, points) in sizes {
+                for dice: UInt32 in [7, 11] {
+                    let d = Drive(points, seconds: 120, wobble: wobble, dice: dice, trip: { _ in trip }) { stills && still($0) ? 0 : $0 < 60_000 ? 700 : 300 }
+                    let all = "\(name), \(what), 700 to 300 kbps, dice \(dice)", p = d.say(all, 63, 120)
+                    print("FAR: asked before and in the five seconds after: \(d.asked[59...64])")
+                    XCTAssertLessThanOrEqual(d.asked[60...62].min()!, 330, all)   // what was asked after the first, second and third second
+                    XCTAssertGreaterThanOrEqual(p.fps, 20, all); XCTAssertLessThanOrEqual(p.mid, 250, all)
+                    for s in 60..<70 { XCTAssertGreaterThan(d.pace(Double(s), Double(s) + 1).fps, 0, "\(all): second \(s) stood still") }
+                }
+            }
+        }
+    }
+
+    /// How late an answer may be follows the unevenness of the last ten seconds, up to 250 ms, and only on a far road.
+    func testTheSlackFollowsTheUnevenness() {
+        for (far, wobble, slack) in [(true, 40.0, 100.0), (true, 160, 200), (true, 900, 250), (false, 160, 100)] {
+            var r = RoadMeter(far: far), t = 0.0
+            func drive(_ wobble: Double, _ seconds: Int) {
+                for _ in 0..<seconds {
+                    for i in 0..<20 { t += 50; r.sent(t, bytes: 500, key: false, at: t); r.got(t, at: t + (i % 10 == 0 ? 200 + wobble : 200)) }
+                    _ = r.second()
+                }
+            }
+            drive(wobble, 12)
+            t += 2000; r.sent(t, bytes: 500, key: false, at: t)
+            XCTAssertTrue(r.clear(at: t + r.best + slack - 1), "\(far) \(wobble)"); XCTAssertFalse(r.clear(at: t + r.best + slack + 1), "\(far) \(wobble)")
+            r.got(t, at: t + 200); drive(0, 11)
+            r.sent(t + 50, bytes: 500, key: false, at: t + 50)
+            XCTAssertFalse(r.clear(at: t + 50 + r.best + 101), "an even road takes it back")
         }
     }
 
@@ -275,15 +339,44 @@ final class FarRoadTests: XCTestCase {
         XCTAssertTrue(until(9) { h.closed == 1 })
         XCTAssertEqual(Date().timeIntervalSince(from), 6, accuracy: 1.2); XCTAssertFalse(p.open)
         glasses.quiet = false; glasses.silent = true   // the line opens and nobody ever speaks
-        let (r, never) = meet(glasses, lily), start = Date()
-        XCTAssertTrue(until(9) { never.closed == 1 }); XCTAssertEqual(Date().timeIntervalSince(start), 6, accuracy: 1.2); XCTAssertEqual(never.opened, 0); XCTAssertFalse(r.open)
+        let (r, never) = meet(glasses, lily), start = Date()   // the first word has longer: both lines and the answer come before it
+        XCTAssertTrue(until(18) { never.closed == 1 }); XCTAssertEqual(Date().timeIntervalSince(start), 15, accuracy: 1.2); XCTAssertEqual(never.opened, 0); XCTAssertFalse(r.open)
+    }
+
+    /// The glasses' first word comes later than six seconds: the road opens all the same, and from then on six seconds count.
+    func testALateFirstWordStillOpensIt() throws {
+        let glasses = try FarGlasses(), lily = FarLily(glasses)
+        defer { lily.close(); glasses.close() }
+        glasses.silent = true
+        let (p, h) = meet(glasses, lily)
+        RunLoop.main.run(until: Date().addingTimeInterval(8)); XCTAssertEqual(h.all, 0)
+        glasses.silent = false
+        XCTAssertTrue(until(2) { h.opened == 1 }); XCTAssertTrue(p.open)
+        glasses.quiet = true; let from = Date()
+        XCTAssertTrue(until(9) { h.closed == 1 }); XCTAssertEqual(Date().timeIntervalSince(from), 6, accuracy: 1.2)
+    }
+
+    /// Lily asked for a far road once in this broadcast: when she is gone, it waits the longer time. (Without that, ScreenTests.)
+    func testAfterAFarMeetingItWaitsLongerForLily() throws {
+        let glasses = try FarGlasses(), lily = FarLily(glasses), share = ScreenShare(line: lily), said = expectation(description: "Lily gone")
+        defer { share.stop(); glasses.close() }
+        share.ceiling = .infinity; share.patience = 500; share.farPatience = 5000   // it asks again every 3 s
+        XCTAssertEqual(ScreenShare(line: lily).farPatience, 600_000)
+        var ended: Date?
+        share.ended = { XCTAssertTrue($0.contains("could not be reached for ten minutes"), $0); ended = Date(); said.fulfill() }
+        lily.give(glasses.offer()); share.start()
+        XCTAssertTrue(until(10) { glasses.met }, "no road: \(glasses.fault)")
+        let from = Date()
+        lily.vanish(); glasses.hangUp()
+        wait(for: [said], timeout: 15)
+        XCTAssertGreaterThan(try XCTUnwrap(ended).timeIntervalSince(from), 4.5)
     }
 
     /// Lily's address sends the app elsewhere: the key stays, and the road ends.
     func testTheKeyFollowsNoRedirect() throws {
         let other = try Door { _ in "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n" }
         let first = try Door { _ in "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(other.port)/phone/road?id=1\r\nContent-Length: 0\r\n\r\n" }
-        let line = LilyLine(address: "http://127.0.0.1:\(first.port)", key: "k"), h = Heard()
+        let line = BareLily(first.port), h = Heard()
         defer { line.close(); first.close(); other.close() }
         let p = FarPeer(queue: .main) { line.road("1") }
         p.closed = { h.closed += 1 }
@@ -338,12 +431,24 @@ final class FarRoadTests: XCTestCase {
     }
 }
 
-/// Lily's doors: the app's own line with the introduction made up; the road's socket and its key are the real ones.
-private final class FarLily: LilyLine {
+/// Lily on loopback, where no door has a lock: `road` itself takes only https. The socket, its key and the redirects are the app's own.
+private class BareLily: LilyLine {
+    private let port: UInt16
+    init(_ port: UInt16) { self.port = port; super.init(address: "http://127.0.0.1:\(port)", key: "k") }
+    override func road(_ id: String) -> URLSessionWebSocketTask? { socket("ws://127.0.0.1:\(port)", id) }
+}
+
+/// Lily's doors: the app's own line with the introduction made up.
+private final class FarLily: BareLily {
     private let glasses: FarGlasses, lock = NSLock()
-    private var offer: [String: String]?, waiting: ((Int?, [String: Any]) -> Void)?, bodies: [[String: String]] = []
+    private var offer: [String: String]?, waiting: ((Int?, [String: Any]) -> Void)?, bodies: [[String: String]] = [], away = false
     var asked: [[String: String]] { lock.withLock { bodies } }
-    init(_ g: FarGlasses) { glasses = g; super.init(address: "http://127.0.0.1:\(g.port)", key: "k") }
+    init(_ g: FarGlasses) { glasses = g; super.init(g.port) }
+    /// She cannot be reached from now on.
+    func vanish() {
+        let ask: ((Int?, [String: Any]) -> Void)? = lock.withLock { away = true; let w = waiting; waiting = nil; return w }
+        ask?(nil, [:])
+    }
     func give(_ o: [String: String]) {
         let ask: ((Int?, [String: Any]) -> Void)? = lock.withLock { let w = waiting; waiting = nil; if w == nil { offer = o }; return w }
         ask?(200, o)
@@ -351,6 +456,7 @@ private final class FarLily: LilyLine {
     override func post(_ path: String, _ body: [String: String], done: @escaping (Int?, [String: Any]) -> Void) {
         if path == "/phone/answer" { XCTAssertEqual(body["sdp"], "far"); XCTAssertEqual(body["id"], "1"); glasses.take(body["pub"] ?? "") }
         guard path == "/phone/wait" else { return }
+        if lock.withLock({ away }) { return done(nil, [:]) }
         let o: [String: String]? = lock.withLock { bodies.append(body); let o = offer; offer = nil; if o == nil { waiting = done }; return o }
         if let o { done(200, o) }
     }
