@@ -7,6 +7,7 @@ import QuartzCore
 final class ScreenShare {
     var ended: ((String) -> Void)?   // the broadcast must stop, and why, in words for him
     var patience = 60_000.0          // ms without Lily, while no glasses watch, before it stops
+    var farPatience = 600_000.0      // the same once Lily has asked for a far road: a lift or a walk without signal is ordinary, and only the phone in his hand starts it again
     var ceiling = 40.0               // MB; iOS ends the extension at about 50 without a word
     var roadPass: () -> RoadPass? = { RoadPass.store.read(RoadPass.self) }   // where the app listens for his hand
     private let queue = DispatchQueue(label: "web4.screen", qos: .userInteractive)
@@ -19,6 +20,7 @@ final class ScreenShare {
     private var size = ScreenSize.middle, wantKey = true, eased = false, reached = 0.0   // when Lily last answered
     private var road = RoadMeter(), beat = ScreenBeat(), lastSecond = 0.0, lastTime = 0.0
     private var made = 0, skipped = 0, bytes = 0
+    private var wentFar = false   // Lily asked for a far road in this broadcast
 
     init(line: LilyLine) {
         self.line = line
@@ -44,8 +46,8 @@ final class ScreenShare {
                 switch heard {
                 case .offer(let o): self.meet(o); self.listen()
                 case .nothing: self.listen()
-                case .unreached where self.peer?.open != true && ScreenShare.now() - self.reached >= self.patience:
-                    self.finish("Lily could not be reached for a minute, so your screen is no longer shared. If her web address changed, open Web4 Relay, press Disconnect from Lily and connect again.")
+                case .unreached where self.peer?.open != true && ScreenShare.now() - self.reached >= (self.wentFar ? self.farPatience : self.patience):
+                    self.finish("Lily could not be reached for \(self.wentFar ? "ten minutes" : "a minute"), so your screen is no longer shared. If her web address changed, open Web4 Relay, press Disconnect from Lily and connect again.")
                 case .unreached: self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in self?.listen() }
                 case .forgotten: self.finish("Lily no longer knows this phone. Open Web4 Relay, press Disconnect from Lily and connect again.")
                 }
@@ -55,6 +57,7 @@ final class ScreenShare {
 
     private func meet(_ o: LilyLine.Offer) {
         leave()
+        if o.pub != nil { wentFar = true }
         let p: Peer = o.pub == nil ? LensPeer(queue: queue) : FarPeer(queue: queue) { [line] in line.road(o.id) }
         p.answer = { [weak self] said in self?.line.post("/phone/answer", o.pub == nil ? ["id": o.id, "sdp": said] : ["id": o.id, "sdp": "far", "pub": said]) { _, _ in } }
         p.opened = { [weak self] in self?.begin() }

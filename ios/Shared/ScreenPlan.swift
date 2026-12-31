@@ -82,7 +82,8 @@ enum LensWord: Equatable {
 
 /// Is the road free for one more picture, how many bits may it have, and how large may it be. The library counts a byte as gone
 /// once it is in its own megabyte of buffer (20 s at 400 kbps), so its count cannot keep pictures from queueing: the lens says
-/// "a <time>" for each picture it gets, and one is made only while the oldest unanswered one is no more than 100 ms over the best trip.
+/// "a <time>" for each picture it gets, and one is made only while the oldest unanswered one is no more than 100 ms over the best trip
+/// (on a far road up to 250, by how uneven it was lately).
 /// Frame rate before sharpness: on a thin road first fewer bits, then smaller pictures, which the lens draws as large as before.
 struct RoadMeter {
     static let slack = 100.0, least = 100, most = 600, shrinks = [1, 0.75, 0.5]
@@ -103,7 +104,8 @@ struct RoadMeter {
     private var trips: [(at: Double, ms: Double)] = []                  // far: the ones of ten seconds that a later one has not beaten
     private var first = Double.infinity                                 // far: when the first answer came
     private var guessing: Bool { far && (trips.first?.at ?? -.infinity) < first }   // best is still the guess: what is over it is no queue
-    private var shortest = Double.infinity, eased = 0                   // far: this second's shortest trip; seconds until a standing queue is eased again
+    private var lately: [Double] = [], eased = 0                       // far: this second's trips; seconds until a standing queue is eased again
+    private var spreads: [Double] = [], uneven = 0.0                    // far: how far apart the trips of each of the last ten seconds lay; the slack that needs beyond `slack`
 
     init(far: Bool = false) {
         self.far = far
@@ -130,7 +132,7 @@ struct RoadMeter {
 
     func clear(at now: Double) -> Bool {
         guard let first = out.first else { return true }
-        return now - first.sent < best + RoadMeter.slack
+        return now - first.sent < best + uneven + RoadMeter.slack
     }
 
     mutating func sent(_ time: Double, bytes: Int, key: Bool, at now: Double) { out.append((time, now, bytes, key)); made += 1 }
@@ -154,9 +156,10 @@ struct RoadMeter {
             keyCame = true
             let bits = Double(out[i].bytes) * 8
             kbps = max(kbps, min(top, Int(bits / max(trip, 1) * 0.8)))   // at least this fast
-            if trip > best + RoadMeter.slack {                           // and no faster than this
-                wall = guessing ? nil : bits / (trip - best)
-                kbps = max(RoadMeter.least, min(kbps, Int(bits / (trip - best) * 0.8)))
+            let base = best + uneven
+            if trip > base + RoadMeter.slack {                           // and no faster than this
+                wall = guessing ? nil : bits / (trip - base)
+                kbps = max(RoadMeter.least, min(kbps, Int(bits / (trip - base) * 0.8)))
                 let was = step
                 shrinkToFit()
                 if step > was { failed() }
@@ -170,7 +173,7 @@ struct RoadMeter {
     /// The far road's best is the shortest trip of ten seconds; the first guess gives way two seconds after the first answer.
     private mutating func learn(_ trip: Double, key: Bool, at now: Double) {
         let guessed = guessing
-        shortest = min(shortest, trip)
+        lately.append(trip)
         if trips.isEmpty { trips = [(now - 8000, best)]; first = now }
         if !key || trip < best {
             while let last = trips.last, last.ms >= trip { trips.removeLast() }
@@ -185,13 +188,16 @@ struct RoadMeter {
     /// seconds under 24 pictures: a smaller size whatever the sum says. None held: a little more, by a hair near the rate that last failed.
     /// A silence means the road was shut, not thin, and changes nothing; but only two such seconds in a row in which something did
     /// arrive, for on a very thin road every picture is a silence. Nor does the second in which a key picture arrived: that was its size.
-    /// On a far road a queue may stand without holding many: a second whose shortest trip was well over the best asks for less too, so
-    /// that the queue drains and is not learned as the road; every third second at most, for a road that became longer looks the same.
+    /// On a far road a picture is also held because its road is uneven, so there only a second with a queue in it is thin, and one without may
+    /// grow. A queue: the shortest trip or the middle one well over the best, or a third held once the unevenness is known. Few held: it asks
+    /// for less every third second at most, for a road that became longer looks the same.
     mutating func second() -> Int {
         let due = made + held
-        let queued = far && shortest > best + 50
-        if due >= 15, held * 10 > due || queued && eased == 0 {   // fewer is a screen that hardly moved: it says nothing about the road
-            if answered == 0 || guessing { bad = 0 } else if pardons > 0, quiet > best + 150 { pardons -= 1; bad = 0 } else if !keyCame {
+        let sorted = lately.sorted(), slack = RoadMeter.slack + uneven
+        var queued = far && spreads.count > 2 && held * 3 > due
+        if let shortest = sorted.first, shortest > best + slack / 2 || sorted[sorted.count / 2] > best + slack { queued = true }   // none on the direct road
+        if due >= 15, held * 10 > due ? !far || queued : queued && eased == 0 {   // fewer is a screen that hardly moved: it says nothing about the road
+            if answered == 0 || guessing { bad = 0 } else if pardons > 0, quiet > best + uneven + 150 { pardons -= 1; bad = 0 } else if !keyCame {
                 wall = bad > 0 ? max(wall ?? 0, Double(kbps)) : Double(kbps)
                 kbps = max(RoadMeter.least, min(kbps, answered * 8 / 1250))
                 good = 0; eased = 3
@@ -201,7 +207,7 @@ struct RoadMeter {
                 if bad >= 2, step < RoadMeter.shrinks.count - 1 { step += 1; bad = 0 }
                 if step > was { failed() }
             }
-        } else if held == 0, made > 10, !queued {
+        } else if far ? !queued : held == 0, made > 10 {
             let near = wall.map { ($0 * 0.85..<$0 * 1.15).contains(Double(kbps)) } ?? false
             kbps = min(top, kbps + (near ? 4 : max(10, kbps / (wall == nil ? 8 : 16))))
             good += 1
@@ -210,7 +216,11 @@ struct RoadMeter {
             if grew, good >= 10 { grew = false; wait = 5 }   // the larger size held
             if step > 0, good >= wait, Double(kbps) >= 1.2 * need(step - 1) { step -= 1; good = 0; grew = true }
         }
-        made = 0; held = 0; answered = 0; quiet = 0; keyCame = false; shortest = .infinity; eased = max(0, eased - 1)
+        if made > 10, sorted.count > 1 {   // the slack follows the worse of the last ten seconds, not the worst; up to 250 ms in all
+            spreads = spreads.suffix(9) + [sorted.last! - sorted[0]]
+            if spreads.count > 2 { uneven = min(150, max(0, spreads.sorted()[spreads.count * 7 / 10] * 1.25 - RoadMeter.slack)) }
+        }
+        made = 0; held = 0; answered = 0; quiet = 0; keyCame = false; lately = []; eased = max(0, eased - 1)
         return kbps
     }
 }

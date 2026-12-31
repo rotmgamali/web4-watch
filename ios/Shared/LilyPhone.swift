@@ -94,9 +94,14 @@ class LilyLine: NSObject, URLSessionTaskDelegate {
         return sdp.hasPrefix("v=0") ? .offer(Offer(id: id, sdp: sdp)) : .nothing
     }
 
-    /// The phone's end of the far road, at the same address with the same key (and no redirect, below). Not yet started.
+    /// The phone's end of the far road, at the same address with the same key (and no redirect, below). Not yet started. Only https, as wss.
     func road(_ id: String) -> URLSessionWebSocketTask? {
-        guard var u = URLComponents(string: "ws" + address.dropFirst(4) + "/phone/road") else { return nil }   // https is wss
+        address.hasPrefix("https://") ? socket("wss" + address.dropFirst(5), id) : nil
+    }
+
+    /// Apart from `road` for the tests, whose doors on loopback have no lock.
+    final func socket(_ base: String, _ id: String) -> URLSessionWebSocketTask? {
+        guard var u = URLComponents(string: base + "/phone/road") else { return nil }
         u.queryItems = [URLQueryItem(name: "id", value: id)]
         guard let url = u.url else { return nil }
         var r = URLRequest(url: url)

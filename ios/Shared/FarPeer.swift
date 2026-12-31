@@ -45,7 +45,7 @@ final class FarPeer: Peer {
     var handOpen: ((Bool) -> Void)?
     private(set) var open = false
     private static let pictures: UInt8 = 0, words: UInt8 = 1, hands: UInt8 = 2
-    private static let silence = 6.0    // seconds without a message from the glasses, which speak four times a second
+    private static let first = 15.0, silence = 6.0   // seconds for the first message, both lines and the answer; then without one: the glasses speak four times a second
     private let queue: DispatchQueue, road: () -> URLSessionWebSocketTask?
     private var line: URLSessionWebSocketTask?, timer: DispatchSourceTimer?, handIsOpen = false
     private var toGlasses: FarWay?, toPhone: FarWay?
@@ -61,7 +61,7 @@ final class FarPeer: Peer {
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.setEventHandler { [weak self] in self?.lost() }
         timer = t
-        wait()
+        wait(FarPeer.first)
         t.resume()
         line.resume()
         next(line)
@@ -69,7 +69,7 @@ final class FarPeer: Peer {
         return true
     }
 
-    private func wait() { timer?.schedule(deadline: .now() + FarPeer.silence, leeway: .milliseconds(100)) }
+    private func wait(_ seconds: Double) { timer?.schedule(deadline: .now() + seconds, leeway: .milliseconds(100)) }
 
     private func next(_ line: URLSessionWebSocketTask) {
         line.receive { [weak self] r in
@@ -77,7 +77,7 @@ final class FarPeer: Peer {
             self.queue.async { [weak self] in
                 guard let self, self.line != nil else { return }
                 guard case .success(.data(let sealed)) = r, let plain = self.toPhone?.open(sealed), let channel = plain.first, channel <= FarPeer.hands else { return self.lost() }
-                self.wait()
+                self.wait(FarPeer.silence)
                 self.next(line)
                 if !self.open { self.open = true; self.opened?() }
                 self.hear(channel, plain.dropFirst())
