@@ -1,0 +1,51 @@
+{
+ "about": "a made-up meeting; keys for tests only",
+ "glasses": {
+  "d": "78037c697ed58779c940652767d83538e27722cbca259dbb46eb88a8cdfacd64",
+  "pub": "0410f48c21a25c6417758db9de9c3ba7393b1209640f6d5846da8b4081e2d5385259961db21cc4dbeb29cc23717623586ba60212ceda4adf5d493c26372ea3b5fd"
+ },
+ "phone": {
+  "d": "6fb278fc49e76687d8f6e15c0475c7883647c7f6fa8e37c1b90c49548b6e04cc",
+  "pub": "043d7085569439f058180c04879c9a76e55a7a332589736e90288c111b3b58e4fcc24c0d13e93b77536084b06fbde55aa954fbcc1b4a37081762112efb243eb1a8"
+ },
+ "toPhone": "3d80390b307ea5e23cb8ac3f7606c602f02a55706801ce6c3dc0951d27aa79d0",
+ "toGlasses": "73d639d910ee4e28f5ec23e6692569a7cfd31c5fa5fbab74763af35d2953498f",
+ "messages": [
+  {
+   "way": "toPhone",
+   "n": 0,
+   "plain": "0173697a65206d6964646c65",
+   "sealed": "66325c81dfbe1d4dbd5942d0406be29c4e78ab222999ca43b0df1302"
+  },
+  {
+   "way": "toPhone",
+   "n": 1,
+   "plain": "027b2276223a312c226b223a226563686f222c2265223a343239357d",
+   "sealed": "2fd75875ac27ab1c4d6164a49d74efd43b2e8d437cbdf137e9e6475701fd2555832a5e409b34406801bff4e5"
+  },
+  {
+   "way": "toPhone",
+   "n": 2,
+   "plain": "01313233342e35",
+   "sealed": "eca434a2f21e54449dec088f9ee61652f6c3389737322b"
+  },
+  {
+   "way": "toGlasses",
+   "n": 0,
+   "plain": "01313233342e352037373030312e3235",
+   "sealed": "b1a17ba2b5d84a62408dabc4cddf7a8260e0afed0b4ffcf33b2ea872ab550d86"
+  },
+  {
+   "way": "toGlasses",
+   "n": 1,
+   "plain": "0040f3a5c0000000000100000001674200",
+   "sealed": "eb4a4f91d5aab94f7d942718f5145e3a26d7536827c3760c43f0e1ab4e123495e1"
+  },
+  {
+   "way": "toGlasses",
+   "n": 2,
+   "plain": "027b226b223a226563686f222c2265223a343239352c2270223a353030303732317d",
+   "sealed": "52a2ae3af491d16fe716696e8279783e35307781d7fe103c9991e3c6b4e4e23fe3c4fdcb19fbcb47ca2b1e43bc56850b5bab"
+  }
+ ]
+}
