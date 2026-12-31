@@ -169,6 +169,7 @@ struct RoadMeter {
 
     /// The far road's best is the shortest trip of ten seconds; the first guess gives way two seconds after the first answer.
     private mutating func learn(_ trip: Double, key: Bool, at now: Double) {
+        let guessed = guessing
         shortest = min(shortest, trip)
         if trips.isEmpty { trips = [(now - 8000, best)]; first = now }
         if !key || trip < best {
@@ -177,6 +178,7 @@ struct RoadMeter {
         }
         while trips.count > 1, trips[0].at < now - 10_000 { trips.removeFirst() }
         best = trips[0].ms
+        if guessed, !guessing { held = 0 }   // the guess held those, not the road
     }
 
     /// Once a second. Pictures held: ask for a little less than what the lens really got, and a size that rate can carry; two such
