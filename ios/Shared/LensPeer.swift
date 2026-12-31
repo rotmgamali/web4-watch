@@ -1,11 +1,28 @@
 import CRtc
 import Foundation
 
+/// One pair of glasses at the other end, by whichever road. `take` starts it with what their offer says. Every callback comes on the
+/// owner's queue, none after `close`.
+protocol Peer: AnyObject {
+    var answer: ((String) -> Void)? { get set }
+    var opened: (() -> Void)? { get set }
+    var word: ((String) -> Void)? { get set }
+    var closed: (() -> Void)? { get set }
+    var hand: ((String) -> Void)? { get set }
+    var handOpen: ((Bool) -> Void)? { get set }
+    var open: Bool { get }
+    func take(offer: String) -> Bool
+    func send(_ d: Data) -> Bool
+    func send(_ s: String)
+    func sendHand(_ s: String)
+    func close()
+}
+
 /// One pair of glasses at the other end (libdatachannel): `pictures`, and beside it `hand`, his gestures and words, if the page has it.
 /// Direct roads only: no relay, no outside server.
 /// Its callbacks come on the library's threads and only ever hop to `queue`; deleting it waits for them, so it is
 /// deleted from `queue` and its raw pointer cannot outlive it.
-final class LensPeer {
+final class LensPeer: Peer {
     var answer: ((String) -> Void)?
     var opened: (() -> Void)?
     var word: ((String) -> Void)?

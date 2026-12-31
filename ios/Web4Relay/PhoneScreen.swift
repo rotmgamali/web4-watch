@@ -105,7 +105,7 @@ struct PhoneScreenSection: View {
         } header: {
             Text("My screen on my glasses")
         } footer: {
-            Text("Press the round button, then Start Broadcast. Your glasses then show this phone, straight from it; nothing is saved. It stops when the phone locks.")
+            Text("Press the round button, then Start Broadcast. Your glasses then show this phone; nothing is saved. It stops when the phone locks.")
         }
     }
 }

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -56,9 +57,9 @@ struct LilyStore {
     }
 }
 
-/// The introduction, and nothing else: Lily's server passes the glasses' offer to the phone and the answer back.
+/// The introduction: Lily's server passes the glasses' offer to the phone and the answer back. And the far road's socket, for `FarPeer`.
 class LilyLine: NSObject, URLSessionTaskDelegate {
-    struct Offer: Equatable { var id: String; var sdp: String }
+    struct Offer: Equatable { var id: String; var sdp: String; var pub: String? }   // pub: the glasses' key, for the far road
     enum Heard: Equatable { case offer(Offer), nothing, forgotten, unreached }
     private let address: String, key: String?
     private lazy var session: URLSession = {
@@ -86,8 +87,21 @@ class LilyLine: NSObject, URLSessionTaskDelegate {
     static func heard(_ status: Int?, _ json: [String: Any]) -> Heard {
         if status == 401 { return .forgotten }
         guard status == 200 else { return .unreached }
-        guard let id = json["id"] as? String, let sdp = json["sdp"] as? String, sdp.hasPrefix("v=0") else { return .nothing }
-        return .offer(Offer(id: id, sdp: sdp))
+        guard let id = json["id"] as? String, let sdp = json["sdp"] as? String else { return .nothing }
+        if sdp == "far", let pub = json["pub"] as? String, let raw = Data(base64Encoded: pub), (try? P256.KeyAgreement.PublicKey(x963Representation: raw)) != nil {
+            return .offer(Offer(id: id, sdp: sdp, pub: pub))
+        }
+        return sdp.hasPrefix("v=0") ? .offer(Offer(id: id, sdp: sdp)) : .nothing
+    }
+
+    /// The phone's end of the far road, at the same address with the same key (and no redirect, below). Not yet started.
+    func road(_ id: String) -> URLSessionWebSocketTask? {
+        guard var u = URLComponents(string: "ws" + address.dropFirst(4) + "/phone/road") else { return nil }   // https is wss
+        u.queryItems = [URLQueryItem(name: "id", value: id)]
+        guard let url = u.url else { return nil }
+        var r = URLRequest(url: url)
+        if let key { r.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
+        return session.webSocketTask(with: r)
     }
 
     func close() { session.invalidateAndCancel() }

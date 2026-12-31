@@ -13,7 +13,7 @@ final class ScreenShare {
     private let line: LilyLine
     private var appRoad: AppRoad?, handAt: Int64 = 0   // his hand's road on to the app, only while the glasses use `hand`
     private lazy var press = ScreenPress(queue: queue)
-    private var peer: LensPeer?, timer: DispatchSourceTimer?, over = false
+    private var peer: Peer?, timer: DispatchSourceTimer?, over = false
     private var screen: (picture: CVPixelBuffer, turn: Int, time: Double)?   // ReplayKit's newest, held until its next
     private var fresh = false                                               // the newest has not been looked at yet
     private var size = ScreenSize.middle, wantKey = true, eased = false, reached = 0.0   // when Lily last answered
@@ -36,7 +36,7 @@ final class ScreenShare {
     // the introduction: always one question open at Lily's door, also while the glasses are watching, so they can come back
     private func listen() {
         guard !over else { return }
-        line.post("/phone/wait", [:]) { [weak self] status, json in
+        line.post("/phone/wait", ["far": "1"]) { [weak self] status, json in
             self?.queue.async {
                 guard let self, !self.over else { return }
                 let heard = LilyLine.heard(status, json)
@@ -55,8 +55,8 @@ final class ScreenShare {
 
     private func meet(_ o: LilyLine.Offer) {
         leave()
-        let p = LensPeer(queue: queue)
-        p.answer = { [weak self] sdp in self?.line.post("/phone/answer", ["id": o.id, "sdp": sdp]) { _, _ in } }
+        let p: Peer = o.pub == nil ? LensPeer(queue: queue) : FarPeer(queue: queue) { [line] in line.road(o.id) }
+        p.answer = { [weak self] said in self?.line.post("/phone/answer", o.pub == nil ? ["id": o.id, "sdp": said] : ["id": o.id, "sdp": "far", "pub": said]) { _, _ in } }
         p.opened = { [weak self] in self?.begin() }
         p.closed = { [weak self, weak p] in if let self, let p, self.peer === p { self.leave() } }
         p.word = { [weak self] s in self?.hear(s) }
@@ -70,7 +70,7 @@ final class ScreenShare {
             if self.appRoad == nil { self.hand() }   // it had gone quiet and is back
         }
         peer = p
-        if !p.take(offer: o.sdp) { leave() }
+        if !p.take(offer: o.pub ?? o.sdp) { leave() }
     }
 
     private func hand() {
@@ -91,7 +91,7 @@ final class ScreenShare {
     private func begin() {
         guard timer == nil else { return }
         press.drop()
-        road = RoadMeter(); beat = ScreenBeat(); wantKey = true; fresh = true; lastSecond = ScreenShare.now()
+        road = RoadMeter(far: peer is FarPeer); beat = ScreenBeat(); wantKey = true; fresh = true; lastSecond = ScreenShare.now()
         made = 0; skipped = 0; bytes = 0
         let t = DispatchSource.makeTimerSource(queue: queue)   // for what was passed over, and for a screen at rest, which ReplayKit is silent about
         t.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(5))
